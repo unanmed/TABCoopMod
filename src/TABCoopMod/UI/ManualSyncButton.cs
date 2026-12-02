@@ -8,15 +8,16 @@ using TABCoopMod.Sync;
 namespace TABCoopMod.UI
 {
     /// <summary>
-    /// Small in-game HUD button for manual co-op resync.
-    /// Host click -> export/broadcast a fresh snapshot.
-    /// Client click -> ask Host to broadcast a fresh snapshot.
-    /// The F9 hotkey mirrors this button.
+    /// Small in-game HUD buttons:
+    /// - "手动同步 (F9)": Host click -> export/broadcast a fresh snapshot; Client click -> ask Host.
+    /// - "延迟: Nt": test-only, cycles the local InputDelayTicks (freezes adaptive delay) so a
+    ///   loopback session can check whether changing the input delay alone causes desync.
     /// </summary>
     public static class ManualSyncButton
     {
         private const int Z = 2147483600;
         private static DXTextObject _button;
+        private static DXTextObject _delayButton;
         private static DXObject _parent;
         private static float _lastUnit = -1f;
         private static double _lastRefreshTicks = -1000.0;
@@ -64,6 +65,10 @@ namespace TABCoopMod.UI
                 _button.Visible = true;
                 UpdateArea();
             }
+            if (_delayButton != null)
+            {
+                _delayButton.Visible = true;
+            }
         }
 
         public static void Reset()
@@ -73,29 +78,36 @@ namespace TABCoopMod.UI
             _lastRefreshTicks = -1000.0;
         }
 
+        private static DXTextObject CreateTextButton()
+        {
+            var b = new DXTextObject
+            {
+                Z = Z,
+                InheritImageAttributes = false
+            };
+            b.State.AreaStyle = DXObjectState.TAreaStyle.AreaInPixels;
+            float u = DXScene.Unit > 0f ? DXScene.Unit : 1f;
+            b.TextRenderer.Font = new Font("Microsoft YaHei", Math.Max(8f, 9f * u), FontStyle.Bold);
+            b.TextRenderer.TextAlign = ContentAlignment.MiddleCenter;
+            b.TextRenderer.ColorText = Color.White;
+            b.TextRenderer.ColorBackground = Color.FromArgb(235, 24, 44, 66);
+            b.TextRenderer.ColorAreaBorder = Color.Cyan;
+            b.TextRenderer.AreaBorderWidth = 1.5f;
+            b.TextRenderer.MakeTransparent = false;
+            b.MouseClickInteractionEnabled = true;
+            return b;
+        }
+
         private static void Build(DXObject grid)
         {
             LockstepClock.EnterVisualVfxContext();
             try
             {
                 _parent = grid;
-
-                _button = new DXTextObject
-                {
-                    Z = Z,
-                    InheritImageAttributes = false
-                };
-                _button.State.AreaStyle = DXObjectState.TAreaStyle.AreaInPixels;
                 float u = DXScene.Unit > 0f ? DXScene.Unit : 1f;
                 _lastUnit = u;
-                _button.TextRenderer.Font = new Font("Microsoft YaHei", Math.Max(8f, 9f * u), FontStyle.Bold);
-                _button.TextRenderer.TextAlign = ContentAlignment.MiddleCenter;
-                _button.TextRenderer.ColorText = Color.White;
-                _button.TextRenderer.ColorBackground = Color.FromArgb(235, 24, 44, 66);
-                _button.TextRenderer.ColorAreaBorder = Color.Cyan;
-                _button.TextRenderer.AreaBorderWidth = 1.5f;
-                _button.TextRenderer.MakeTransparent = false;
-                _button.MouseClickInteractionEnabled = true;
+
+                _button = CreateTextButton();
                 _button.MouseLeftUp += _ =>
                 {
                     try
@@ -108,13 +120,33 @@ namespace TABCoopMod.UI
                     }
                 };
                 _button.Text = "手动同步 (F9)";
-                UpdateArea();
                 grid.AddObject(_button);
+
+                _delayButton = CreateTextButton();
+                _delayButton.MouseLeftUp += _ =>
+                {
+                    try
+                    {
+                        int cur = CoopSessionManager.InputDelayTicks;
+                        int next = cur >= CoopSessionManager.MaxInputDelayTicks
+                            ? CoopSessionManager.MinInputDelayTicks
+                            : cur + 1;
+                        CoopSessionManager.SetInputDelayTicksForTest(next);
+                        UpdateArea();
+                    }
+                    catch (Exception ex)
+                    {
+                        ModLogger.Warn($"[ManualSyncButton] Delay click failed: {ex.Message}");
+                    }
+                };
+                grid.AddObject(_delayButton);
+
+                UpdateArea();
             }
             catch (Exception ex)
             {
                 ModLogger.Warn($"[ManualSyncButton] Build failed: {ex.Message}");
-                _button = null;
+                Destroy();
                 _parent = null;
             }
             finally
@@ -125,10 +157,16 @@ namespace TABCoopMod.UI
 
         private static void UpdateArea()
         {
-            if (_button == null) return;
             float u = DXScene.Unit > 0f ? DXScene.Unit : 1f;
-            // Top-left, directly under the perf HUD (HUD is 24u tall at y=8u).
-            _button.State.Area = new RectangleF(10f * u, 38f * u, 180f * u, 24f * u);
+            if (_button != null)
+            {
+                _button.State.Area = new RectangleF(10f * u, 38f * u, 180f * u, 24f * u);
+            }
+            if (_delayButton != null)
+            {
+                _delayButton.State.Area = new RectangleF(10f * u, 66f * u, 180f * u, 24f * u);
+                _delayButton.Text = $"延迟: {CoopSessionManager.InputDelayTicks}t (点击)";
+            }
         }
 
         private static void Destroy()
@@ -137,6 +175,11 @@ namespace TABCoopMod.UI
             {
                 try { _button.RemoveFromParent(); } catch { }
                 _button = null;
+            }
+            if (_delayButton != null)
+            {
+                try { _delayButton.RemoveFromParent(); } catch { }
+                _delayButton = null;
             }
             _parent = null;
         }

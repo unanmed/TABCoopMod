@@ -365,7 +365,7 @@ namespace TABCoopMod.Networking
         private int _maxPlayers = CoopLimits.MaxPlayers;
 
         private static bool DirectSidecarDisabled =>
-            string.Equals(Environment.GetEnvironmentVariable("TABCOOP_DISABLE_DIRECT_SIDECAR"), "1", StringComparison.OrdinalIgnoreCase);
+            !string.Equals(Environment.GetEnvironmentVariable("TABCOOP_ENABLE_DIRECT_SIDECAR"), "1", StringComparison.OrdinalIgnoreCase);
 
         private bool ShouldEnableDirectSidecar =>
             !DirectSidecarDisabled &&

@@ -1939,6 +1939,11 @@ namespace TABCoopMod.Core
         {
             try
             {
+                // Resync/reload does not stop the session, so ResetAsyncTickState (normally only run
+                // from DisableDeterministicSandbox) was never called here: an in-flight async tick or
+                // its deferred post-methods could survive into the reloaded level, making peers resume
+                // from different runtime state (post-resync idle divergence). Quiesce symmetrically.
+                Determinism.DeterministicSandboxPatches.ResetAsyncTickState();
                 if (DXModalScreen.IsInModal)
                     DXModalScreen.CloseAll();
                 DisableCameraIntroAnimation();

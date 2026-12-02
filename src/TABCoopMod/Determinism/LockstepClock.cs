@@ -68,6 +68,7 @@ namespace TABCoopMod.Determinism
         private static DXRandom _syncedGlobalRandom;
         private static DXRandom _auxGlobalRandom;
         private static DXRandom _renderGlobalRandom;
+        private static DXRandom _mapDrawGlobalRandom;
         private static FieldInfo _rngStateField;
         private static FieldInfo _rngIndexField;
         private static bool _rngFingerprintInit;
@@ -651,6 +652,20 @@ namespace TABCoopMod.Determinism
             return _syncedSceneRandom;
         }
 
+        /// <summary>
+        /// Dedicated fixed-seed stream for map/decoration generation during InitLevel. Kept fully
+        /// separate from the synced simulation stream so graphics-quality-dependent decoration draws
+        /// (e.g. grass count) can never shift the simulation's random sequence.
+        /// </summary>
+        public static DXRandom GetMapDrawGlobalRandom()
+        {
+            if (_mapDrawGlobalRandom == null)
+            {
+                _mapDrawGlobalRandom = new DXRandom(unchecked(_syncedRandomSeed ^ 0x4D415044));
+            }
+            return _mapDrawGlobalRandom;
+        }
+
         public static int SyncedRandomSeed => _syncedRandomSeed;
 
         internal enum RngDomainTag : byte
@@ -1006,6 +1021,7 @@ namespace TABCoopMod.Determinism
             _syncedGlobalRandom = new DXRandom(_syncedRandomSeed);
             _auxGlobalRandom = new DXRandom(unchecked(_syncedRandomSeed ^ 0x5EEDBEEF));
             _syncedSceneRandom = new DXRandom(unchecked(_syncedRandomSeed ^ 0x517CC1B7));
+            _mapDrawGlobalRandom = new DXRandom(unchecked(_syncedRandomSeed ^ 0x4D415044));
             _lastReanchoredSimTick = -1;
             DXRandomCtorPatch.ResetCounter();
             DeterministicPathfindingPatch.InvalidatePathCache();
@@ -2695,6 +2711,12 @@ namespace TABCoopMod.Determinism
             int main = LockstepClock.MainThreadId;
             bool onMain = main != 0 && Thread.CurrentThread.ManagedThreadId == main;
 
+            if (LockstepClock.InMapDrawer)
+            {
+                __result = LockstepClock.GetMapDrawGlobalRandom();
+                return false;
+            }
+
             if (LockstepClock.InAudioContext || LockstepClock.InVisualVfxContext)
                 __result = LockstepClock.GetRenderGlobalRandom();
             else if (LockstepClock.IsPhysicsThreadActive())
@@ -4364,6 +4386,7 @@ namespace TABCoopMod.Determinism
 
         internal static void EnterVisualSceneUpdate(DXGame game)
         {
+            if (Testing.TestHarnessConfig.DisableVisualInterp) return;
             if (!LockstepClock.IsDeterministicModeActive
                 || Testing.DeterministicReplayVerifier.IsRunning
                 || LockstepClock.LoadingLevel
@@ -4505,6 +4528,21 @@ namespace TABCoopMod.Determinism
                 LockstepClock.SetDeterministicGameTime(game, _savedAuthGameTime);
                 _hasSavedVisualGameTime = false;
             }
+        }
+    }
+
+    [HarmonyPatch(typeof(DXEntity), "CheckSceneObjectVisibility")]
+    public static class SuppressSceneObjectVisibilityPatch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(ref bool __result)
+        {
+            if (LockstepClock.IsDeterministicModeActive && Testing.TestHarnessConfig.DisableSceneObjectUpdate)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
         }
     }
 
@@ -10376,7 +10414,8 @@ namespace TABCoopMod.Determinism
             _allMidTickDirty = false;
             _watchWindowActive = false;
 
-            if (!_demandPrecomputeActive
+            if (!Testing.TestHarnessConfig.EnablePerceptionPrecompute
+                || !_demandPrecomputeActive
                 || Testing.TestHarnessConfig.DisablePerceptionPrecompute
                 || Testing.TestHarnessConfig.PerceptionStatsOnly
                 || game == null

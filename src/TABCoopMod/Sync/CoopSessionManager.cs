@@ -327,6 +327,20 @@ namespace TABCoopMod.Sync
         private const int WanMinInputDelayTicks = 3;
         private const int WanHighInputDelayTicks = 4;
         public static int InputDelayTicks { get; private set; } = 1;
+
+        // Test-only manual override (in-game button): freezes adaptive input delay and forces a value
+        // so a loopback session can verify whether changing InputDelayTicks alone causes desync.
+        public static bool InputDelayTestOverride { get; private set; }
+
+        public static void SetInputDelayTicksForTest(int ticks)
+        {
+            int clamped = Math.Max(MinInputDelayTicks, Math.Min(MaxInputDelayTicks, ticks));
+            InputDelayTestOverride = true;
+            int prev = InputDelayTicks;
+            InputDelayTicks = clamped;
+            ModLogger.Info($"[InputDelayButton] InputDelayTicks {prev} -> {clamped} (role={(Transport != null && Transport.IsHost ? "Host" : "Client")}, test override)");
+        }
+
         public static double CurrentSmoothedRttMs { get; private set; }
         public static double LocalRttToHostMs { get; private set; } = -1.0;
 
@@ -1827,6 +1841,7 @@ namespace TABCoopMod.Sync
             _hostLastBroadcastSimTick = -1;
             _hostLastBroadcastTargetTick = -1;
             InputDelayTicks = MinInputDelayTicks;
+            InputDelayTestOverride = false;
             CurrentSmoothedRttMs = 0.0;
             LocalRttToHostMs = -1.0;
             _syncedRoomPeerLinks.Clear();
@@ -1944,6 +1959,7 @@ namespace TABCoopMod.Sync
             _hostLastBroadcastSimTick = -1;
             _hostLastBroadcastTargetTick = -1;
             InputDelayTicks = MinInputDelayTicks;
+            InputDelayTestOverride = false;
             CurrentSmoothedRttMs = 0.0;
             LocalRttToHostMs = -1.0;
             _syncedRoomPeerLinks.Clear();
@@ -4657,7 +4673,7 @@ namespace TABCoopMod.Sync
 
         private static void UpdateAdaptiveInputDelay()
         {
-            if (Transport == null || !Transport.IsHost) return;
+            if (Transport == null || !Transport.IsHost || InputDelayTestOverride) return;
 
             double now = DXHelper_Environment.Ticks;
             double maxMainRtt = -1.0;
@@ -4911,7 +4927,8 @@ namespace TABCoopMod.Sync
             List<StateHasher.EntityPosSample> dynamicPositions = null;
             List<StateHasher.ProdQueueSample> prodQueues = null;
 
-            if (_lastCheckedSimTick < 0)
+            bool instant = _lastCheckedSimTick < 0;
+            if (instant)
             {
                 dynamicPositions = new List<StateHasher.EntityPosSample>(2048);
                 prodQueues = new List<StateHasher.ProdQueueSample>(16);
@@ -4948,6 +4965,13 @@ namespace TABCoopMod.Sync
             }
 
             CacheTickPositions(digest.SimTick, dynamicPositions, in digest, prodQueues);
+
+            if (TestHarnessConfig.PosDump)
+            {
+                int epochStart = instant ? -1 : _epochHasher.EpochStartTick;
+                int slot = (digest.SimTick - 1) % StateHasher.EpochTicks;
+                ModLogger.Info($"[PosDump] role={(Transport.IsHost ? "Host" : "Client")} tick={digest.SimTick} epochStart={epochStart} slot={slot} mode={(instant ? "instant" : "epoch")} count={(dynamicPositions != null ? dynamicPositions.Count : 0)} cacheHash=0x{ComputePosSampleHash(dynamicPositions):X16} posChecksum=0x{digest.PosChecksum:X16}");
+            }
 
             long idCounter = LockstepClock.CurrentSyncedEntityIdCounter;
             DiagnosticRecordDigest(in digest, idCounter);
@@ -6053,6 +6077,24 @@ namespace TABCoopMod.Sync
                 _tickEconCache.Remove(old);
                 _tickProdCache.Remove(old);
             }
+        }
+
+        private static ulong ComputePosSampleHash(IList<StateHasher.EntityPosSample> samples)
+        {
+            if (samples == null) return 0UL;
+            ulong h = 0UL;
+            for (int i = 0; i < samples.Count; i++)
+            {
+                var s = samples[i];
+                long qx = (long)Math.Round(s.X * 100f);
+                long qy = (long)Math.Round(s.Y * 100f);
+                ulong v = (ulong)s.Id ^ ((ulong)qx * 0x9E3779B97F4A7C15UL) ^ ((ulong)qy * 0xC2B2AE3D27D4EB4FUL);
+                v ^= v >> 33;
+                v *= 0xFF51AFD7ED558CCDUL;
+                v ^= v >> 33;
+                h ^= v;
+            }
+            return h;
         }
 
         private static void WriteStage1DigestReport(BinaryWriter w, in StateHasher.LevelStateSnapshotDigest d, List<OwnedUnitPosSample> ownedUnits, long idCounter)
@@ -7547,6 +7589,9 @@ namespace TABCoopMod.Sync
                 return;
             }
 
+            if (TestHarnessConfig.PosDump)
+                ModLogger.Info($"[PosDump] send tick={tick} count={filtered.Count} filteredHash=0x{ComputePosSampleHash(filtered):X16} applyPos={applyPosCorrection} wantStatic={wantStatic}");
+
             Dictionary<ulong, StructSampleMeta> structMetaMap = null;
             Dictionary<ulong, DynamicTargetSample> targetMetaMap = null;
             Dictionary<ulong, DynamicSpawnMeta> spawnMetaMap = null;
@@ -8715,6 +8760,9 @@ namespace TABCoopMod.Sync
                         if (apply && dist >= MinAsyncPosSnapCells && dist <= maxAllowedSnap)
                             deltas.Add(new EntityDeltaFix { Id = hs.Id, Dx = dx, Dy = dy });
                     }
+
+                    if (TestHarnessConfig.PosDump)
+                        ModLogger.Info($"[PosDump] recv tick={simTick} clientCount={clientSnapshot.Length} hostCount={hostSamples.Count} clientHash=0x{ComputePosSampleHash(clientSnapshot):X16} hostHash=0x{ComputePosSampleHash(hostSamples):X16} maxDelta={maxDelta:F4}");
 
                     int shiftTripMin = Math.Max(16, comparedCount / 80);
                     bool idCollisionTrip = idTypeCollisions > 0 || suspectedIdShiftCount >= shiftTripMin;

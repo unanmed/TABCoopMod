@@ -22,6 +22,7 @@ namespace TABCoopMod.Determinism
         private static Action<DXRandom, uint> _fastInitGenrand;
         private static long _seedCounter;
         private static long _nonSimSeedCounter;
+        private static long _mapDrawSeedCounter;
 
         private static void EnsureInitGenrand()
         {
@@ -36,6 +37,7 @@ namespace TABCoopMod.Determinism
         {
             Interlocked.Exchange(ref _seedCounter, 0L);
             Interlocked.Exchange(ref _nonSimSeedCounter, 0L);
+            Interlocked.Exchange(ref _mapDrawSeedCounter, 0L);
         }
 
         /// <summary>Anchors the synced simulation DXRandom construction counter to a specific sim tick.</summary>
@@ -93,9 +95,18 @@ namespace TABCoopMod.Determinism
             EnsureInitGenrand();
             if (_initGenrand == null) return true;
 
+            bool inMap = LockstepClock.InMapDrawer;
             bool isSim = IsSimConstruction();
             uint seed;
-            if (isSim && LockstepClock.TryNextScopedRandomUInt(out uint scopedSeed))
+            if (inMap)
+            {
+                // Map/decoration generation (e.g. grass, whose count depends on GraphicsQuality)
+                // must not advance the simulation seed counter, otherwise peers with different
+                // graphics quality seed later entities' DXRandom differently and desync.
+                long mn = Interlocked.Increment(ref _mapDrawSeedCounter);
+                seed = unchecked(((uint)LockstepClock.SyncedRandomSeed ^ 0x4D415044u) + (uint)(mn * 2654435761L));
+            }
+            else if (isSim && LockstepClock.TryNextScopedRandomUInt(out uint scopedSeed))
             {
                 seed = scopedSeed;
             }

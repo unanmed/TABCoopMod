@@ -934,6 +934,23 @@ namespace TABCoopMod.Testing
                     Sync.CoopSessionManager.NotifyExternalLoadStarted();
                     GameBridge.KickLoadingFade(700.0);
                     return new Dictionary<string, object> { ["ok"] = true, ["save"] = save };
+                case "host_lan":
+                {
+                    int lanPort = GetInt(args, "port", Networking.LocalTcpLoopbackTransport.DefaultPort);
+                    if (lanPort <= 0 || lanPort > 65535) lanPort = Networking.LocalTcpLoopbackTransport.DefaultPort;
+                    Sync.CoopSessionManager.StartHostSession(useLoopback: true, lanPort: lanPort);
+                    return new Dictionary<string, object> { ["ok"] = true, ["port"] = lanPort };
+                }
+                case "join_lan":
+                {
+                    string target = GetStr(args, "target");
+                    if (string.IsNullOrWhiteSpace(target))
+                        target = Environment.GetEnvironmentVariable("TABCOOP_LAN_JOIN");
+                    if (string.IsNullOrWhiteSpace(target))
+                        target = "127.0.0.1:" + Networking.LocalTcpLoopbackTransport.DefaultPort;
+                    Sync.CoopSessionManager.JoinSession(useLoopback: true, targetAddressOrSteamId: target, lanMode: true);
+                    return new Dictionary<string, object> { ["ok"] = true, ["target"] = target };
+                }
                 case "probe":
                     var res = Networking.LocalTcpLoopbackTransport.ProbeLocalHost();
                     return new Dictionary<string, object>

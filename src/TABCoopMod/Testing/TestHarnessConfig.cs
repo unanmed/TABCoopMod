@@ -53,6 +53,12 @@ namespace TABCoopMod.Testing
         /// <summary>When true (TABCOOP_DISABLE_ASYNC_TICK=1), forces synchronous single-thread simulation ticks even in co-op.</summary>
         public static bool DisableAsyncTick { get; private set; }
 
+        /// <summary>Test-only: disables render-thread visual position interpolation that temporarily overwrites authoritative entity positions/game time.</summary>
+        public static bool DisableVisualInterp { get; private set; }
+
+        /// <summary>Test-only: suppresses per-frame render-time DXEntity.UpdateSceneObjectParallel (which may mutate sim-relevant state).</summary>
+        public static bool DisableSceneObjectUpdate { get; private set; }
+
         /// <summary>Physics step-end position quantization grid inverse step (e.g. 1024 => 1/1024 cell). 0 disables.</summary>
         public static int PhysicsQuantScale { get; private set; } = DefaultPhysicsQuantScale;
 
@@ -68,9 +74,13 @@ namespace TABCoopMod.Testing
         /// <summary>Worker count for Two-Phase deterministic parallel physics/pathfinding (TABCOOP_PARALLEL_WORKERS).</summary>
         public static int ParallelWorkers { get; private set; } = 1;
 
+        /// <summary>Test-only: forces serial (workers=1) physics/pathfinding regardless of host/network setting.</summary>
+        public static bool ForceSerialWorkers { get; private set; }
+
         public static void SetParallelWorkersFromNetwork(int workers)
         {
             workers = Math.Max(1, Math.Min(8, workers));
+            if (ForceSerialWorkers) workers = 1;
             if (workers == ParallelWorkers) return;
             int previous = ParallelWorkers;
             ParallelWorkers = workers;
@@ -94,6 +104,9 @@ namespace TABCoopMod.Testing
 
         /// <summary>Keeps watcher/demand counters but skips precompute queries and cached-target application.</summary>
         public static bool PerceptionStatsOnly { get; private set; }
+
+        /// <summary>Opt-in re-enable of perception precompute execution (TABCOOP_ENABLE_PERCEPTION_PRECOMPUTE=1). Default off: precompute is short-circuited while demand counters/logs are kept.</summary>
+        public static bool EnablePerceptionPrecompute { get; private set; }
 
         /// <summary>Disables Stage 5A far-field silent zombie dormancy (TABCOOP_DISABLE_ZOMBIE_DORMANCY=1).</summary>
         public static bool DisableZombieDormancy { get; private set; }
@@ -152,7 +165,7 @@ namespace TABCoopMod.Testing
             Scenario = Env("TABCOOP_SCENARIO") ?? "default";
             Role = Env("TABCOOP_ROLE") ?? string.Empty;
             ChaosSpec = Env("TABCOOP_CHAOS");
-            PosDump = Env("TABCOOP_POS_DUMP") == "1";
+            PosDump = Env("TABCOOP_POS_DUMP") != "0";
             ControlPort = ParseInt(Env("TABCOOP_CONTROL_PORT"), 0);
             AutoShot = Env("TABCOOP_AUTO_SHOT") != "0";
             ShotDir = Env("TABCOOP_SHOT_DIR");
@@ -160,19 +173,24 @@ namespace TABCoopMod.Testing
             RevealMap = Env("TABCOOP_REVEAL_MAP") == "1";
             ResyncMode = Env("TABCOOP_RESYNC_MODE") ?? "async_align";
             ResyncCooldownMs = ParseInt(Env("TABCOOP_RESYNC_COOLDOWN_MS"), -1);
-            DisableAsyncTick = Env("TABCOOP_DISABLE_ASYNC_TICK") == "1";
+            DisableAsyncTick = Env("TABCOOP_DISABLE_ASYNC_TICK") != "0";
+            DisableVisualInterp = Env("TABCOOP_DISABLE_VISUAL_INTERP") != "0";
+            DisableSceneObjectUpdate = Env("TABCOOP_DISABLE_SCENE_OBJECT_UPDATE") != "0";
             PhysicsQuantScale = Math.Max(0, Math.Min(32768, ParseInt(Env("TABCOOP_PHYSICS_QUANT"), DefaultPhysicsQuantScale)));
             PhysicsVelQuantScale = Math.Max(0, Math.Min(32768, ParseInt(Env("TABCOOP_PHYSICS_VEL_QUANT"), DefaultPhysicsVelQuantScale)));
             SimMinFrameMs = Math.Max(0, ParseInt(Env("TABCOOP_SIM_MIN_FRAME_MS"), 0));
             SimExtraTickMs = Math.Max(0, ParseInt(Env("TABCOOP_SIM_EXTRA_TICK_MS"), 0));
             int defaultWorkers = Math.Min(4, Math.Max(1, Environment.ProcessorCount));
             ParallelWorkers = Math.Max(1, Math.Min(8, ParseInt(Env("TABCOOP_PARALLEL_WORKERS"), defaultWorkers)));
+            ForceSerialWorkers = Env("TABCOOP_FORCE_SERIAL_WORKERS") == "1";
+            if (ForceSerialWorkers) ParallelWorkers = 1;
             InvulnerableCommandCenters = Env("TABCOOP_CC_INVULN") == "1";
             ForcePerfDiag = EnvBool("TABCOOP_PERF_DIAG", true);
             SoloDeterministicMode = Env("TABCOOP_DET_SOLO") == "1";
             AdaptivePhysicsIterations = Env("TABCOOP_ADAPTIVE_PHYS_ITER") != "0";
             DisablePerceptionPrecompute = Env("TABCOOP_DISABLE_PERCEPTION") == "1";
             PerceptionStatsOnly = EnvBool("TABCOOP_PERCEPTION_STATS_ONLY", false);
+            EnablePerceptionPrecompute = Env("TABCOOP_ENABLE_PERCEPTION_PRECOMPUTE") == "1";
             DisableZombieDormancy = Env("TABCOOP_DISABLE_ZOMBIE_DORMANCY") == "1";
             DisableBehaviourLod = Env("TABCOOP_DISABLE_BEHAVIOUR_LOD") == "1";
             DisablePhys1Bypass = Env("TABCOOP_DISABLE_PHYS1_BYPASS") == "1";
@@ -200,7 +218,14 @@ namespace TABCoopMod.Testing
             }
 
             ModLogger.Info($"[PerfDiag] ForcePerfDiag={ForcePerfDiag} (default on; set TABCOOP_PERF_DIAG=0 to disable).");
-            ModLogger.Info($"[Perception] StatsOnly={PerceptionStatsOnly} Disabled={DisablePerceptionPrecompute} (upstream v0.2.18 quad-gating default; set TABCOOP_PERCEPTION_STATS_ONLY=1 for stats-only).");
+            ModLogger.Info($"[Perception] StatsOnly={PerceptionStatsOnly} Disabled={DisablePerceptionPrecompute} PrecomputeEnabled={EnablePerceptionPrecompute} (default off: precompute short-circuited, watcher/demand logs kept; set TABCOOP_ENABLE_PERCEPTION_PRECOMPUTE=1 to re-enable).");
+            ModLogger.Info($"[TestHarness] flags: asyncTickOff={DisableAsyncTick}, workers={ParallelWorkers}, perceptionOff={DisablePerceptionPrecompute}, precompEnabled={EnablePerceptionPrecompute}, dormancyOff={DisableZombieDormancy}, behLodOff={DisableBehaviourLod}, phys1BypassOff={DisablePhys1Bypass}, physQuant={PhysicsQuantScale}, resyncMode={ResyncMode}");
+            ModLogger.Info($"[TestHarness] PosDump={PosDump} (test build: default ON; set TABCOOP_POS_DUMP=0 to disable).");
+            ModLogger.Info($"[TestHarness] DirectUDP={(Env("TABCOOP_ENABLE_DIRECT_SIDECAR") == "1" ? "enabled" : "disabled (test build default)")} (set TABCOOP_ENABLE_DIRECT_SIDECAR=1 to enable).");
+            ModLogger.Info($"[TestHarness] AsyncTick={(DisableAsyncTick ? "disabled (synchronous, test build default)" : "enabled")} (set TABCOOP_DISABLE_ASYNC_TICK=0 to re-enable async).");
+            ModLogger.Info($"[TestHarness] VisualInterp={(DisableVisualInterp ? "disabled (test build default)" : "enabled")} (set TABCOOP_DISABLE_VISUAL_INTERP=0 to enable).");
+            ModLogger.Info($"[TestHarness] ForceSerialWorkers={ForceSerialWorkers} (workers={ParallelWorkers}) (set TABCOOP_FORCE_SERIAL_WORKERS=0 to allow parallel).");
+            ModLogger.Info($"[TestHarness] SceneObjectUpdate={(DisableSceneObjectUpdate ? "SUPPRESSED (test build default)" : "enabled")} (set TABCOOP_DISABLE_SCENE_OBJECT_UPDATE=0 to enable).");
 
             string logDir = null;
             try { logDir = Path.GetDirectoryName(ModLogger.LogFilePath); } catch { }

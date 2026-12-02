@@ -126,12 +126,17 @@ namespace TABCoopMod.Determinism
             private readonly DigestAccumulators _acc = new DigestAccumulators();
             private readonly List<DXEntity>[] _slotBuckets = new List<DXEntity>[EpochTicks];
             private int _lastSteppedTick = -1;
+            private int _epochStartTick = -1;
             private bool _inEpoch;
+
+            /// <summary>Tick at which the current/most-recent epoch started (slot 0), or -1 if none.</summary>
+            public int EpochStartTick => _epochStartTick;
 
             public void Reset()
             {
                 _inEpoch = false;
                 _lastSteppedTick = -1;
+                _epochStartTick = -1;
                 _acc.Reset(allocateBuckets: false, dynamicOut: null);
                 for (int i = 0; i < EpochTicks; i++)
                     _slotBuckets[i]?.Clear();
@@ -169,6 +174,7 @@ namespace TABCoopMod.Determinism
                         prodQueuesOut: new List<ProdQueueSample>(16),
                         sampleTargetMeta: sampleTargets);
                     PartitionEntitiesForEpoch(game);
+                    _epochStartTick = curTick;
                     _inEpoch = true;
                 }
 

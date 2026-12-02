@@ -1396,9 +1396,9 @@ namespace TABCoopMod.Networking
         private void InitializeDirectFastPath(bool isHost)
         {
             DisposeDirectOnly();
-            if (string.Equals(Environment.GetEnvironmentVariable("TABCOOP_DISABLE_DIRECT_SIDECAR"), "1", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(Environment.GetEnvironmentVariable("TABCOOP_ENABLE_DIRECT_SIDECAR"), "1", StringComparison.OrdinalIgnoreCase))
             {
-                ModLogger.Info("[SteamP2PTransport] DirectFastPath disabled by TABCOOP_DISABLE_DIRECT_SIDECAR=1.");
+                ModLogger.Info("[SteamP2PTransport] DirectFastPath disabled (test build default off; set TABCOOP_ENABLE_DIRECT_SIDECAR=1 to enable).");
                 return;
             }
             try
