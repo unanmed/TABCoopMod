@@ -73,3 +73,22 @@ t=220511 H:iter=7  async=1   C:iter=7  async=0
 3. 验证快照字节：对比 `[SnapshotHash]` Host `check/fnv` 与 Client 实际 `check`（当前 Client 日志只记
    `check=14 chars` 长度；如需值可在客户端也打 fnv）。
 4. 若定位为 async/物理时序：在重载后首帧强制 sim-idle + 同步物理步，或让相关路径串行/固定相位。
+
+## 6. 同日补充（用户提示 async 已测过仍漂）
+
+- 用户记忆：此前已测过 `TABCOOP_DISABLE_ASYNC_TICK=1`，仍会漂（但无本次的精确指纹）。故不再把
+  async 当首因。
+- 主机权威 `PosDriftStats`（与指纹独立）证实重载后是**真实、快速扩大**的漂移：
+  - Tick 220560（+68）：`>0.001=2329, max=0.886, ZombieWorkerB`
+  - 221040：`>0.001=3343, max=8.88`；221160：`max=10.06`；`Missing` 基本 0。
+- 两端重载都调用了 `DXPhysicWorld.Clear` 重建原生 cpSpace：
+  - Host `prevPhysIdCnt=15546`、Client `15644`（重置前不同，但空间已重建）。
+  - 因此**不是原生空间/arbiter 残留**。
+- 逐实体：`nv`(native velocity) 先差，而 `pos/pc/lpc/pp/mv/tgt/pn` 相同 → 求解器输入（力）层面。
+- **本轮最可疑的“渲染耦合逻辑”**：`CMovable` 的步态加速度读取 `CSprite.#=zbBN4HvXVWuDv`（动画进度）；
+  而 `ApplyDeterministicLevelBaseline` / `NormalizeMovablesAndPhysicsState` **未归一 CSprite 动画状态**
+  （`CurAnim/TimeAnimationStart/AnimProgress`）。若重载后两端动画状态不同，则步态力不同 → native 速度
+  分叉 → 位置漂移（女妖跳跃放大是特例，普通僵尸步态也会受影响）。
+- 下一步建议：在指纹里加 `PhysicForce` + CSprite 动画状态（`CurAnim/TimeAnimationStart/AnimProgress`）
+  逐实体对比，确认“力/动画状态先差”；或直接在重载时归一 CSprite 动画状态（`TimeAnimationStart =
+  GameTimeInt - (int)ID % Duration` 并重算 `AnimProgress`）作为修复尝试。
