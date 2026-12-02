@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using System.Text;
 using DXVision;
 using TABCoopMod.Core;
@@ -20,6 +21,11 @@ namespace TABCoopMod.Determinism
         private static bool _projTypeResolved;
         private static ulong _prevCorpseSum;
         private static int _prevCorpseCount = -1;
+
+        private static bool _movableProbeInit;
+        private static Type _cMovableType;
+        private static PropertyInfo _pMovableTarget;
+        private static PropertyInfo _pMovablePath;
 
         internal static void Start(int ticks = DefaultTicks)
         {
@@ -74,8 +80,8 @@ namespace TABCoopMod.Determinism
 
                     if (_tickIndex <= DetailTicks)
                     {
-                        if (isUnit) AppendDetail(uDetail, e, false);
-                        else if (isZombie) AppendDetail(zDetail, e, isCorpse);
+                        if (isUnit) AppendDetail(uDetail, e, false, full: true);
+                        else if (isZombie) AppendDetail(zDetail, e, isCorpse, full: false);
                     }
 
                     ulong h = HashEntity(e, isProj);
@@ -128,15 +134,64 @@ namespace TABCoopMod.Determinism
               .Append(':').Append(F2(vx)).Append(',').Append(F2(vy)).Append(';');
         }
 
-        private static void AppendDetail(StringBuilder sb, DXEntity e, bool dead)
+        private static void AppendDetail(StringBuilder sb, DXEntity e, bool dead, bool full)
         {
-            float vx = 0f, vy = 0f;
+            float mvx = 0f, mvy = 0f, nvx = 0f, nvy = 0f;
             var b = e.Body;
-            if (b != null) { vx = b.Velocity.X; vy = b.Velocity.Y; }
+            if (b != null)
+            {
+                mvx = b.Velocity.X; mvy = b.Velocity.Y;
+                if (LockstepClock.NativePhysicsDirectAccessor.IsEnabled && b.Handle != IntPtr.Zero)
+                {
+                    var nv = LockstepClock.NativePhysicsDirectAccessor.ReadVel(b.Handle);
+                    nvx = nv.X; nvy = nv.Y;
+                }
+            }
             if (dead) sb.Append('d');
             sb.Append(e.ID).Append(':').Append(e.GetType().Name).Append(':')
-              .Append(F2(e.Position.X)).Append(',').Append(F2(e.Position.Y)).Append(':')
-              .Append(F2(vx)).Append(',').Append(F2(vy)).Append(';');
+              .Append(F2(e.Position.X)).Append(',').Append(F2(e.Position.Y))
+              .Append(":mv=").Append(F2(mvx)).Append(',').Append(F2(mvy))
+              .Append(":nv=").Append(F2(nvx)).Append(',').Append(F2(nvy));
+            if (full && b != null)
+            {
+                sb.Append(":pc=").Append(F2(b.PositionComputed.X)).Append(',').Append(F2(b.PositionComputed.Y))
+                  .Append(":lpc=").Append(F2(b.LastPositionComputed.X)).Append(',').Append(F2(b.LastPositionComputed.Y))
+                  .Append(":pp=").Append(F2(b.PhysicPosition.X)).Append(',').Append(F2(b.PhysicPosition.Y));
+                try
+                {
+                    EnsureMovableProbe();
+                    var comps = e.Components;
+                    if (comps != null && _cMovableType != null)
+                    {
+                        for (int i = 0; i < comps.Count; i++)
+                        {
+                            var comp = comps[i];
+                            if (comp == null || !_cMovableType.IsInstanceOfType(comp)) continue;
+                            object tv = _pMovableTarget?.GetValue(comp);
+                            if (tv is System.Drawing.PointF ptp) sb.Append(":tgt=").Append(F2(ptp.X)).Append(',').Append(F2(ptp.Y));
+                            else sb.Append(":tgt=-");
+                            object pv = _pMovablePath?.GetValue(comp);
+                            if (pv is System.Collections.ICollection col) sb.Append(":pn=").Append(col.Count);
+                            else sb.Append(":pn=-");
+                            break;
+                        }
+                    }
+                }
+                catch { }
+            }
+            sb.Append(';');
+        }
+
+        private static void EnsureMovableProbe()
+        {
+            if (_movableProbeInit) return;
+            _movableProbeInit = true;
+            _cMovableType = GameBridge.TypeCMovable;
+            if (_cMovableType != null)
+            {
+                _pMovableTarget = _cMovableType.GetProperty("TargetPosition", BindingFlags.Public | BindingFlags.Instance);
+                _pMovablePath = _cMovableType.GetProperty("Path", BindingFlags.Public | BindingFlags.Instance);
+            }
         }
 
         private static bool IsProjectile(DXEntity e)
