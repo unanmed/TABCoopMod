@@ -50,3 +50,19 @@
 3. **SetCamera → UpdatePhysics 门控**：确认相机 pass 触发的物理步在两端一致（`AllowPhysicsThisFrame`/
    `_asyncTickInFlight` 门控），不会因相机调用次数/线程不同而多/少走物理步。
 4. **选区/编队**：确认 `GetSelectionGroups` 不在 `StateHasher`/确定性逻辑中读取；若会，则需同样归一。
+
+## 5. 更正（重要）
+
+- 上文的“相机→LOD→模拟”假设**不成立**：`ZombieSimulationLodManager` 里用 `_localCamSceneBounds`
+  跳过更新的分支**只作用于 `ZombieKind_CosmeticLocal`**（`ZombieSimulationLodManager.cs:1086-1105`），
+  该类注释为 `Colonist, Raven (0x8000... non-synced ambient visuals)`，是**本地装饰/视觉实体**，
+  ID 高 bit 置位、不进确定性模拟。真实僵尸走后面的 tile/zone/watcher 路径，不使用相机。
+  → 因此“主机/客机视角不同会立刻漂移”不成立；相机位置本身不是漂移根因。
+- 真正“渲染相关但影响逻辑”的耦合更可能在：
+  1. **CSprite 动画状态**：`UpdateSceneObjectParallel` 在**渲染帧**、仅对**本地相机可见实体**更新
+     `CurAnim/TimeAnimationStart/AnimProgress`（`LockstepClock.cs:220/6762`）；`CMovable` 步态/跳跃读
+     `AnimProgress`。渲染帧节奏或可见性不同 → 动画状态不同 → 步态力不同 → native 速度分叉。
+  2. **物理子步调度**：物理 12Hz、逻辑 30Hz；确定性模式下 `UpdatePhysics` 会挂在 `SetCamera`/渲染
+     （`LockstepClock.cs:3955`，`AllowPhysicsThisFrame` 门控）。帧节奏不同 → 子步相位/数量不同 → 速度。
+- 下一步静态目标改为：核查 `UpdateSceneObjectParallel` 对动画状态的写入是否与渲染帧/可见性强耦合、
+  `CMovableSpriteProgressSyncPatch` 是否足以消除该依赖；以及物理子步是否严格由逻辑 tick 驱动而非渲染帧。
