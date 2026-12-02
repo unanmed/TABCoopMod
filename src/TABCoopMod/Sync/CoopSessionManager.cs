@@ -2911,6 +2911,14 @@ namespace TABCoopMod.Sync
             double startTicks = DXHelper_Environment.Ticks;
             _awaitingClientAckStartTicks = startTicks;
             ModLogger.InfoImmediate($"[CoopSessionManager] Broadcasting Snapshot ({savBytes.Length:N0} bytes in {totalChunks} chunks, seed={syncSeed}, idCounter={idCounter})...");
+            try
+            {
+                ulong sh = 1469598103934665603UL;
+                for (int i = 0; i < savBytes.Length; i++)
+                    sh = (sh ^ savBytes[i]) * 1099511628211UL;
+                ModLogger.InfoImmediate($"[SnapshotHash] role=Host bytes={savBytes.Length} check={chkText} fnv={sh:X16}");
+            }
+            catch { }
             GameBridge.ShowTopBanner("Waiting for Client to finish loading...", Color.Cyan, 4000);
             Transport.Broadcast(SendChannel.ReliableOrdered, PacketType.SnapshotBegin, w =>
             {

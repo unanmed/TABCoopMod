@@ -13,6 +13,7 @@ namespace TABCoopMod.Determinism
     internal static class ReloadFingerprint
     {
         private const int DefaultTicks = 900; // 30s @ 30Hz
+        private const int DetailTicks = 30;   // per-entity detail for the first 1s after reload
         private static int _remainingTicks;
         private static int _tickIndex;
         private static Type _typeProyectile;
@@ -48,6 +49,8 @@ namespace TABCoopMod.Determinism
             int allN = 0, zN = 0, cN = 0, uN = 0, pN = 0, kN = 0, sN = 0, oN = 0;
             var projSb = new StringBuilder(256);
             var corpseSb = new StringBuilder(256);
+            var uDetail = new StringBuilder(2048);
+            var zDetail = new StringBuilder(8192);
 
             var list = game.Entities;
             if (list != null)
@@ -68,6 +71,12 @@ namespace TABCoopMod.Determinism
                         isCorpse = life <= 0;
                     }
                     bool isUnit = !isZombie && !isStructure && !isPick && !isProj && GameBridge.IsPlayerEntity(e);
+
+                    if (_tickIndex <= DetailTicks)
+                    {
+                        if (isUnit) AppendDetail(uDetail, e, false);
+                        else if (isZombie) AppendDetail(zDetail, e, isCorpse);
+                    }
 
                     ulong h = HashEntity(e, isProj);
                     allSum += h; allN++;
@@ -90,7 +99,13 @@ namespace TABCoopMod.Determinism
                 }
             }
 
-            ModLogger.Info($"[ReloadFP] t={game.IAIterationInt} i={_tickIndex} gt={game.GameTimeInt} all={allN}/{allSum:X16} z={zN}/{zSum:X16} c={cN}/{cSum:X16} u={uN}/{uSum:X16} p={pN}/{pSum:X16} k={kN}/{kSum:X16} s={sN}/{sSum:X16} o={oN}/{oSum:X16} dyn={LockstepClock.SyncedDynamicBodyCount} mod={LockstepClock.SyncedModifiedBodyCount} dorm={ZombieSimulationLodManager.LastTickDormantZombieCount}");
+            ModLogger.Info($"[ReloadFP] t={game.IAIterationInt} i={_tickIndex} gt={game.GameTimeInt} all={allN}/{allSum:X16} z={zN}/{zSum:X16} c={cN}/{cSum:X16} u={uN}/{uSum:X16} p={pN}/{pSum:X16} k={kN}/{kSum:X16} s={sN}/{sSum:X16} o={oN}/{oSum:X16} dyn={LockstepClock.SyncedDynamicBodyCount} mod={LockstepClock.SyncedModifiedBodyCount} dorm={ZombieSimulationLodManager.LastTickDormantZombieCount} iter={AdaptivePhysicsStepPatch.CurrentIterations} async={(DeterministicSandboxPatches.IsAsyncTickInFlight ? 1 : 0)}");
+
+            if (_tickIndex <= DetailTicks)
+            {
+                ModLogger.Info($"[ReloadFP-U] t={game.IAIterationInt} n={uN} {uDetail}");
+                ModLogger.Info($"[ReloadFP-Z] t={game.IAIterationInt} n={zN + cN} {zDetail}");
+            }
 
             if (pN > 0)
                 ModLogger.Info($"[ReloadFP-Proj] t={game.IAIterationInt} n={pN} {projSb}");
@@ -111,6 +126,17 @@ namespace TABCoopMod.Determinism
             if (b != null) { vx = b.Velocity.X; vy = b.Velocity.Y; }
             sb.Append(e.ID).Append(':').Append(F2(e.Position.X)).Append(',').Append(F2(e.Position.Y))
               .Append(':').Append(F2(vx)).Append(',').Append(F2(vy)).Append(';');
+        }
+
+        private static void AppendDetail(StringBuilder sb, DXEntity e, bool dead)
+        {
+            float vx = 0f, vy = 0f;
+            var b = e.Body;
+            if (b != null) { vx = b.Velocity.X; vy = b.Velocity.Y; }
+            if (dead) sb.Append('d');
+            sb.Append(e.ID).Append(':').Append(e.GetType().Name).Append(':')
+              .Append(F2(e.Position.X)).Append(',').Append(F2(e.Position.Y)).Append(':')
+              .Append(F2(vx)).Append(',').Append(F2(vy)).Append(';');
         }
 
         private static bool IsProjectile(DXEntity e)
