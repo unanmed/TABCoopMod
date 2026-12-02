@@ -1362,6 +1362,7 @@ namespace TABCoopMod.Determinism
                         }
 
                         ApplyDeterministicLevelBaseline(seed, snapshotCounter);
+                        ReloadFingerprint.Start(900);
                         PausedBySession = true;
                         var hostGame = DXGame.Current;
                         if (hostGame != null)
@@ -1386,6 +1387,7 @@ namespace TABCoopMod.Determinism
 
                     // Client: apply baseline and keep paused until Host sends SessionStart.
                     ApplyDeterministicLevelBaseline(seed, snapshotCounter);
+                    ReloadFingerprint.Start(900);
                     PausedBySession = true;
                     var clientGame = DXGame.Current;
                     if (clientGame != null)
@@ -6597,6 +6599,7 @@ namespace TABCoopMod.Determinism
                     ActiveUpdateEntityManager.PrepareForTick(game);
                     ZombieSimulationLodManager.RebuildForTick(game);
                     PrecomputedPerceptionManager.PrecomputeForTick(game);
+                    ReloadFingerprint.OnLogicTick(game);
                 }
             }
         }

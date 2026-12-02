@@ -1,0 +1,152 @@
+using System;
+using System.Text;
+using DXVision;
+using TABCoopMod.Core;
+
+namespace TABCoopMod.Determinism
+{
+    /// <summary>
+    /// Debug-only: after a snapshot reload, emit a per-tick state fingerprint for ~30s so two peers'
+    /// logs can be diffed by tick to find the first diverging category (zombies / corpses / units /
+    /// projectiles / pickables / structures) without repeated test runs.
+    /// </summary>
+    internal static class ReloadFingerprint
+    {
+        private const int DefaultTicks = 900; // 30s @ 30Hz
+        private static int _remainingTicks;
+        private static int _tickIndex;
+        private static Type _typeProyectile;
+        private static bool _projTypeResolved;
+        private static ulong _prevCorpseSum;
+        private static int _prevCorpseCount = -1;
+
+        internal static void Start(int ticks = DefaultTicks)
+        {
+            _remainingTicks = Math.Max(0, ticks);
+            _tickIndex = 0;
+            _prevCorpseSum = 0UL;
+            _prevCorpseCount = -1;
+            if (_remainingTicks <= 0) return;
+            var game = DXGame.Current;
+            string role = Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost ? "Host" : "Client";
+            ModLogger.Info($"[ReloadFP] BEGIN role={role} tick={game?.IAIterationInt ?? -1} gt={game?.GameTimeInt ?? 0} ticks={_remainingTicks}");
+        }
+
+        internal static void OnLogicTick(DXGame game)
+        {
+            if (_remainingTicks <= 0 || game == null || LockstepClock.LoadingLevel) return;
+            _remainingTicks--;
+            _tickIndex++;
+
+            if (!_projTypeResolved)
+            {
+                _projTypeResolved = true;
+                _typeProyectile = GameBridge.GameAssembly?.GetType("ZX.Entities.Proyectile");
+            }
+
+            ulong allSum = 0, zSum = 0, cSum = 0, uSum = 0, pSum = 0, kSum = 0, sSum = 0, oSum = 0;
+            int allN = 0, zN = 0, cN = 0, uN = 0, pN = 0, kN = 0, sN = 0, oN = 0;
+            var projSb = new StringBuilder(256);
+            var corpseSb = new StringBuilder(256);
+
+            var list = game.Entities;
+            if (list != null)
+            {
+                foreach (var e in list)
+                {
+                    if (e == null || e.Disposed) continue;
+                    if ((e.ID & 0x8000000000000000UL) != 0UL) continue; // local UI/VFX
+
+                    bool isZombie = GameBridge.IsZombieType(e.GetType());
+                    bool isStructure = GameBridge.IsStructureType(e.GetType());
+                    bool isPick = GameBridge.TypePickableItem != null && GameBridge.TypePickableItem.IsInstanceOfType(e);
+                    bool isProj = IsProjectile(e);
+                    bool isCorpse = false;
+                    if (isZombie)
+                    {
+                        int life = GameBridge.GetLifeValue(e);
+                        isCorpse = life <= 0;
+                    }
+                    bool isUnit = !isZombie && !isStructure && !isPick && !isProj && GameBridge.IsPlayerEntity(e);
+
+                    ulong h = HashEntity(e, isProj);
+                    allSum += h; allN++;
+
+                    if (isProj)
+                    {
+                        pSum += h; pN++;
+                        if (pN <= 200) AppendProj(projSb, e);
+                    }
+                    else if (isCorpse)
+                    {
+                        cSum += h; cN++;
+                        if (cN <= 256) corpseSb.Append(e.ID).Append(':').Append(F2(e.Position.X)).Append(',').Append(F2(e.Position.Y)).Append(';');
+                    }
+                    else if (isZombie) { zSum += h; zN++; }
+                    else if (isUnit) { uSum += h; uN++; }
+                    else if (isPick) { kSum += h; kN++; }
+                    else if (isStructure) { sSum += h; sN++; }
+                    else { oSum += h; oN++; }
+                }
+            }
+
+            ModLogger.Info($"[ReloadFP] t={game.IAIterationInt} i={_tickIndex} gt={game.GameTimeInt} all={allN}/{allSum:X16} z={zN}/{zSum:X16} c={cN}/{cSum:X16} u={uN}/{uSum:X16} p={pN}/{pSum:X16} k={kN}/{kSum:X16} s={sN}/{sSum:X16} o={oN}/{oSum:X16} dyn={LockstepClock.SyncedDynamicBodyCount} mod={LockstepClock.SyncedModifiedBodyCount} dorm={ZombieSimulationLodManager.LastTickDormantZombieCount}");
+
+            if (pN > 0)
+                ModLogger.Info($"[ReloadFP-Proj] t={game.IAIterationInt} n={pN} {projSb}");
+
+            if (cN != _prevCorpseCount || cSum != _prevCorpseSum)
+            {
+                _prevCorpseCount = cN;
+                _prevCorpseSum = cSum;
+                if (cN > 0)
+                    ModLogger.Info($"[ReloadFP-Corpse] t={game.IAIterationInt} n={cN} {corpseSb}");
+            }
+        }
+
+        private static void AppendProj(StringBuilder sb, DXEntity e)
+        {
+            float vx = 0f, vy = 0f;
+            var b = e.Body;
+            if (b != null) { vx = b.Velocity.X; vy = b.Velocity.Y; }
+            sb.Append(e.ID).Append(':').Append(F2(e.Position.X)).Append(',').Append(F2(e.Position.Y))
+              .Append(':').Append(F2(vx)).Append(',').Append(F2(vy)).Append(';');
+        }
+
+        private static bool IsProjectile(DXEntity e)
+        {
+            if (_typeProyectile != null && _typeProyectile.IsInstanceOfType(e)) return true;
+            string n = e.GetType().Name;
+            return n.IndexOf("Proyectile", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("Projectile", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static ulong HashEntity(DXEntity e, bool includeVel)
+        {
+            int x = (int)Math.Round(e.Position.X * 1000.0);
+            int y = (int)Math.Round(e.Position.Y * 1000.0);
+            ulong h = Mix(e.ID ^ ((ulong)(uint)x << 32) ^ (uint)y);
+            if (includeVel)
+            {
+                var b = e.Body;
+                if (b != null)
+                {
+                    int vx = (int)Math.Round(b.Velocity.X * 1000.0);
+                    int vy = (int)Math.Round(b.Velocity.Y * 1000.0);
+                    h = Mix(h ^ ((ulong)(uint)vx << 32) ^ (uint)vy);
+                }
+            }
+            return h;
+        }
+
+        private static ulong Mix(ulong z)
+        {
+            z += 0x9E3779B97F4A7C15UL;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+            return z ^ (z >> 31);
+        }
+
+        private static string F2(float v) => v.ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
+    }
+}
