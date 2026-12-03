@@ -195,3 +195,6 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
   列出归入 “other” 的实体（非 抛射物/僵尸/尸体/玩家单位/可拾取/建筑），用于确认加载时客户端多出的 2 个实体。
 - 已装机：DLL SHA256 `0BCF86566C4434FFAC96BD53F8973256337BE14297FA699ACE6175450B95AEE4`（未启动游戏）。
 - 下次加载后对比两端 `[ReloadFP-O]` 即可看到具体类型/ID。
+
+- 追加（提交 `b85c809`）：`[ReloadFP]` 默认窗口改为 **36000 tick（20 分钟）**（可用 `TABCOOP_RELOAD_FP_TICKS`
+  覆盖）。已装机：DLL SHA256 `2E18EC0889BB60CD2603A836A57A8D30C8C3255060D0F83B04BE04E543E9BC72`（未启动游戏）。
