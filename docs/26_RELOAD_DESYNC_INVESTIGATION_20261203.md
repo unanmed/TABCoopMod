@@ -260,3 +260,18 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
   - 物理步数早期两端相同（x23/24、pIter=7），差异更像物理/逻辑/渲染的**子步相位/时序**而非步数。
 - 下一步：找“帧率敏感”的时序路径（物理子步相对逻辑 tick 的相位、`UpdatePhysics` 由 `SetCamera` 驱动、
   动画更新频率等）；可试 `TABCOOP_ADAPTIVE_PHYS_ITER=0` 或固定物理/动画相位来验证。
+
+## 19. 首分叉实体 & ANIM 日志解读（run 16:03 限帧）
+
+- 首个漂移实体（这次）：`Tick 203280` **ZombieDressedA**（id 184175，max 0.37，>0.001=2）；随后
+  `Tick 204000` ZombieHarpy、`204180` ZombieWorkerA。→ **首个是普通僵尸（DressedA）**，不是 Harpy/Venom。
+- 历史首漂类型各异：WeakC（14:38）、Harpy（15:26）、DressedA（16:03）、重载后常是单位 SoldierRegular（+8 tick）。
+- `[ReloadFP-ANIM]`：
+  - 分叉 tick 次数（按类型）：ZombieVenom 20923、ZombieHarpy 15604、ZombieGiant 391、WeakB 68、WeakA 48。
+  - 各类型首次分叉：Harpy t=203358、Venom t=204048、Giant t=207286、WeakB t=218536、WeakA t=219136。
+  - **首次 ANIM 差异都是“位置 + native 速度 `nv`”不同，而 `as`(TimeAnimationStart)/`ap`(AnimProgress) 相同**。
+    例：Harpy t=203358 `nv=0.24,-0.13` vs `0.09,0.06`，as/ap 均相同；Venom t=204048 `nv=1.56,-0.25` vs `1.50,0.51`，as/ap 相同。
+  - **首个 `as/ap` 分叉在 t=203418（Harpy）**：as Host=6100790 vs Client=6109599（差 ~8.8s），ap 仍 0.50。
+    → 动画起始时刻分叉**晚于**位置/速度分叉。
+- 结论：**seed 是普通僵尸的位置/速度（物理/时序）**；Harpy/Venom 的动画（跳跃/远程）是**下游放大器**，
+  不是最初原因。Venom 的 `nv` 早期差得很明显（y: -0.25 vs +0.51），但那时动画状态仍相同。
