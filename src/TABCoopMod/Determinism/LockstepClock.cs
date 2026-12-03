@@ -3673,11 +3673,20 @@ namespace TABCoopMod.Determinism
                     bool prevRendering = __instance.RenderingFrame;
                     bool prevDet = LockstepClock.InDeterministicContext;
                     __instance.RenderingFrame = false;
-                    LockstepClock.InDeterministicContext = false;
                     try
                     {
+                        // Finish-frame and start-frame callbacks mutate simulation state
+                        // (AddToScene/RemoveFromScene, building death + infected-unit spawns) and some
+                        // of them draw from DXRandom.Global / DXScene.GlobalRandom (e.g.
+                        // ZXEntity.SpawnInfectedUnits uses RandomElement()/PointF.GetRandom()). Run
+                        // those queues in deterministic context so their draws take the synced
+                        // streams instead of the frame-dependent render stream. Drawing-phase
+                        // callbacks stay outside deterministic context.
+                        LockstepClock.InDeterministicContext = true;
                         __instance.PostMethods_OnFinishFrame?.ExecuteAll();
+                        LockstepClock.InDeterministicContext = false;
                         __instance.PostMethods_OnSafeLogicAndDrawing?.ExecuteAll();
+                        LockstepClock.InDeterministicContext = true;
                         __instance.PostMethods_OnStartFrame?.ExecuteAll();
                     }
                     finally

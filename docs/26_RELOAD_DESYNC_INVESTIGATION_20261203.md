@@ -412,3 +412,22 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
 - 修复：新增 `BuildingInfectionSpawnDeterminismPatch`——在 `SpawnInfectedUnits` 执行期间给其排队的 finish-frame
   回调打标记，执行时包 `LockstepClock.RunInDeterministicContext(...)`，使 spawn 的 `RandomElement/GetRandom`
   走 synced 流；`[InfSpawnDet]` 每 tick 至多一条日志便于验证。已构建安装，待实机测试。
+
+## 28. 第二轮验证：建筑摧毁与渲染帧耦合（补丁未生效 + drain 修复）
+
+- 本轮（18:59 日志）已含 `rngS/rngA/rngR` 指纹。结果：
+  - **`rngS`、`rngA` 全程无分叉**（synced/aux 流一致）；`rngR`（渲染流）t=202390 才分叉。
+  - **`z`(位置) t=202227 先分叉**、`mod` t=202265 → 位置先漂，RNG 后分（渲染 RNG 非首因）。
+  - `s`(结构) t=218508 分叉：Host 762 / Client 763，持续 ~22 tick 后 Client 也变 762 → **销毁时点差 ~22 tick**。
+  - HARD t=206220（Entity=True 实体集也差）。
+- **上一版修复未生效**：`[Harmony] Skipped patch class BuildingInfectionFinishFrameDeterminismPatch:
+  HarmonyException: Patching exception in method DXVision.DXGame::InvokeOnFinishFrame(System.Action)`
+  → `InvokeOnFinishFrame` 无法被 Harmony 改写；本轮等于旧行为（`InfSpawnDet`=0 也是此原因）。
+- 摧毁/渲染耦合证据：
+  - 首漂 202227 前 175 tick，Client 记录 `Explosion_SmallBuilding` on **`DoomBuildingSmall(100011)`**（t=202052，位置 219.5,195.5）。
+  - `ZX.Components.CLife` 死亡处理大量使用 `InvokeOnStartFrame`/`InvokeOnFinishFrame`，`OnSceneRemoved`→`RemoveFromScene`；
+    且 `CLife` 中有 `SceneObject.IsPixelAreaVisible`/`Opacity` 等**视角相关**判断。
+  - 故“摧毁”本身通过帧初/帧末回调与渲染帧边界耦合，且部分判断依赖视角。
+- 采用**不依赖 Harmony 改写 `InvokeOnFinishFrame`** 的修复：tick 末 drain 时让 `PostMethods_OnFinishFrame`
+  与 `PostMethods_OnStartFrame` 在 `InDeterministicContext=true` 下执行（`OnSafeLogicAndDrawing` 仍非 det）。
+  这样死亡/刷怪回调里的 `DXRandom.Global`/`DXScene.GlobalRandom` 走 synced 流。已构建安装（SHA 0387B8A5…），待测。
