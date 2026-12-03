@@ -1916,6 +1916,15 @@ namespace TABCoopMod.Determinism
             internal static PointF ReadVel(IntPtr handle) => *(PointF*)((byte*)handle + BodyVelOffset);
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal static PointF ReadForce(IntPtr handle) => *(PointF*)((byte*)handle + BodyForceOffset);
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal static float ReadIdleTime(IntPtr handle) => *(float*)((byte*)handle + BodyIdleTimeOffset);
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal static bool IsBodySleeping(IntPtr handle) => *(IntPtr*)((byte*)handle + BodySleepingRootOffset) != IntPtr.Zero;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal static bool IsBodyAtRestZeroVelAndForce(IntPtr handle)
             {
                 if (!_enabled || handle == IntPtr.Zero) return false;

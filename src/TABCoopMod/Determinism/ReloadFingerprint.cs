@@ -256,6 +256,49 @@ namespace TABCoopMod.Determinism
             return false;
         }
 
+        /// <summary>
+        /// Read-only onset diagnostic: dump the drifting entity's sub-state (native velocity/force,
+        /// rest/sleep/idle flags, CMovable target/path) so two peers' logs can be compared to see
+        /// which sub-state diverges first (position is only the result).
+        /// </summary>
+        internal static void LogEntityStateOnset(string role, DXEntity e, int tick, string tag)
+        {
+            if (e == null) return;
+            try
+            {
+                var sb = new StringBuilder(320);
+                sb.Append("[OnsetState] role=").Append(role)
+                  .Append(" tag=").Append(tag)
+                  .Append(" tick=").Append(tick)
+                  .Append(" id=").Append(e.ID)
+                  .Append(" type=").Append(e.GetType().Name)
+                  .Append(" pos=").Append(e.Position.X.ToString("F3")).Append(',').Append(e.Position.Y.ToString("F3"))
+                  .Append(" physDis=").Append(e.PhysicsDisabled ? 1 : 0);
+
+                var body = e.Body;
+                IntPtr h = body != null ? body.Handle : IntPtr.Zero;
+                if (h != IntPtr.Zero && LockstepClock.NativePhysicsDirectAccessor.IsEnabled)
+                {
+                    var v = LockstepClock.NativePhysicsDirectAccessor.ReadVel(h);
+                    var f = LockstepClock.NativePhysicsDirectAccessor.ReadForce(h);
+                    float idle = LockstepClock.NativePhysicsDirectAccessor.ReadIdleTime(h);
+                    bool sleeping = LockstepClock.NativePhysicsDirectAccessor.IsBodySleeping(h);
+                    float v2 = v.X * v.X + v.Y * v.Y;
+                    sb.Append(" vel=").Append(v.X.ToString("F4")).Append(',').Append(v.Y.ToString("F4"))
+                      .Append(" v2=").Append(v2.ToString("F5"))
+                      .Append(" atRest=").Append(v2 < 0.0025f ? 1 : 0)
+                      .Append(" force=").Append(f.X.ToString("F4")).Append(',').Append(f.Y.ToString("F4"))
+                      .Append(" idle=").Append(idle.ToString("F3"))
+                      .Append(" sleeping=").Append(sleeping ? 1 : 0);
+                }
+
+                try { if (TryReadTarget(e, out string tgtDesc, out _)) sb.Append(' ').Append(tgtDesc); } catch { }
+
+                ModLogger.Info(sb.ToString());
+            }
+            catch { }
+        }
+
         private static void EnsureAnimProbe()
         {
             if (_animProbeInit) return;

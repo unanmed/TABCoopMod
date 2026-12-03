@@ -905,6 +905,7 @@ namespace TABCoopMod.Sync
         private static int _verifiedChecksumCycles;
         private static bool _econEarlyBypassUsed;
         private static bool _driftOnsetLogged;
+        private static int _onsetStateSenderLogged;
         private static int _posSyncSeq;
 
         // Modal / engine pause keepalive & E2E command latency telemetry
@@ -1101,6 +1102,7 @@ namespace TABCoopMod.Sync
             _verifiedChecksumCycles = 0;
             _econEarlyBypassUsed = false;
             _driftOnsetLogged = false;
+            _onsetStateSenderLogged = 0;
             _hostLastPauseKeepaliveSentTicks = -100000.0;
             _clientHostPauseKeepaliveUntilTicks = -1.0;
             _clientHostPausedTick = -1;
@@ -7745,6 +7747,7 @@ namespace TABCoopMod.Sync
                             $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {onsetLine}{Environment.NewLine}");
                     }
                     catch { }
+                    ReloadFingerprint.LogEntityStateOnset("receiver", maxEnt, item.Tick, $"maxD={item.MaxDelta:F3}");
                 }
 
                 double alignNow = DXHelper_Environment.Ticks;
@@ -9558,6 +9561,11 @@ namespace TABCoopMod.Sync
 
                     float rmsDelta = drifted001 > 0 ? (float)Math.Sqrt(sumSq / drifted001) : 0f;
                     float nearPlayerRms = nearPlayerDrifted001 > 0 ? (float)Math.Sqrt(nearPlayerSumSq / nearPlayerDrifted001) : 0f;
+                    if (maxDelta >= 0.05f && maxDeltaId != 0 && _onsetStateSenderLogged < 3)
+                    {
+                        _onsetStateSenderLogged++;
+                        ReloadFingerprint.LogEntityStateOnset("sender", DXGame.Current?.GetEntityByID(maxDeltaId), simTick, $"maxD={maxDelta:F3}");
+                    }
                     bool exceededThreshold = maxDelta >= MaxAsyncTeleportCells;
                     bool emergencyPosOverride = maxDelta >= 3.5f || rmsDelta >= 1.2f;
                     bool effectiveApplyPos = apply && (flagApplyPos || emergencyPosOverride);

@@ -558,3 +558,17 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
   （此前已排除"摧毁刷怪"，但持续刷怪（噪声/士兵）不能排除）。
 - 若 `OnRender` 被 Harmony 拒绝改写，会打印 `Skipped patch class UnitGeneratorSpawnTimingPatch`。
 - 已构建安装（SHA 7293B63E…），待测。仅日志，不动模拟/网络/帧逻辑。
+
+## 45. 诊断 A：首个位置分叉实体的子状态 dump（[OnsetState]）
+
+- 目的：漂移时不再只知道"位置变了"，而是同时记录该实体的子状态，找**哪个子状态最先不同**。
+- 新增只读：
+  - `LockstepClock.NativePhysicsDirectAccessor`：`ReadForce` / `ReadIdleTime` / `IsBodySleeping`。
+  - `ReloadFingerprint.LogEntityStateOnset(role, entity, tick, tag)`：输出
+    `[OnsetState] role= tag= tick= id= type= pos= physDis= vel= v2= atRest= force= idle= sleeping= tgt= pn= head=`
+    （CMovable 目标/路径头复用 `TryReadTarget`）。
+- 调用点：
+  - **sender 侧**（比较循环算出 `maxDeltaId` 处）：`maxDelta>=0.05 && maxDeltaId!=0` 的前 3 次，tag=sender。
+  - **receiver 侧**（`[DriftOnset]` 处，应用 diff 时）：一次，tag=receiver。
+- 用法：两端日志里找**同一 id** 的 `[OnsetState]`，对比 vel/v²/force/idle/sleeping/tgt/pn/physDis 哪个先不同。
+- 已构建安装（SHA 140D22D7…），仅日志、不动模拟。
