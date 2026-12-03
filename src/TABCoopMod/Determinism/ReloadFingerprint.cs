@@ -2,6 +2,7 @@ using System;
 using System.Reflection;
 using System.Text;
 using DXVision;
+using HarmonyLib;
 using TABCoopMod.Core;
 
 namespace TABCoopMod.Determinism
@@ -167,6 +168,29 @@ namespace TABCoopMod.Determinism
               .Append(':').Append(F2(vx)).Append(',').Append(F2(vy)).Append(';');
         }
 
+        internal static bool IsActive => _remainingTicks > 0;
+        private static bool RoamLogActive => _remainingTicks > 0 && _tickIndex <= 9000;
+
+        internal static void LogRoam(DXEntity owner, System.Drawing.PointF? tgt)
+        {
+            if (!RoamLogActive || owner == null) return;
+            float nvx = 0f, nvy = 0f;
+            var b = owner.Body;
+            if (b != null)
+            {
+                if (LockstepClock.NativePhysicsDirectAccessor.IsEnabled && b.Handle != IntPtr.Zero)
+                {
+                    var nv = LockstepClock.NativePhysicsDirectAccessor.ReadVel(b.Handle);
+                    nvx = nv.X; nvy = nv.Y;
+                }
+                else { nvx = b.Velocity.X; nvy = b.Velocity.Y; }
+            }
+            float v2 = nvx * nvx + nvy * nvy;
+            int bt = v2 < 0.0025f ? 1 : 0;
+            string tg = tgt.HasValue ? (F2(tgt.Value.X) + "," + F2(tgt.Value.Y)) : "-";
+            ModLogger.Info($"[ReloadFP-ROAM] t={DXGame.Current?.IAIterationInt ?? -1} id={owner.ID} Type={owner.GetType().Name} pos={F2(owner.Position.X)},{F2(owner.Position.Y)} v2={F2(v2)} bt={bt} tgt={tg}");
+        }
+
         private static void EnsureAnimProbe()
         {
             if (_animProbeInit) return;
@@ -214,10 +238,33 @@ namespace TABCoopMod.Determinism
                     break;
                 }
             }
+            float v2 = nvx * nvx + nvy * nvy;
+            int bt = v2 < 0.0025f ? 1 : 0;
+            bool hasTgt = false;
+            float tgtx = 0f, tgty = 0f;
+            int pn = -1;
+            EnsureMovableProbe();
+            if (comps != null && _cMovableType != null)
+            {
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    var mc = comps[i];
+                    if (mc == null || !_cMovableType.IsInstanceOfType(mc)) continue;
+                    object tv = _pMovableTarget?.GetValue(mc);
+                    if (tv is System.Drawing.PointF ptp) { tgtx = ptp.X; tgty = ptp.Y; hasTgt = true; }
+                    object pv = _pMovablePath?.GetValue(mc);
+                    pn = pv is System.Collections.ICollection col ? col.Count : 0;
+                    break;
+                }
+            }
             if (special) sb.Append('*');
             sb.Append(e.ID).Append(':').Append(e.GetType().Name).Append(':').Append(F2(e.Position.X)).Append(',').Append(F2(e.Position.Y))
               .Append(":nv=").Append(F2(nvx)).Append(',').Append(F2(nvy))
+              .Append(":v2=").Append(F2(v2)).Append(":bt=").Append(bt)
               .Append(":as=").Append(animStart).Append(":ap=").Append(F2(animProg));
+            if (hasTgt) sb.Append(":tgt=").Append(F2(tgtx)).Append(',').Append(F2(tgty));
+            else sb.Append(":tgt=-");
+            sb.Append(":pn=").Append(pn);
             if (!found) sb.Append(":nosprite");
             sb.Append(';');
         }
@@ -330,5 +377,40 @@ namespace TABCoopMod.Determinism
         }
 
         private static string F2(float v) => v.ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Debug-only: log every roaming-cell pick (ZXBehaviour's PickRoamingCell OnOpen) with tick,
+    /// owner id/type/pos, native speed²/at-rest, and the chosen target cell. Confirms whether the
+    /// same zombie picks a roam cell on different ticks / with a different target across peers.
+    /// </summary>
+    [HarmonyPatch]
+    internal static class ReloadFingerprintRoamPatch
+    {
+        private static MethodBase TargetMethod()
+        {
+            var tBeh = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXBehaviour);
+            if (tBeh == null) return null;
+            var fRoam = tBeh.GetField(ObfuscatedSymbols.Field_ZXBehaviour_PickRoamingCell,
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            object nRoam = fRoam?.GetValue(null);
+            var dOpen = nRoam != null
+                ? AccessTools.Property(nRoam.GetType(), "OnOpen")?.GetValue(nRoam) as Delegate
+                : null;
+            return dOpen?.Method;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(object __0)
+        {
+            if (!ReloadFingerprint.IsActive || __0 == null) return;
+            try
+            {
+                DXEntity owner = GameBridge.GetBDataOwner(__0);
+                System.Drawing.PointF? tgt = GameBridge.GetBDataTargetPosition(__0);
+                ReloadFingerprint.LogRoam(owner, tgt);
+            }
+            catch { }
+        }
     }
 }
