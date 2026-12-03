@@ -18,12 +18,16 @@ namespace TABCoopMod.Determinism
         private const int DetailTicks = 30;    // per-entity (zombie) detail for the first 1s after reload
         private const int SparseUnitDetailInterval = 30; // unit detail every 1s over the whole window
         private const int ProjectileDetailTicks = 300;   // full projectile detail for the first 10s
+        private const int TargetLogTicks = 6000;         // log target/path changes for the first ~3.3 min
+        private const int TargetSampleInterval = 30;     // sample target/path every 1s
         private static int _remainingTicks;
         private static int _tickIndex;
         private static Type _typeProyectile;
         private static bool _projTypeResolved;
         private static ulong _prevCorpseSum;
         private static int _prevCorpseCount = -1;
+        private static readonly System.Collections.Generic.Dictionary<ulong, string> _prevTargetState =
+            new System.Collections.Generic.Dictionary<ulong, string>();
 
         private static bool _movableProbeInit;
         private static Type _cMovableType;
@@ -46,6 +50,7 @@ namespace TABCoopMod.Determinism
             _tickIndex = 0;
             _prevCorpseSum = 0UL;
             _prevCorpseCount = -1;
+            _prevTargetState.Clear();
             if (_remainingTicks <= 0) return;
             var game = DXGame.Current;
             string role = Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost ? "Host" : "Client";
@@ -94,6 +99,16 @@ namespace TABCoopMod.Determinism
                         isCorpse = life <= 0;
                     }
                     bool isUnit = !isZombie && !isStructure && !isPick && !isProj && GameBridge.IsPlayerEntity(e);
+
+                    if ((isZombie || isUnit) && _tickIndex <= TargetLogTicks && (_tickIndex % TargetSampleInterval == 0)
+                        && TryReadTarget(e, out string tgtDesc, out string tgtPacked))
+                    {
+                        if (!_prevTargetState.TryGetValue(e.ID, out string prevTgt) || prevTgt != tgtPacked)
+                        {
+                            _prevTargetState[e.ID] = tgtPacked;
+                            ModLogger.Info($"[ReloadFP-TGT] t={game.IAIterationInt} id={e.ID} Type={e.GetType().Name} pos={F2(e.Position.X)},{F2(e.Position.Y)} {tgtDesc}");
+                        }
+                    }
 
                     bool detailed = _tickIndex <= DetailTicks;
                     bool sparseUnit = detailed || (_tickIndex % SparseUnitDetailInterval == 0);
@@ -189,6 +204,37 @@ namespace TABCoopMod.Determinism
             int bt = v2 < 0.0025f ? 1 : 0;
             string tg = tgt.HasValue ? (F2(tgt.Value.X) + "," + F2(tgt.Value.Y)) : "-";
             ModLogger.Info($"[ReloadFP-ROAM] t={DXGame.Current?.IAIterationInt ?? -1} id={owner.ID} Type={owner.GetType().Name} pos={F2(owner.Position.X)},{F2(owner.Position.Y)} v2={F2(v2)} bt={bt} tgt={tg}");
+        }
+
+        private static bool TryReadTarget(DXEntity e, out string desc, out string packed)
+        {
+            desc = string.Empty;
+            packed = string.Empty;
+            if (e == null) return false;
+            EnsureMovableProbe();
+            var comps = e.Components;
+            if (comps == null || _cMovableType == null) return false;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
+                if (c == null || !_cMovableType.IsInstanceOfType(c)) continue;
+                object tv = _pMovableTarget?.GetValue(c);
+                bool has = tv is System.Drawing.PointF;
+                float tx = 0f, ty = 0f;
+                if (has) { var p = (System.Drawing.PointF)tv; tx = p.X; ty = p.Y; }
+                object pv = _pMovablePath?.GetValue(c);
+                int pn = 0;
+                int hx = -1, hy = -1;
+                if (pv is System.Collections.IList list)
+                {
+                    pn = list.Count;
+                    if (pn > 0 && list[0] is System.Drawing.Point hp) { hx = hp.X; hy = hp.Y; }
+                }
+                desc = $"tgt={(has ? F2(tx) + "," + F2(ty) : "-")} pn={pn} head={(hx >= 0 ? hx + "," + hy : "-")}";
+                packed = $"{(has ? 1 : 0)}|{tx:F2}|{ty:F2}|{pn}|{hx}|{hy}";
+                return true;
+            }
+            return false;
         }
 
         private static void EnsureAnimProbe()
