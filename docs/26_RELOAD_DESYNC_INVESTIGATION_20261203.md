@@ -115,3 +115,29 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
 - `DXPhysicBody`：除 managed `PhysicVelocity/Force` 外，再清 managed `Velocity`、`PositionComputed/
   LastPositionComputed/PhysicPosition = Position`，并写原生 `cpBody.v/f = 0`。
 - 若归一后自动同步仍漂，则剩余为原生接触非确定性（另议）。
+
+## 9. 上游 v0.2.23 已针对此问题（2026-12-03 确认）
+
+- 上游 `upstream/master` v0.2.23（提交 `a5c50a0`）新增重载归一化，正对应本调查结论：
+  - 新 `ZXGameResetWorldStatePatch`（hook `ZXGame.ResetWorldState`，`#=zFi4bPug=`）：
+    - Prefix：`InvalidateAllStage4Caches()`；
+    - Postfix：`DXPhysicWorld.PostMethods.Clear()`、**`DXEntityPool.Clear()`**、`DXPool.Clear()`、
+      `ZeroGameClockForWorldReset(DXGame.Current)`。
+  - `ZeroGameClockForWorldReset`：`GameTime=0`、`IAIteration=0`、`IAIterationInt=0`、
+    `LastGameTimeIAUpdate=0`、`LastGameTimeUpdatePhysics=0`。
+  - `DXPhysicWorld.Clear` 补丁额外 **`DXEntityPool.Clear()`**（日志改为 reset cpSpace, DXEntityPool, DXPool）。
+  - 扩展 `NormalizeMovablesAndPhysicsState`：`e.LastPosition = e.Position`；`body.Velocity = Empty`；
+    `body.PositionComputed = e.Position`；`body.LastPositionComputed = e.Position`；多阵营下归一并
+    `CMovable` 质量与快速跑步长。
+- 我方版本（0.2.22 + 6p）**缺少以上**：只 `DXPool.Clear()`；无 `ZXGameResetWorldStatePatch`；无
+  `ZeroGameClockForWorldReset`；`NormalizeMovablesAndPhysicsState` 只清 managed `PhysicVelocity/Force`。
+  → “局内重载瞬态残留继承”问题**确实存在**。
+- 机制解释（与实测吻合）：`DXEntityPool` 未清 → 池化实体/组件带旧瞬时态（CMovable gait/路径、CSprite 动画等）
+  被重载复用；GameTime 未归零 + body/LastPosition 未对齐 → 重载后从“已发散”的旧状态继续；同步态重载
+  （F9）因旧状态相同所以不漂。
+- 建议移植（只取重载归一化，不含 v0.2.23 的 Workshop/多阵营等无关改动）：
+  1. `DXPhysicWorldClearPatch` 加 `DXEntityPool.Clear()`。
+  2. 新增 `ZXGameResetWorldStatePatch` + `ZeroGameClockForWorldReset`（hook `Method_ZXGame_ResetWorldState`，
+     符号我们已有）。
+  3. `NormalizeMovablesAndPhysicsState` 增加 `e.LastPosition=e.Position`、`body.Velocity=Empty`、
+     `PositionComputed/LastPositionComputed=e.Position`（多阵营质量/步长块可选一起带）。
