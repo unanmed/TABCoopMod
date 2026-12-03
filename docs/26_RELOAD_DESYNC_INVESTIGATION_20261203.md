@@ -328,3 +328,15 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
   很可能是 **CMovable 的 Path/TargetPosition/路点（寻路结果）** 在两端不同或在不同的 tick 重算。
 - 下一步：对“有路径的僵尸”加日志（`[ReloadFP-PATH]`：tick/id/type/pos/target/pathCount/pathHead/pathProgress），
   重点看 202740 前后的 WorkerA 及其它首批分叉僵尸的路径/目标是否不同。
+
+## 23. 新增 `[ReloadFP-TGT]`（所有目标/路点变化）
+
+- 提交 `47e8962`（debug，已装机 SHA `F6D19E1C…`）：对僵尸/单位，每 30 tick（1s）采样
+  `CMovable.TargetPosition + Path.Count + Path[0]`，**仅在目标/路径变化时**输出：
+  `[ReloadFP-TGT] t=<> id=<> Type=<> pos=<> tgt=(x,y|-) pn=<> head=(x,y|-)`，覆盖重载后前 6000 tick（~3.3 分钟）。
+- 目的：确认**目标/路点变化**是否早于首次位置漂移（上轮首个位置漂移在 Tick 202740 WorkerA），
+  从而判断根因是“随机目标/移动方式选择”还是单纯物理漂移。
+- 判读：
+  - 若 202740 之前出现某僵尸（如 WorkerA）的 `[ReloadFP-TGT]` 目标/路径两端不同 →
+    支持“目标/路点选择是根因”。
+  - 若目标/路径在位置漂移前完全一致、之后再分叉 → 目标选择是下游，seed 仍是物理/时序。
