@@ -587,3 +587,36 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
 - → 在"async 关 + 5A 关 + 5C 关"前提下，**Stage 5B 行为 LOD 是漂移出现的必要环节**（必要不充分：round2 全开也偶发干净）。
 - 注意：单轮干净不等于证明（round2 全开也干净过）；需**多跑几轮"只关 5B"**确认一致性。
 - 下一步：静态审查 5B 的跳过判定输入（`ShouldSkipZombieBehaviourThisTick` / zone 标志 / `LayerActivity` / `StateBit_MovableMarchFar`）为何可能两端不同。
+
+## 48. 阶段结论汇总（截至本轮，多因+放大器）
+
+### 已确认的确定性基线
+- **全关**（`TABCOOP_DISABLE_ZOMBIE_DORMANCY=1` + `TABCOOP_DISABLE_BEHAVIOUR_LOD=1` + `TABCOOP_DISABLE_PHYS1_BYPASS=1` + `TABCOOP_DISABLE_ASYNC_TICK=1`）：
+  - 两次独立测试均 **19.4k tick 全程零分叉**（z/s/mod/ordB/dorm/dyn/iter/rngS/rngA/rngSc 全一致；SOFT/TRANSIENT/HARD=0），
+    即使两端帧率 ~30fps vs ~15fps。
+  - 仅 `o`(+2 已知 client-only 实体) 和 `rngR`(渲染流) 分叉——均为预期隔离项。
+- 因此：**根因/触发机制基本囊括在这几个环境变量覆盖的 LOD/异步机制内**。
+
+### 已确认的触发源（至少两个，独立）
+- **Stage 5B 行为 LOD**：dorm 关 + 5C 关 + async 关、**5B 开** → 漂（首漂为僵尸）。
+- **dorm(5A) + 5C**：5B 关 + async 关、**dorm 开**（自动带起 5C，因为 `TryRunFilteredStartUpdatePhysics` 要求 `EffectiveDormancyEnabled` 且 dormant≥256）→ 漂（首漂 ZombieWeakA）。二者尚需用 `DISABLE_PHYS1_BYPASS` 再拆一次（dorm 开 + 5C 关）。
+- **共同点**：都通过"**跳过某些实体的行为/物理更新**"制造分裂 → 位置先漂，再级联。
+
+### 已排除
+RNG 四条流（synced/aux/scene 一致；rngR 分叉但隔离）、GameTime(`gt` 全程一致)、物理子步数(`iter` 一致)、
+实体/物理体顺序(`ordB` 迟于位置)、刷怪时序（摧毁/持续均 byte-identical；`[GenSpawn]` 多轮 330/352/369 批全同）、
+异步 tick（关掉仍漂）、相机（动/不动无影响）、预感知预计算（默认关）、音频（`PickFromList` 走 rngR/隔离，`syncFp` 355/355 一致，不改逻辑 RNG）。
+
+### 代码级机制（静态）
+- 5A dorm：远场、`bodyAtRest`(原生物理 `v²<0.0025`) 且无 Urgent/AttackCC/HasGoal → 跳过行为，`phase%60` 刷新。
+- 5B：`skipLodStep` = 逻辑 tick 相位 + `MovableMarchFar`(`distSq>4` 阈值) + zone flags；跳过 `ZXBehaviour.Run` + `CMovable` 转向/卡住检查。
+- 5C：对 resting dormant 体跳过 `StartUpdatePhysics`(`v²<0.0001 && force==0`)，**依赖 dorm 开启**。
+- `WatchIntervalGate`：`num∈{1,3,5}` 由迷雾→替换为 **15 格玩家邻近**（离散 5x 节奏开关，放大器）。
+- `Wait/WaitSeconds` 用 **GameTime**（同步）；`CurrentFrameIAFactor` 仅视觉插值；`LayerActivity` 衰减用 `IsFrameIAModule`(逻辑 tick)。
+
+### 尚缺的一环
+- 出现"**士兵先漂**"的轮次 → 说明还有作用于**单位**的原因（dorm/5B/5C 主要作用于僵尸）。候选：**async**（唯一影响所有实体的开关）或非环境变量原因，也可能是 `[DriftOnset]` 只报 max-delta 造成的**上报口径假象**。
+- 需加：**低阈值、最早分叉实体列表**（id/类型/delta，而非仅 max-delta）+ 每 tick `zmtgt/zfar/zhgt/zflag` 哈希，用于给每次事件按类别归因。
+
+### 当前仪器（留在 debug 分支）
+`[ReloadFP]` 的 `rngS/rngA/rngR/rngSc/ordE/ordB`、`[ReloadFP-O/Z/-ANIM/-ROAM/-TGT]`、`[GenSpawn]`、`[OnsetState]`、持久化 `TABCoopMod.drift_onsets.log`。
