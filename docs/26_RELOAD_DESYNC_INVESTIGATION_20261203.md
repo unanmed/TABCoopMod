@@ -572,3 +572,18 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
   - **receiver 侧**（`[DriftOnset]` 处，应用 diff 时）：一次，tag=receiver。
 - 用法：两端日志里找**同一 id** 的 `[OnsetState]`，对比 vel/v²/force/idle/sleeping/tgt/pn/physDis 哪个先不同。
 - 已构建安装（SHA 140D22D7…），仅日志、不动模拟。
+
+## 46. 音频流排除 + 第八轮隔离出 Stage 5B
+
+### 音频随机流（排除为逻辑根因）
+- `ZXSystemAudio.PickFromList/PickWeightedVoice` 用 `DXRandom.Global.Next(...)`；音频上下文下 getter 返回 `GetRenderGlobalRandom()`（rngR，隔离流）。
+- 干净轮（round2）逐 tick 对比：**`syncFp` 355/355 完全一致**；`renderFp` 有 33/355 不同；`args`（洗牌后列表）347/355 相同，8 条差异是**完全不同的音效事件**（如 Scream vs Harvest），不是同一事件换变体。
+- 结论：音频选音走**隔离的渲染/事件流**，**从不改变 synced 逻辑 RNG**（rngS/rngSc 在漂移轮也始终一致）→ 音频只能是观测/放大器，**不是逻辑漂移原因**。"尸潮语音不漂"符合不同音频路径/稳定选择。
+
+### 第八轮：全 LOD/async 关闭 → 完全确定
+- 配置：`TABCOOP_DISABLE_ASYNC_TICK=1`（async1=0）、`TABCOOP_DISABLE_ZOMBIE_DORMANCY=1`（zDorm=0）、`TABCOOP_DISABLE_BEHAVIOUR_LOD=1`（behSkip=0）、`TABCOOP_DISABLE_PHYS1_BYPASS`（physFor1 skip=0）；帧率一端 33ms、一端 69ms。
+- 结果：19,394 tick 内 **z/s/mod/ordB/rngS/rngA/rngSc/dyn/dorm/iter 全部无分叉；SOFT/TRANSIENT/HARD=0**。
+- 对比第六轮（async 关 + 5A 关 + **5B 开** + 5C 关）→ **漂**。两轮仅差 **5B**。
+- → 在"async 关 + 5A 关 + 5C 关"前提下，**Stage 5B 行为 LOD 是漂移出现的必要环节**（必要不充分：round2 全开也偶发干净）。
+- 注意：单轮干净不等于证明（round2 全开也干净过）；需**多跑几轮"只关 5B"**确认一致性。
+- 下一步：静态审查 5B 的跳过判定输入（`ShouldSkipZombieBehaviourThisTick` / zone 标志 / `LayerActivity` / `StateBit_MovableMarchFar`）为何可能两端不同。
