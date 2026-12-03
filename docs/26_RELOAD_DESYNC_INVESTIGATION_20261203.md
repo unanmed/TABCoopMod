@@ -230,3 +230,15 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
   2. 原生接触/求解器或线程时序的非确定性（同机两进程）。
 - 下一步诊断：针对首漂实体（harpy + 普通僵尸）记录 `CurAnim/TimeAnimationStart/AnimProgress/nv`，覆盖整个窗口，
   确认动画状态是否在首漂处先分叉；或直接把动画相位改成逻辑 tick 确定做修复尝试。
+
+## 17. 动画日志 + 帧率限制测试准备（2026-12-03）
+
+- 静态：`ZX.Entities.ZombieVenom`/`ZombieHarpy` 子类几乎为空（仅 `FactorDelayPathFindingPerformace` 等）；
+  `ZombieVenomAttack` 也空；特殊逻辑在通用 `CMovable`(跳跃)、`CSprite`(动画)、武器/抛射组件里，静态难定位。
+- 新增 `[ReloadFP-ANIM]`（提交 `e79d132`，已装机 SHA `B437B335…`）：每 ~1s 输出所有 **Harpy/Venom**
+  （前缀 `*`）及 5 个普通僵尸采样：`id:Type:pos:nv:as=<TimeAnimationStart>:ap=<AnimProgress>`，
+  用于确认动画状态是否先于位置/速度分叉。
+- 帧率限制：已有 `TABCOOP_SIM_MIN_FRAME_MS`（每帧最低耗时 ms，模拟低 FPS 端）。可只给一个实例设大值
+  （如 33≈30fps、66≈15fps、100≈10fps），拉大两端帧率差，观察不同步概率是否升高。
+- 建议测试：一个实例正常，另一个设 `TABCOOP_SIM_MIN_FRAME_MS=66/100`，读稳固防线档、空转 20 分钟；
+  对比 `[ReloadFP-ANIM]` 中 Harpy/Venom 的 `as/ap` 是否先分叉。
