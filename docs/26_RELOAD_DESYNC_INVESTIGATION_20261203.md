@@ -89,3 +89,29 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
 
 下一步（静态）：反编译 `CMovable`/`CSprite` 枚举这些字段，确认 `.zxsav` 是否保存；对未保存且影响力/速度的
 字段，在重载时做**确定性归一**（使重载结果完全由快照决定，而不依赖重载前的内存状态）。
+
+## 8. CMovable / CSprite 字段静态审计（2026-12-03）
+
+- 二者**未见自身 Read/Write/Serialize 方法**（存档序列化在别处/基类处理），故无法从类型直接判定
+  哪些字段被存档保存；下面按“影响力/速度/步态/动画”的瞬时字段列出，作为“重载继承”候选。
+- `CMovable` 候选（obf=混淆名）：
+  - `#=zx1L3mWRqDcT7` `TargetPosition`（指纹里 `tgt` 匹配 → 可能被保存/恢复）
+  - `#=zzsKawqw=` / `#=z9teJYIu8Eo6C` / `#=zdzxO_Le$3wwY` 路径列表（`pn` 只记 count，内容/索引进度未校验）
+  - `#=z0l82Y9z76YJp58yPhQ==` gait 因子（步态力）
+  - `#=ziMavkfK9ZJji` `PathFindingRequest`（待处理寻路）
+  - `#=zLnAE$gO8EOG2` 缓存速度（mod 已在 `NormalizeMovablesAndPhysicsState` 重算）
+  - 多个 `PointF`（`float.MinValue` 初值）转向/平滑态、多个 bool（stuck/waiting 等）
+- `CSprite` 候选：
+  - `#=zbBN4HvXVWuDv` `AnimProgress`（CMovable 步态/跳跃读它）
+  - `TimeAnimationStart`（public int；动画开始时设为 `GameTimeInt - (int)ID % Duration`）
+  - `#=za7pUzvqbWjrs` `SpriteAnimation`（当前动画）
+
+### 建议的确定性归一（重载基线补充）
+
+目标：让重载后的结果完全由“快照 + 确定性推导”决定，不继承重载前内存。
+- `CSprite`：对所有 sprite 设 `TimeAnimationStart = GameTimeInt - ((int)ID % Duration)` 并重算
+  `AnimProgress`（可复用 `CMovableSpriteProgressSyncPatch` 的反射字段）。
+- `CMovable`：清 `PendingPathRequest`、重置路径索引进度/gait 到确定初值（或按 `TargetPosition` 重算）。
+- `DXPhysicBody`：除 managed `PhysicVelocity/Force` 外，再清 managed `Velocity`、`PositionComputed/
+  LastPositionComputed/PhysicPosition = Position`，并写原生 `cpBody.v/f = 0`。
+- 若归一后自动同步仍漂，则剩余为原生接触非确定性（另议）。
