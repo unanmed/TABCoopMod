@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
@@ -45,7 +45,7 @@ namespace TABCoopMod.Determinism
 
         /// <summary>
         /// True while a save/level is being loaded. During load, DXRandom.Global draws must use the
-        /// seeded shared instance. NOTE: DXGuid is deliberately NOT routed through this flag — doing
+        /// seeded shared instance. NOTE: DXGuid is deliberately NOT routed through this flag 窶・doing
         /// so gave load-time temp/UI objects synced low IDs, polluting the entity set with a
         /// process-varying count. Load-time GUIDs stay local (high bit) and excluded from hashing.
         /// </summary>
@@ -998,7 +998,7 @@ namespace TABCoopMod.Determinism
                             idx++;
                             resetCount++;
                         }
-                        catch { /* closed generic not constructible for this T — skip */ }
+                        catch { /* closed generic not constructible for this T 窶・skip */ }
                     }
                     var arr = new DXRandom[_sharedBehaviourRandoms.Count];
                     _sharedBehaviourRandoms.Values.CopyTo(arr, 0);
@@ -1378,7 +1378,7 @@ namespace TABCoopMod.Determinism
         }
 
         /// <summary>
-        /// Runs on the main thread from ZXSystemGameLevel.#=zwK_pUIeRBpbp Postfix — the first moment
+        /// Runs on the main thread from ZXSystemGameLevel.#=zwK_pUIeRBpbp Postfix 窶・the first moment
         /// the loaded level is fully restored. Calibrates synced entity IDs, sorts update order,
         /// seeds level RNG and zero-phases the logic/physics clocks.
         /// </summary>
@@ -1433,7 +1433,7 @@ namespace TABCoopMod.Determinism
                         }
 
                         ApplyDeterministicLevelBaseline(seed, snapshotCounter);
-                        ReloadFingerprint.Start(900);
+                        ReloadFingerprint.Start();
                         PausedBySession = true;
                         var hostGame = DXGame.Current;
                         if (hostGame != null)
@@ -1458,7 +1458,7 @@ namespace TABCoopMod.Determinism
 
                     // Client: apply baseline and keep paused until Host sends SessionStart.
                     ApplyDeterministicLevelBaseline(seed, snapshotCounter);
-                    ReloadFingerprint.Start(900);
+                    ReloadFingerprint.Start();
                     PausedBySession = true;
                     var clientGame = DXGame.Current;
                     if (clientGame != null)
@@ -7896,8 +7896,8 @@ namespace TABCoopMod.Determinism
     }
 
     /// <summary>
-    /// Allows explicit engine clock resets via DXGame.SetGameTime(double) — e.g. when starting a
-    /// New Survival or Custom Map after returning from a previous match — so GameTime/IAIterationInt
+    /// Allows explicit engine clock resets via DXGame.SetGameTime(double) 窶・e.g. when starting a
+    /// New Survival or Custom Map after returning from a previous match 窶・so GameTime/IAIterationInt
     /// do not inherit the previous match's colony days while GameTimeIsolationPatch is active.
     /// </summary>
     [HarmonyPatch(typeof(DXGame), nameof(DXGame.SetGameTime), new[] { typeof(double) })]
@@ -11516,3 +11516,4 @@ namespace TABCoopMod.Determinism
         }
     }
 }
+

@@ -13,8 +13,10 @@ namespace TABCoopMod.Determinism
     /// </summary>
     internal static class ReloadFingerprint
     {
-        private const int DefaultTicks = 900; // 30s @ 30Hz
-        private const int DetailTicks = 30;   // per-entity detail for the first 1s after reload
+        private const int DefaultTicks = 9000; // 300s @ 30Hz (overridable via TABCOOP_RELOAD_FP_TICKS)
+        private const int DetailTicks = 30;    // per-entity (zombie) detail for the first 1s after reload
+        private const int SparseUnitDetailInterval = 30; // unit detail every 1s over the whole window
+        private const int ProjectileDetailTicks = 300;   // full projectile detail for the first 10s
         private static int _remainingTicks;
         private static int _tickIndex;
         private static Type _typeProyectile;
@@ -27,8 +29,13 @@ namespace TABCoopMod.Determinism
         private static PropertyInfo _pMovableTarget;
         private static PropertyInfo _pMovablePath;
 
-        internal static void Start(int ticks = DefaultTicks)
+        internal static void Start(int ticks = -1)
         {
+            if (ticks < 0)
+            {
+                string env = Environment.GetEnvironmentVariable("TABCOOP_RELOAD_FP_TICKS");
+                ticks = int.TryParse(env, out int v) && v > 0 ? v : DefaultTicks;
+            }
             _remainingTicks = Math.Max(0, ticks);
             _tickIndex = 0;
             _prevCorpseSum = 0UL;
@@ -78,11 +85,10 @@ namespace TABCoopMod.Determinism
                     }
                     bool isUnit = !isZombie && !isStructure && !isPick && !isProj && GameBridge.IsPlayerEntity(e);
 
-                    if (_tickIndex <= DetailTicks)
-                    {
-                        if (isUnit) AppendDetail(uDetail, e, false, full: true);
-                        else if (isZombie) AppendDetail(zDetail, e, isCorpse, full: false);
-                    }
+                    bool detailed = _tickIndex <= DetailTicks;
+                    bool sparseUnit = detailed || (_tickIndex % SparseUnitDetailInterval == 0);
+                    if (isUnit && sparseUnit) AppendDetail(uDetail, e, false, full: true);
+                    else if (isZombie && detailed) AppendDetail(zDetail, e, isCorpse, full: false);
 
                     ulong h = HashEntity(e, isProj);
                     allSum += h; allN++;
@@ -107,13 +113,13 @@ namespace TABCoopMod.Determinism
 
             ModLogger.Info($"[ReloadFP] t={game.IAIterationInt} i={_tickIndex} gt={game.GameTimeInt} all={allN}/{allSum:X16} z={zN}/{zSum:X16} c={cN}/{cSum:X16} u={uN}/{uSum:X16} p={pN}/{pSum:X16} k={kN}/{kSum:X16} s={sN}/{sSum:X16} o={oN}/{oSum:X16} dyn={LockstepClock.SyncedDynamicBodyCount} mod={LockstepClock.SyncedModifiedBodyCount} dorm={ZombieSimulationLodManager.LastTickDormantZombieCount} iter={AdaptivePhysicsStepPatch.CurrentIterations} async={(DeterministicSandboxPatches.IsAsyncTickInFlight ? 1 : 0)}");
 
-            if (_tickIndex <= DetailTicks)
-            {
+            if (_tickIndex <= DetailTicks || (_tickIndex % SparseUnitDetailInterval == 0))
                 ModLogger.Info($"[ReloadFP-U] t={game.IAIterationInt} n={uN} {uDetail}");
-                ModLogger.Info($"[ReloadFP-Z] t={game.IAIterationInt} n={zN + cN} {zDetail}");
-            }
 
-            if (pN > 0)
+            if (_tickIndex <= DetailTicks)
+                ModLogger.Info($"[ReloadFP-Z] t={game.IAIterationInt} n={zN + cN} {zDetail}");
+
+            if (pN > 0 && _tickIndex <= ProjectileDetailTicks)
                 ModLogger.Info($"[ReloadFP-Proj] t={game.IAIterationInt} n={pN} {projSb}");
 
             if (cN != _prevCorpseCount || cSum != _prevCorpseSum)
