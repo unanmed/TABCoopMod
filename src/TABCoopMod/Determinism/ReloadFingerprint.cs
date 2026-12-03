@@ -13,7 +13,7 @@ namespace TABCoopMod.Determinism
     /// </summary>
     internal static class ReloadFingerprint
     {
-        private const int DefaultTicks = 9000; // 300s @ 30Hz (overridable via TABCOOP_RELOAD_FP_TICKS)
+        private const int DefaultTicks = 36000; // 1200s (20 min) @ 30Hz (overridable via TABCOOP_RELOAD_FP_TICKS)
         private const int DetailTicks = 30;    // per-entity (zombie) detail for the first 1s after reload
         private const int SparseUnitDetailInterval = 30; // unit detail every 1s over the whole window
         private const int ProjectileDetailTicks = 300;   // full projectile detail for the first 10s
