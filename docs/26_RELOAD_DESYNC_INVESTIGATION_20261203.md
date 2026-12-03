@@ -293,3 +293,22 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
 - 下一步（建议）：
   1. 在 ANIM/Z 明细里加 `CMovable.TargetPosition`/路径（`tgt/pn`），直接确认分叉僵尸的目标点是否不同。
   2. 静态审计僵尸 wander/目标选择的 RNG 来源与抽取时机（是否按渲染帧抽取、是否重种、是否与其他流共享）。
+
+## 21. 游走随机数机制（静态）+ 新增 ROAM/ANIM 目标日志
+
+- **游走目标代码**（`ZXBehaviour.#=zxLay8zPafKGD` 节点委托）：
+  `x = DXBehaviour<BData>.GlobalRandom.NextSign()*NextFloat(MinRoamingDist, MaxRoamingDist+1)`，`y` 同理，
+  相对当前格偏移。
+- **随机数实际是“按实体作用域化”的**：`genrand_uint32` 补丁（`LockstepClock.cs:7079-7086`）在非渲染流且
+  有 `ZXBehaviour.Run` 作用域时，把任意 `DXRandom` 的抽取替换成
+  `TryNextScopedRandomUInt` = `hash(entityId, domain, seed, **tick**, **drawIdx**)`。
+  → 与遍历顺序/共享流无关，但**依赖 tick 与 drawIdx**。
+- **Run（含游走抽取）是否执行**由跳过判定决定：
+  - `ZXBehaviourRunRngScopePatch.Prefix`：`ShouldSkipZombieBehaviourThisTick`（目前仅 `_activeSequentialSkipStep`）。
+  - `ZombieSimulationLodManager.UpdateEntitySlotInDeterministicLoop`：Stage5A 休眠（`bodyAtRest = 原生 vel² < 0.0025`
+    且非 `phase%60` 刷新 tick）、Stage5B LOD（`phase%6`/`&7`）会直接跳过 `InvokeEntityUpdate`（即不跑 Run）。
+  → 若两端某实体的“跳过/刷新”tick 不同，则游走抽取的 `tick` 不同 → **目标格完全不同**（同速、不同方向、突然跳变）。
+- **新增日志**（提交 `b9553c9`，已装机 SHA `09D51346…`）：
+  - `[ReloadFP-ROAM]`：每次 `PickRoamingCell.OnOpen` 记录 `t/id/Type/pos/v2/bt/目标格`，**仅重载后前 9000 tick**。
+  - `[ReloadFP-ANIM]` 扩展：加 `v2`、`bt`(bodyAtRest)、`tgt`(CMovable 目标)、`pn`(路径点数)。
+- 下一步：用这些日志确认“同一僵尸是否在不同 tick 选游走格/目标不同”，以及跳变时 `bt`/`tgt` 是否先变。
