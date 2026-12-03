@@ -1167,6 +1167,14 @@ namespace TABCoopMod.Determinism
         private static Type _typeCMovable;
         private static FieldInfo _fMovableCachedSpeed;
         private static MethodInfo _mMovableComputeSpeed;
+        private static FieldInfo _fMovableMass;
+        private static FieldInfo _fMovableStopMassA;
+        private static FieldInfo _fMovableStopMassB;
+        private static FieldInfo _fMovableAppliedMass;
+        private static FieldInfo _fMovableFastRunStep;
+        private static PropertyInfo _pMovableParams;
+        private static PropertyInfo _pParamsMass;
+        private static PropertyInfo _pParamsRunSpeed;
 
         /// <summary>
         /// Repairs garrisoned units inside CUnitsHolder towers/buildings after level load or mid-game
@@ -1267,8 +1275,21 @@ namespace TABCoopMod.Determinism
                         _fMovableCachedSpeed = _typeCMovable.GetField("#=zLnAE$gO8EOG2",
                             BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                         _mMovableComputeSpeed = AccessTools.Method(_typeCMovable, "#=zRwhr6_cVbBr_", Type.EmptyTypes);
+                        _fMovableMass = _typeCMovable.GetField("#=zo2wBzZSSu51E", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        _fMovableStopMassA = _typeCMovable.GetField("#=ztoD9Hc86sR5Q", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        _fMovableStopMassB = _typeCMovable.GetField("#=z$2WF3a6iUn24jT5T6A==", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        _fMovableAppliedMass = _typeCMovable.GetField("#=zCIld_kk3JcE4", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        _fMovableFastRunStep = _typeCMovable.GetField("#=zFtMxRPtWf$LkcEUZoXeeFAFOpiuVWwz2cg==", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        _pMovableParams = AccessTools.Property(_typeCMovable, "Params");
+                        if (_pMovableParams != null)
+                        {
+                            _pParamsMass = AccessTools.Property(_pMovableParams.PropertyType, "Mass");
+                            _pParamsRunSpeed = AccessTools.Property(_pMovableParams.PropertyType, "RunSpeed");
+                        }
                     }
                 }
+
+                bool multiFactionCtx = Sync.CoopSessionManager.IsMultiFactionActive && Sync.FactionContextManager.IsInitialized;
 
                 foreach (var e in game.Entities)
                 {
@@ -1284,19 +1305,59 @@ namespace TABCoopMod.Determinism
                                 var comp = comps[c];
                                 if (comp != null && _typeCMovable.IsInstanceOfType(comp))
                                 {
-                                    float spd = (float)_mMovableComputeSpeed.Invoke(comp, null);
-                                    _fMovableCachedSpeed.SetValue(comp, spd);
+                                    bool pushed = false;
+                                    if (multiFactionCtx)
+                                    {
+                                        byte owner = Sync.FactionOwnershipTracker.GetOwner(e);
+                                        if (owner < 1 || owner > 3) owner = 1;
+                                        Sync.FactionContextManager.PushContext(owner);
+                                        pushed = true;
+                                    }
+                                    try
+                                    {
+                                        float spd = (float)_mMovableComputeSpeed.Invoke(comp, null);
+                                        _fMovableCachedSpeed.SetValue(comp, spd);
+                                        if (multiFactionCtx && _pMovableParams != null)
+                                        {
+                                            object prms = _pMovableParams.GetValue(comp, null);
+                                            if (prms != null)
+                                            {
+                                                if (_pParamsMass != null && _fMovableMass != null)
+                                                {
+                                                    float mass = (float)_pParamsMass.GetValue(prms, null);
+                                                    _fMovableMass.SetValue(comp, mass);
+                                                    _fMovableStopMassA?.SetValue(comp, mass * 500f);
+                                                    _fMovableStopMassB?.SetValue(comp, mass * 500f);
+                                                    _fMovableAppliedMass?.SetValue(comp, mass);
+                                                }
+                                                if (_pParamsRunSpeed != null && _fMovableFastRunStep != null)
+                                                {
+                                                    float runSpd = (float)_pParamsRunSpeed.GetValue(prms, null);
+                                                    _fMovableFastRunStep.SetValue(comp, (double)runSpd / 12.0 > 0.30000001192092896);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        if (pushed) Sync.FactionContextManager.PopContext();
+                                    }
                                     break;
                                 }
                             }
                         }
                     }
 
+                    e.LastPosition = e.Position;
+
                     var body = e.Body;
                     if (body != null && body.Handle != IntPtr.Zero && e.PhysicalType != DXBodyType.Static)
                     {
                         body.PhysicVelocity = PointF.Empty;
                         body.PhysicForce = PointF.Empty;
+                        body.Velocity = PointF.Empty;
+                        body.PositionComputed = e.Position;
+                        body.LastPositionComputed = e.Position;
                     }
                 }
             }
@@ -1304,6 +1365,16 @@ namespace TABCoopMod.Determinism
             {
                 ModLogger.Warn($"[LockstepClock] NormalizeMovablesAndPhysicsState failed: {ex.Message}");
             }
+        }
+
+        internal static void ZeroGameClockForWorldReset(DXGame game)
+        {
+            if (game == null) return;
+            SetDeterministicGameTime(game, 0.0);
+            game.IAIteration = 0L;
+            game.IAIterationInt = 0;
+            DXGame.LastGameTimeIAUpdate = 0.0;
+            DXPhysicWorld.LastGameTimeUpdatePhysics = 0.0;
         }
 
         /// <summary>
@@ -7872,12 +7943,64 @@ namespace TABCoopMod.Determinism
                     ? System.Runtime.InteropServices.Marshal.ReadInt64(DXPhysicWorld.Handle, 0x58)
                     : -1;
                 DXPhysicWorld.Init(10);
+                if (DXProject.Current != null) DXEntityPool.Clear();
                 DXPool.Clear();
                 LockstepClock.SyncedDynamicBodyCount = 0;
                 LockstepClock.SyncedModifiedBodyCount = 0;
                 AdaptivePhysicsStepPatch.Reset();
-                ModLogger.Info($"[LockstepClock] DXPhysicWorld.Clear -> reset cpSpace and DXPool (prevPhysIdCnt={prevIdCnt}, newSpace=0x{DXPhysicWorld.Handle.ToInt64():X}).");
+                ModLogger.Info($"[LockstepClock] DXPhysicWorld.Clear -> reset cpSpace, DXEntityPool, and DXPool (prevPhysIdCnt={prevIdCnt}, newSpace=0x{DXPhysicWorld.Handle.ToInt64():X}).");
             }
+        }
+    }
+
+    /// <summary>
+    /// Ensures ZXGame.ResetWorldState (#=zFi4bPug=), invoked immediately before ReadSaveFile/InitLevel,
+    /// invalidates stage caches and, after the reset finalizers run, clears DXEntityPool/DXPool and
+    /// DXPhysicWorld.PostMethods and zeroes the game clock. This removes in-place reload transient
+    /// residue (pooled entities/components, pending physics post-methods, clock phase) that would
+    /// otherwise be inherited from the pre-reload (possibly diverged) state.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ZXGameResetWorldStatePatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            return Core.GameBridge.TypeZXGame != null
+                ? AccessTools.Method(Core.GameBridge.TypeZXGame, Core.ObfuscatedSymbols.Method_ZXGame_ResetWorldState, Type.EmptyTypes)
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix()
+        {
+            if (!LockstepClock.IsDeterministicModeActive)
+                return;
+            LockstepClock.InvalidateAllStage4Caches();
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix()
+        {
+            if (!LockstepClock.IsDeterministicModeActive)
+                return;
+            try
+            {
+                lock (DXPhysicWorld.Sync)
+                {
+                    AccessTools.Field(typeof(DXPhysicWorld), "PostMethods")?.GetValue(null)
+                        ?.GetType().GetMethod("Clear", Type.EmptyTypes)
+                        ?.Invoke(AccessTools.Field(typeof(DXPhysicWorld), "PostMethods")?.GetValue(null), null);
+                }
+            }
+            catch { }
+            try
+            {
+                if (DXProject.Current != null)
+                    DXEntityPool.Clear();
+                DXPool.Clear();
+            }
+            catch { }
+            LockstepClock.ZeroGameClockForWorldReset(DXGame.Current);
         }
     }
 
