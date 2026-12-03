@@ -475,3 +475,26 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
   - 仍：`rngS/rngA/rngSc` 全一致、`iter` 全一致；HARD t=206280（Entity=False）。
 - 结论：首因既不是 RNG、不是物理子步数、也不是物理体/实体顺序；落到**单实体的更新/休眠(LOD)跳过决策**，或未被覆盖的网格/组件迭代路径。
 - 下一步建议：给"休眠/跳过集合"加**无序指纹**（按 dormant ID 的 FNV），看该集合是否在首漂前分叉；若分叉 → dormancy 根因。
+
+## 33. 刷怪时机调用路径（静态确认）——入场由渲染帧驱动
+
+两条刷怪路径，真正 AddToScene 都被推迟到帧边界：
+- **Doom（CInfectionNest → CUnitGenerator）**：
+  `CUnitGenerator.#=zzHXxhbjNa0Zf()`（逻辑 tick，`IsIAFrameModule(GeneratorSpeed)` 判定）
+  → 建 unit 加入内部 list → `DXGame.InvokeOnStartFrame(#=zAZJ4tgeYrmPb...)`；
+  回调里 `for(...) unit.AddToScene();` 并置 `#=zMwkvE_GtpeRV=true`（**闸住下次刷怪直到本次入场完成**）。
+- **建筑感染/被毁（#=z5GPRaBw= → ZXEntity.SpawnInfectedUnits）**：
+  感染事件 → `building.SpawnInfectedUnits()` → `DXGame.InvokeOnFinishFrame(delegate{...AddToScene...})`；
+  同处播放 `SoundsOnInfection`（即 `InfectionBuilding_*`，被相机裁剪）。
+
+引擎侧（DXVision.DXGame）：
+- `InvokeOnStartFrame(a)` → `PostMethods_OnStartFrame.Invoke(a)`；`InvokeOnFinishFrame(a)` → `PostMethods_OnFinishFrame.Invoke(a)`。
+- **`OnRender()`（渲染帧）** 里依次：`StartFrame(); PostMethods_OnStartFrame.ExecuteAll(); RenderFrame(); FinishFrame(); PostMethods_OnFinishFrame.ExecuteAll();`
+- `SetCamera()` 里：`WaitForGameLogic(); ...; PostMethods_OnSafeLogicAndDrawing.ExecuteAll(); OnStartFrame();`
+- 即：**两个帧末/帧初队列由渲染帧（OnRender）执行**，原生就是帧率相关。
+
+- `DXEntity.IsIAFrameModule(n)` = `(IAIterationInt + HashCode) % (n>>1) == 0`（逻辑 tick 确定性）；
+  刷怪**判定**确定性，但**入场 AddToScene 与 CUnitGenerator 的闸门标志**依赖帧末回调的执行时机。
+- mod 在 `LockstepClock` tick 末预先 drain 这两个队列（本次已让其在 det 上下文执行），目的是把入场压回确定性 tick。
+  若某帧 `OnRender` 先于该 tick 的 drain 执行（或 SetCamera 路径先跑），引擎就会在渲染帧消费队列 → tick 差。
+- 结论：**刷怪时机确实与渲染帧耦合**；首漂实体为 spawner-scoped ID（0x6…）的 Doom 刷出单位，与此一致。
