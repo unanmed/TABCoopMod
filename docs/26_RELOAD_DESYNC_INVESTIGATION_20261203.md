@@ -546,3 +546,15 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
 - 结论：**"首漂总在厄运小屋"不成立**；此前基于该前提的刷怪/Doom 假设方向需修正。
 - 已加**只读**诊断：`[DriftOnset]` 额外追加到游戏目录 `TABCoopMod.drift_onsets.log`（跨轮保留），
   便于在稳定模组状态下多跑几轮、统计首漂位置分布。未改任何模拟/网络逻辑。已构建安装（SHA 2A0A53DD…）。
+
+## 38. 只读诊断：CUnitGenerator 刷怪入场 tick（[GenSpawn]）
+
+- `CUnitGenerator`（Doom/感染巢持续刷怪）真正入场在 OnStartFrame 回调
+  `#=zAZJ4tgeYrmPbJ8GzhCRqLYY=()`（`for(...) list[i].AddToScene(); list.Clear();`）。
+- 新增只读 patch `UnitGeneratorSpawnTimingPatch`（前缀，不改逻辑）：
+  `[GenSpawn] role=<Host/Client> tick=<IAIterationInt> n=<数量> det=<0/1> ids=[id:Type@x,y;...]`
+  —— 记录**真正 AddToScene 那一刻**的 tick 与单位 ID/类型/坐标。
+- 用途：对比两端同一 unit ID 的入场 tick 是否一致，验证"持续刷怪入场与渲染帧耦合"是否成立
+  （此前已排除"摧毁刷怪"，但持续刷怪（噪声/士兵）不能排除）。
+- 若 `OnRender` 被 Harmony 拒绝改写，会打印 `Skipped patch class UnitGeneratorSpawnTimingPatch`。
+- 已构建安装（SHA 7293B63E…），待测。仅日志，不动模拟/网络/帧逻辑。
