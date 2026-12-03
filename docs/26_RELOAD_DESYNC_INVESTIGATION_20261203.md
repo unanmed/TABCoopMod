@@ -498,3 +498,17 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
 - mod 在 `LockstepClock` tick 末预先 drain 这两个队列（本次已让其在 det 上下文执行），目的是把入场压回确定性 tick。
   若某帧 `OnRender` 先于该 tick 的 drain 执行（或 SetCamera 路径先跑），引擎就会在渲染帧消费队列 → tick 差。
 - 结论：**刷怪时机确实与渲染帧耦合**；首漂实体为 spawner-scoped ID（0x6…）的 Doom 刷出单位，与此一致。
+
+## 34. 修复：确定性模式下禁止引擎在 OnRender 消费 Start/Finish 帧队列
+
+- 新增 `RenderFramePostMethodGatePatch`：
+  - patch `DXGame.OnRender`（前缀/后缀置线程标志 `_inOnRender`）。
+  - patch `DXPostMethodManager.ExecuteAll`：当处于 `_inOnRender` + `IsDeterministicModeActive` + 非暂停/非加载，
+    且实例是 `PostMethods_OnStartFrame`/`PostMethods_OnFinishFrame` 时 **返回 false（跳过）**。
+  - 这样刷怪的 `AddToScene`（Doom 的 `InvokeOnStartFrame`、感染的 `InvokeOnFinishFrame`）只会由
+    `LockstepClock` 在 **每个逻辑 tick 末**（det 上下文）执行，不再落在渲染帧上。
+  - `[RenderDrainGate]` 日志（前 5 次 + 每 5000 次）用于确认生效。
+- 暂停/加载时仍让引擎 drain，避免 UI/视觉回调卡住。
+- 已构建安装（SHA 211360D6…），待测：看 `[RenderDrainGate]` 是否出现、首漂/HARD 是否消失或推迟。
+- 风险：若 `OnRender` 也像 `InvokeOnFinishFrame` 那样被 Harmony 跳过（Eazfuscator/MonoMod），
+  日志会出现 `Skipped patch class RenderFramePostMethodGatePatch`，则需换 transpiler 方案。
