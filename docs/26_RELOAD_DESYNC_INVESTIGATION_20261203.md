@@ -393,3 +393,22 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
   `s` 仍一致，`o` 恒定差 2（已知 client-only `DXEntity`）。→ 首漂是**僵尸位置+1 个 body**，非建筑音效触发。
 - 结论：建筑受损/感染音效**存在但不在首漂时点**；Host 缺失更像相机裁剪而非模拟分叉。Client 独有的建筑爆炸音与
   `+2 DXEntity` 提示**本地 VFX 路径可能生成 client-only 实体**，值得后续检查其是否进入模拟/空间查询。
+
+## 27. 建筑摧毁/感染刷僵尸的确定性漏洞（SpawnInfectedUnits → finish-frame → Render RNG）
+
+- 反编译 `ZX.Entities.ZXEntity.SpawnInfectedUnits()` 确认两条触发：
+  1) `ConvertibleInZombie && Life.DiedByZombie`（被僵尸摧毁时放出单位）；
+  2) `Infectable`（建筑被感染时放出单位，数量含 `ExtraUnitsWhenInfected`）。
+  墙不可感染/不可转换→不刷；Doom/可转换建筑被摧毁→刷；普通建筑被感染→刷。
+- 刷怪通过 `DXGame.Current.InvokeOnFinishFrame(delegate{...})` **延迟到帧末**；内部用
+  `source.RandomElement()`（DXLinq → `DXScene.GlobalRandom`）和 `position.GetRandom(base.Radius)`
+  （PointF 扩展 → `DXRandom.Global`）。
+- `DXGame.InvokeOnFinishFrame(a)` = `PostMethods_OnFinishFrame.Invoke(a)`。
+- `LockstepClock` tick 末 drain `PostMethods_OnFinishFrame.ExecuteAll()` 时设 `InDeterministicContext=false`、
+  `LogicThreadId=0` → `DXRandom.Global`/`DXScene.GlobalRandom` getter 落到 **RenderGlobalRandom（帧相关）**。
+  于是建筑被毁/被感染刷出的僵尸**类型/位置依赖本地渲染帧计数** → Host/Client 不同 → 漂移。
+- 与现象吻合：墙不刷；Doom 被摧毁刷；10 分钟后靠**建筑感染（Infectable）**仍能触发（日志 `InfectionBuilding_*`
+  在 219035+）；15fps 放大帧差更易漂。
+- 修复：新增 `BuildingInfectionSpawnDeterminismPatch`——在 `SpawnInfectedUnits` 执行期间给其排队的 finish-frame
+  回调打标记，执行时包 `LockstepClock.RunInDeterministicContext(...)`，使 spawn 的 `RandomElement/GetRandom`
+  走 synced 流；`[InfSpawnDet]` 每 tick 至多一条日志便于验证。已构建安装，待实机测试。
