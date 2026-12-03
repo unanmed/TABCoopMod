@@ -377,3 +377,19 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
 - 已加仪器：`[ReloadFP]` 每 tick 新增 `rngS=`/`rngA=`/`rngR=`（synced/aux/render 三条流指纹，只读不推进）。
   可定位**哪条流先分叉**：若 `rngS` 先于位置漂移分叉 → 全局流消费差异（刷怪/逻辑）是根因；若位置先于 `rngS`
   → 物理/碰撞顺序是根因。构建已安装（RNG 指纹版），待实机测试。
+
+## 26. 建筑受损/感染音效核查（AudioDiag）— 关键发现
+
+- 音效来自 `AudioDiagnosticsPatch` 的 `[AudioDiag]`（记录 tick/method/实体/位置/syncFp）。
+- **建筑被感染** `InfectionBuilding_Small/Medium*`：仅出现在 **t≈219035–220995**（首次 HARD 206340 与重载之后），**不在首漂 202717 附近**。
+- **建筑被毁** `Explosion_Small/BigBuilding*`：
+  - Client：**t=201384/201518/201924**（DoomBuildingSmall）、**204796/205128**（DoomBuildingMedium）。
+  - Host：**完全没有** Doom 建筑爆炸音；Host 首次 `Explosion_SmallBuilding` 在 **218543/218637/218803**（作用在 WallStone）。
+- **建筑被攻击/受损警报** `Officer_InfectedAttackingBuildings/Walls`：仅 Client，**t=207610 / 208124 / 209031**（均在首次 HARD 之后）；Host 无。
+- 但同 tick `[ReloadFP]` 对比：**结构 `s=` 计数/哈希两端完全一致**（772→770→765…），说明**建筑销毁/受损本身同步**；
+  差异是 **Host 不播放/不记录这些音效**，最可能是**本地相机/听者位置不同导致的音频裁剪**（Client 在推 Doom、镜头在此；
+  Host 镜头不在），属本地表现差异，不直接改模拟。
+- 首漂 202717 的同 tick 首个分叉：**`z`（僵尸）哈希分叉** + **`mod` 1380 vs 1379（1 个物理体状态差）**；
+  `s` 仍一致，`o` 恒定差 2（已知 client-only `DXEntity`）。→ 首漂是**僵尸位置+1 个 body**，非建筑音效触发。
+- 结论：建筑受损/感染音效**存在但不在首漂时点**；Host 缺失更像相机裁剪而非模拟分叉。Client 独有的建筑爆炸音与
+  `+2 DXEntity` 提示**本地 VFX 路径可能生成 client-only 实体**，值得后续检查其是否进入模拟/空间查询。
