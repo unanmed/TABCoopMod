@@ -29,6 +29,11 @@ namespace TABCoopMod.Determinism
         private static PropertyInfo _pMovableTarget;
         private static PropertyInfo _pMovablePath;
 
+        private static bool _animProbeInit;
+        private static Type _typeCSprite;
+        private static PropertyInfo _pSpriteAnimStart;
+        private static FieldInfo _fSpriteAnimProgress;
+
         internal static void Start(int ticks = -1)
         {
             if (ticks < 0)
@@ -65,6 +70,9 @@ namespace TABCoopMod.Determinism
             var uDetail = new StringBuilder(2048);
             var zDetail = new StringBuilder(8192);
             var oDetail = new StringBuilder(1024);
+            var animSb = new StringBuilder(2048);
+            int animN = 0, animNormalSample = 0;
+            bool animTick = _tickIndex <= DetailTicks || (_tickIndex % SparseUnitDetailInterval == 0);
 
             var list = game.Entities;
             if (list != null)
@@ -90,6 +98,17 @@ namespace TABCoopMod.Determinism
                     bool sparseUnit = detailed || (_tickIndex % SparseUnitDetailInterval == 0);
                     if (isUnit && sparseUnit) AppendDetail(uDetail, e, false, full: true);
                     else if (isZombie && detailed) AppendDetail(zDetail, e, isCorpse, full: false);
+
+                    if (isZombie && animTick)
+                    {
+                        bool special = e.GetType() == GameBridge.TypeZombieHarpy || e.GetType() == GameBridge.TypeZombieVenom;
+                        if (special || animNormalSample < 5)
+                        {
+                            if (!special) animNormalSample++;
+                            AppendAnim(animSb, e, special);
+                            animN++;
+                        }
+                    }
 
                     ulong h = HashEntity(e, isProj);
                     allSum += h; allN++;
@@ -124,6 +143,9 @@ namespace TABCoopMod.Determinism
                     ModLogger.Info($"[ReloadFP-O] t={game.IAIterationInt} n={oN} {oDetail}");
             }
 
+            if (animTick && animN > 0)
+                ModLogger.Info($"[ReloadFP-ANIM] t={game.IAIterationInt} n={animN} {animSb}");
+
             if (pN > 0 && _tickIndex <= ProjectileDetailTicks)
                 ModLogger.Info($"[ReloadFP-Proj] t={game.IAIterationInt} n={pN} {projSb}");
 
@@ -143,6 +165,61 @@ namespace TABCoopMod.Determinism
             if (b != null) { vx = b.Velocity.X; vy = b.Velocity.Y; }
             sb.Append(e.ID).Append(':').Append(F2(e.Position.X)).Append(',').Append(F2(e.Position.Y))
               .Append(':').Append(F2(vx)).Append(',').Append(F2(vy)).Append(';');
+        }
+
+        private static void EnsureAnimProbe()
+        {
+            if (_animProbeInit) return;
+            _animProbeInit = true;
+            _typeCSprite = GameBridge.GameAssembly?.GetType("ZX.Components.CSprite");
+            if (_typeCSprite != null)
+            {
+                const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                _pSpriteAnimStart = _typeCSprite.GetProperty("TimeAnimationStart", F);
+                _fSpriteAnimProgress = _typeCSprite.GetField("#=zbBN4HvXVWuDv", F);
+            }
+        }
+
+        private static void AppendAnim(StringBuilder sb, DXEntity e, bool special)
+        {
+            float nvx = 0f, nvy = 0f;
+            var b = e.Body;
+            if (b != null)
+            {
+                if (LockstepClock.NativePhysicsDirectAccessor.IsEnabled && b.Handle != IntPtr.Zero)
+                {
+                    var nv = LockstepClock.NativePhysicsDirectAccessor.ReadVel(b.Handle);
+                    nvx = nv.X; nvy = nv.Y;
+                }
+                else { nvx = b.Velocity.X; nvy = b.Velocity.Y; }
+            }
+            int animStart = 0;
+            float animProg = 0f;
+            bool found = false;
+            EnsureAnimProbe();
+            var comps = e.Components;
+            if (comps != null && _typeCSprite != null)
+            {
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    var comp = comps[i];
+                    if (comp == null || !_typeCSprite.IsInstanceOfType(comp)) continue;
+                    try
+                    {
+                        if (_pSpriteAnimStart != null) animStart = (int)_pSpriteAnimStart.GetValue(comp);
+                        if (_fSpriteAnimProgress != null) animProg = (float)_fSpriteAnimProgress.GetValue(comp);
+                        found = true;
+                    }
+                    catch { }
+                    break;
+                }
+            }
+            if (special) sb.Append('*');
+            sb.Append(e.ID).Append(':').Append(e.GetType().Name).Append(':').Append(F2(e.Position.X)).Append(',').Append(F2(e.Position.Y))
+              .Append(":nv=").Append(F2(nvx)).Append(',').Append(F2(nvy))
+              .Append(":as=").Append(animStart).Append(":ap=").Append(F2(animProg));
+            if (!found) sb.Append(":nosprite");
+            sb.Append(';');
         }
 
         private static void AppendOther(StringBuilder sb, DXEntity e)
