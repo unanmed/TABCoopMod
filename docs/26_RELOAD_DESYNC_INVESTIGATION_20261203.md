@@ -58,3 +58,34 @@
 - 判读：若重载后仍漂 → `SetCamera`/渲染帧耦合嫌疑升高；若不漂 → 也不能完全排除（只是支持度下降）。
 - 静态可并行：追 `UpdateSceneObjectParallel` 动画状态写入是否可由逻辑 tick 决定；物理子步是否严格按
   逻辑 tick 固定；确认 `GetSelectionGroups` 不参与哈希/模拟。
+
+## 6. 手动 F9（同步态）重载结果 — 2026-12-03 13:39
+
+- 操作：读档后**只移动视角**，完全同步时按 F9 手动同步触发重载，然后空转。
+- 结果：F9 重载 tick `200122`（gt=6,003,666 ≈ Day 72.5），两端 `[ReloadFP]` **900 tick 完全一致
+  （firstDiff=none）** → **没有漂移**。
+- 意义：`SetCamera`/渲染帧耦合嫌疑降低；“同步态重载”本身是干净的。
+- **但存在混杂**：这次在 Day 72.5（较安静），此前漂移的自动同步都在 Day 79（最终尸潮、接触极多）；
+  且 01:29 运行里**初始读档也会漂**（+411 tick 僵尸）。所以“没漂”不能完全归因于“重载前未发散”，
+  也可能部分因为场景更轻。
+- 因此当前两个并存方向：
+  1. **重载未完全重置/恢复某些 sim 相关状态**，自动同步（从已发散态重载）把差异继承下来；F9（从同步态）
+     干净。（用户倾向）
+  2. 原生物理/接触在重载后、复杂场景下的固有非确定性（与“重载前是否发散”无关）。
+- 若要区分（后续可做，不必现在盲目测）：在**同一重场景**（如 Final Swarm 附近、仍完全同步时）做一次
+  F9 重载；若那时仍干净则强支持 1，若也漂则指向 2。
+
+## 7. 待静态审计的“未恢复干净”状态（候选）
+
+`ApplyDeterministicLevelBaseline` / `NormalizeMovablesAndPhysicsState` 只做了：实体/组件/物理体/格子排序、
+ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、managed 速度/力清零、时钟对齐、相机 intro
+冻结、殖民者/驻军归一。**未覆盖**（可能被重载继承）：
+- `CMovable` 内部：gait 因子、路径进度/索引、`PendingPathRequest`、卡住/转向累积（`TargetPosition`/`Path`
+  本身在指纹里匹配，说明部分被保存/恢复）。
+- `CSprite` 动画：`CurAnim / TimeAnimationStart / AnimProgress`。
+- `DXPhysicBody`：managed `Velocity`、`PositionComputed / LastPositionComputed / PhysicPosition`、
+  原生 `cpBody.v`/`f`（`NormalizeMovablesAndPhysicsState` 只清 managed 的 `PhysicVelocity/Force`）。
+- 选中/编队：mod 主动捕获/恢复（设计如此），需确认不参与哈希/模拟。
+
+下一步（静态）：反编译 `CMovable`/`CSprite` 枚举这些字段，确认 `.zxsav` 是否保存；对未保存且影响力/速度的
+字段，在重载时做**确定性归一**（使重载结果完全由快照决定，而不依赖重载前的内存状态）。
