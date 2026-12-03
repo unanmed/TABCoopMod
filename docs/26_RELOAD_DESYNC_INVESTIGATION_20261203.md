@@ -312,3 +312,19 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
   - `[ReloadFP-ROAM]`：每次 `PickRoamingCell.OnOpen` 记录 `t/id/Type/pos/v2/bt/目标格`，**仅重载后前 9000 tick**。
   - `[ReloadFP-ANIM]` 扩展：加 `v2`、`bt`(bodyAtRest)、`tgt`(CMovable 目标)、`pn`(路径点数)。
 - 下一步：用这些日志确认“同一僵尸是否在不同 tick 选游走格/目标不同”，以及跳变时 `bt`/`tgt` 是否先变。
+
+## 22. 游走 tick 差值量化：多为大差值，但**晚于**首次位置漂移（下游）
+
+- 本次 run 17:03（HARD 219840→reload 221936）。共同游走实体 4435。
+- 首次游走目标不同 28 个；|Δtick|：min 0、max 1440、avg 418.5。
+  - 分桶：≤10:4、11–60:2、61–120:2、**>120:20**；Δt%60 不集中（非单纯 60-tick 休眠边界）。
+  - 例：Venom dt=924、Harpy dt=432/1396、WeakC dt=1026/1440、DressedA dt=10/202/250…；另有 3 个 dt=0 但目标不同（drawIdx/状态差异）。
+- **完整游走序列**（每实体 tick 集合的对称差）：342 个实体出现游走 tick 分歧；**最早 203167**；
+  且 **0 个早于 202740**。
+- 而**首次位置/速度漂移在 Tick 202740**（Host PosDriftStats / Client DriftOnset：`ZombieWorkerA`，max 1.81）。
+- 结论：**游走 tick/目标分歧是下游结果，不是根因**（最早游走分歧 203167 晚于首次移动分歧 202740）。
+  动画分歧（Harpy 203358+）同样在下游。真正 seed 是 **~202740 的移动/路径分歧（WorkerA）**。
+- 因此“让游走随机数去 tick 依赖”只是表面修复；真正要查的是 **~202740 那只 WorkerA 为何移动/路径不同**：
+  很可能是 **CMovable 的 Path/TargetPosition/路点（寻路结果）** 在两端不同或在不同的 tick 重算。
+- 下一步：对“有路径的僵尸”加日志（`[ReloadFP-PATH]`：tick/id/type/pos/target/pathCount/pathHead/pathProgress），
+  重点看 202740 前后的 WorkerA 及其它首批分叉僵尸的路径/目标是否不同。
