@@ -141,3 +141,13 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
      符号我们已有）。
   3. `NormalizeMovablesAndPhysicsState` 增加 `e.LastPosition=e.Position`、`body.Velocity=Empty`、
      `PositionComputed/LastPositionComputed=e.Position`（多阵营质量/步长块可选一起带）。
+
+## 10. 已移植 v0.2.23 重载归一化（debug）
+
+- 提交：`1aeb39b`（`debug/reload-fingerprint`），已 `install_mod.ps1` 装机
+  （DLL SHA256 `07DF247CF07D0AC35B38C578739F3B21CEFE1B5F0A2566EDCD48FEB12BC605D1`）。
+- 内容：`ZXGameResetWorldStatePatch`（ResetWorldState 前后清 PostMethods/DXEntityPool/DXPool、归零时钟）+
+  `DXPhysicWorld.Clear` 加 `DXEntityPool.Clear()` + `ZeroGameClockForWorldReset` +
+  `NormalizeMovablesAndPhysicsState` 增加 `LastPosition/Velocity/PositionComputed/LastPositionComputed`
+  （及多阵营质量/步长）。
+- 验证方式（用户自行启动，勿代启动）：用操作触发一次自动同步（从发散态重载），之后空转，看是否不再漂。
