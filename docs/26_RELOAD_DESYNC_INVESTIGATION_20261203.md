@@ -431,3 +431,16 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
 - 采用**不依赖 Harmony 改写 `InvokeOnFinishFrame`** 的修复：tick 末 drain 时让 `PostMethods_OnFinishFrame`
   与 `PostMethods_OnStartFrame` 在 `InDeterministicContext=true` 下执行（`OnSafeLogicAndDrawing` 仍非 det）。
   这样死亡/刷怪回调里的 `DXRandom.Global`/`DXScene.GlobalRandom` 走 synced 流。已构建安装（SHA 0387B8A5…），待测。
+
+## 29. 第三轮验证：drain det 生效但仍漂；补 `_syncedSceneRandom` 指纹
+
+- 19:24 轮（未移动相机，已含 drain det 修复）：
+  - 首漂 **t=203555**（上轮 202227），HARD **t=219540**（上轮 206220）→ drain det 有效**推迟**但未根除。
+  - **`rngS`/`rngA` 仍全程一致**；`rngR` t=203674（晚于位置 203555）→ 仍位置先漂、RNG 后分。
+  - 首漂实体 `ZombieWorkerB`，MaxDelta≈2.46。
+  - `o`（other，含 Doom 建筑）逐 tick：Host/Client 差值保持 +2（t=205102 瞬时 +3，疑为 client-only 爆炸/VFX 实体，随即恢复）→ **Doom 建筑销毁本身是同步的**；Host 不播爆炸音只是相机裁剪。
+  - `s`（结构）t=218102 分叉（H 761 / C 762）→ 后段仍有销毁时点差（疑为前序漂移的后果）。
+- 关键盲点：`DXLinq.RandomElement()` 用的是 `DXScene.GlobalRandom` → det 下走 **`_syncedSceneRandom`**，
+  而此前只指纹了 synced/aux/render 三条，**没有指纹 `_syncedSceneRandom`**。已新增 `rngSc=` 到 `[ReloadFP]`。
+- 已构建安装（SHA 见聊天），待测：若 `rngSc` 先于/与位置同时分叉 → 场景 RNG 是根；若 `rngSc` 也始终一致 →
+  根因在物理/更新顺序/寻路，而非任何 RNG 流。

@@ -75,6 +75,7 @@ namespace TABCoopMod.Determinism
         public static ulong SyncedRngFingerprint => ComputeRngFingerprint(_syncedGlobalRandom);
         public static ulong AuxRngFingerprint => ComputeRngFingerprint(_auxGlobalRandom);
         public static ulong RenderRngFingerprint => ComputeRngFingerprint(_renderGlobalRandom);
+        public static ulong SyncedSceneRngFingerprint => ComputeRngFingerprint(_syncedSceneRandom);
 
         private static void EnsureRngFingerprintMeta()
         {
