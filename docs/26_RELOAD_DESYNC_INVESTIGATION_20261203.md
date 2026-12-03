@@ -457,3 +457,12 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
 - 结论：**不是 RNG、不是物理子步数**；是**物理/更新顺序的数值差异**（body/entity/grid 列表顺序，或 dormancy 反馈）。
 - 下一步：加**顺序敏感指纹**（`_Entities`/`DXPhysicWorld.Bodies` 按列表顺序的 ID FNV），确认顺序是否在 202622 前分叉；
   若顺序分叉，修复方向是**在实体/物理体增删后按 ID 规范化重排**（当前只在读档时排序，运行期是追加）。
+
+## 31. 顺序敏感指纹 ordE / ordB（诊断 A）
+
+- `[ReloadFP]` 新增：
+  - `ordE=`：按 `DXGame.Entities` 列表顺序对实体 ID 做 FNV（跳过 null/disposed/local-UI）。
+  - `ordB=`：按 `DXPhysicWorld.Bodies` 列表顺序对 `GameEntity.ID` 做 FNV（跳过 local-UI）。
+- 目的：类别哈希是**顺序无关求和**，无法判断物理/更新迭代顺序是否分叉；`ordE/ordB` 可检测增删导致的顺序差异。
+- 判读：若 `ordE` 或 `ordB` 在首漂（上一轮 t=202622）**之前/同时**分叉 → 证实顺序问题；
+  若二者也一直一致 → 顺序不是根因，需转向其它数值路径。已构建安装（SHA 7238586F…），待测。

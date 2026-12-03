@@ -81,12 +81,31 @@ namespace TABCoopMod.Determinism
             bool animTick = _tickIndex <= DetailTicks || (_tickIndex % SparseUnitDetailInterval == 0);
 
             var list = game.Entities;
+
+            // Order-sensitive fingerprints: FNV over entity/body IDs *in list iteration order*.
+            // The category hashes are order-independent sums, so they cannot tell whether the
+            // physics/update iteration order diverged (which changes FP accumulation order).
+            ulong ordE = 14695981039346656037UL;
+            ulong ordB = 14695981039346656037UL;
+            var bodiesForOrder = DXPhysicWorld.Bodies;
+            if (bodiesForOrder != null)
+            {
+                for (int bi = 0; bi < bodiesForOrder.Count; bi++)
+                {
+                    var body = bodiesForOrder[bi];
+                    ulong bid = body?.GameEntity?.ID ?? 0UL;
+                    if ((bid & 0x8000000000000000UL) != 0UL) continue;
+                    ordB ^= bid; ordB *= 1099511628211UL;
+                }
+            }
+
             if (list != null)
             {
                 foreach (var e in list)
                 {
                     if (e == null || e.Disposed) continue;
                     if ((e.ID & 0x8000000000000000UL) != 0UL) continue; // local UI/VFX
+                    ordE ^= e.ID; ordE *= 1099511628211UL;
 
                     bool isZombie = GameBridge.IsZombieType(e.GetType());
                     bool isStructure = GameBridge.IsStructureType(e.GetType());
@@ -147,7 +166,7 @@ namespace TABCoopMod.Determinism
                 }
             }
 
-            ModLogger.Info($"[ReloadFP] t={game.IAIterationInt} i={_tickIndex} gt={game.GameTimeInt} all={allN}/{allSum:X16} z={zN}/{zSum:X16} c={cN}/{cSum:X16} u={uN}/{uSum:X16} p={pN}/{pSum:X16} k={kN}/{kSum:X16} s={sN}/{sSum:X16} o={oN}/{oSum:X16} rngS={LockstepClock.SyncedRngFingerprint:X16} rngA={LockstepClock.AuxRngFingerprint:X16} rngR={LockstepClock.RenderRngFingerprint:X16} rngSc={LockstepClock.SyncedSceneRngFingerprint:X16} dyn={LockstepClock.SyncedDynamicBodyCount} mod={LockstepClock.SyncedModifiedBodyCount} dorm={ZombieSimulationLodManager.LastTickDormantZombieCount} iter={AdaptivePhysicsStepPatch.CurrentIterations} async={(DeterministicSandboxPatches.IsAsyncTickInFlight ? 1 : 0)}");
+            ModLogger.Info($"[ReloadFP] t={game.IAIterationInt} i={_tickIndex} gt={game.GameTimeInt} all={allN}/{allSum:X16} z={zN}/{zSum:X16} c={cN}/{cSum:X16} u={uN}/{uSum:X16} p={pN}/{pSum:X16} k={kN}/{kSum:X16} s={sN}/{sSum:X16} o={oN}/{oSum:X16} rngS={LockstepClock.SyncedRngFingerprint:X16} rngA={LockstepClock.AuxRngFingerprint:X16} rngR={LockstepClock.RenderRngFingerprint:X16} rngSc={LockstepClock.SyncedSceneRngFingerprint:X16} ordE={ordE:X16} ordB={ordB:X16} dyn={LockstepClock.SyncedDynamicBodyCount} mod={LockstepClock.SyncedModifiedBodyCount} dorm={ZombieSimulationLodManager.LastTickDormantZombieCount} iter={AdaptivePhysicsStepPatch.CurrentIterations} async={(DeterministicSandboxPatches.IsAsyncTickInFlight ? 1 : 0)}");
 
             if (_tickIndex <= DetailTicks || (_tickIndex % SparseUnitDetailInterval == 0))
                 ModLogger.Info($"[ReloadFP-U] t={game.IAIterationInt} n={uN} {uDetail}");
