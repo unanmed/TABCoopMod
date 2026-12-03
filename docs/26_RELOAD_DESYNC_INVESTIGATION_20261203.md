@@ -526,3 +526,23 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
   1) 只把 `CUnitGenerator`/`SpawnInfectedUnits` 的 AddToScene 动作重定向到 mod 自有队列（tick 末执行），不碰引擎队列；
   2) 或在逻辑 tick 内同步执行这两个 AddToScene（需注意集合迭代安全）；
   3) 或只为这两个 callback 打标记，在 `ExecuteAll` 里只跳过被标记的 action（保留其它帧回调）。
+
+## 36. 首漂位置复盘：并非都在厄运小屋（旧多轮客户端日志证据）
+
+- `[DriftOnset]`（带坐标）只在**客户端**日志出现（`role=Client`）。近期轮只有 Host 日志（客户端日志被重定向覆盖），但旧的客户端会话日志保留：
+  - 199320 ZombieWorkerB (137.602,189.285) — 远离 Doom
+  - 203940 SoldierRegular (198.728,202.273)
+  - 220920 ZombieWorkerA (285.269,226.665) — 远
+  - 197820 ZombieWeakA (161.213,257.884) — 远
+  - 205560 SoldierRegular (220.579,189.193) — Doom 附近
+  - 198720 ZombieMediumB (219.350,197.900) — Doom 上
+  - 220560 ZombieWorkerB (317.246,316.250) — 远
+  - 198840 ZombieStrongA (174.111,139.552) — 远
+  - 233040 Sniper (362.378,246.264) — 远
+  - 198960 SoldierRegular (228.529,273.976) — 远
+  - 220020 ZombieWeakC (250.769,293.754) — 远
+  - 204060 ZombieHarpy (388.562,285.951) — 远
+  → 仅约 2/12 在 Doom 附近；多数在**全图各处**，且常是 **Soldier 单位或旧 ID 的普通僵尸**（非刷出单位）。
+- 结论：**"首漂总在厄运小屋"不成立**；此前基于该前提的刷怪/Doom 假设方向需修正。
+- 已加**只读**诊断：`[DriftOnset]` 额外追加到游戏目录 `TABCoopMod.drift_onsets.log`（跨轮保留），
+  便于在稳定模组状态下多跑几轮、统计首漂位置分布。未改任何模拟/网络逻辑。已构建安装（SHA 2A0A53DD…）。

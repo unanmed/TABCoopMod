@@ -7734,7 +7734,17 @@ namespace TABCoopMod.Sync
                 if (!_driftOnsetLogged && item.MaxDelta >= 0.05f && maxEnt != null)
                 {
                     _driftOnsetLogged = true;
-                    ModLogger.Info($"[DriftOnset] First observed pos drift at Tick={item.Tick}: EntityId={item.MaxDeltaEntityId}, Type={maxType}, Pos=({maxEnt.Position.X:F3},{maxEnt.Position.Y:F3}), MaxDelta={item.MaxDelta:F4}, Drifted001={item.Drifted001}, Rms={item.RmsDelta:F4}");
+                    string onsetLine = $"[DriftOnset] First observed pos drift at Tick={item.Tick}: EntityId={item.MaxDeltaEntityId}, Type={maxType}, Pos=({maxEnt.Position.X:F3},{maxEnt.Position.Y:F3}), MaxDelta={item.MaxDelta:F4}, Drifted001={item.Drifted001}, Rms={item.RmsDelta:F4}";
+                    ModLogger.Info(onsetLine);
+                    // Persistent, per-run-append diagnostic: the client session log may be redirected
+                    // to a single overwritten file, so keep every onset in a stable append-only log.
+                    try
+                    {
+                        File.AppendAllText(
+                            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TABCoopMod.drift_onsets.log"),
+                            $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {onsetLine}{Environment.NewLine}");
+                    }
+                    catch { }
                 }
 
                 double alignNow = DXHelper_Environment.Ticks;
