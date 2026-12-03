@@ -214,3 +214,19 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
 - 结论/下一步：重载残留（v0.2.23）已修；剩余是**基础模拟的 harpy 动画/步态不确定性**。下一步应针对
   `CSprite.CurAnim/TimeAnimationStart/AnimProgress` 是否随渲染帧/可见性两端不同而分叉，考虑把动画相位改为
   逻辑 tick 确定（或对 harpy 同步动画起始 tick），并延长僵尸明细窗口以捕获 204060 的 harpy 状态。
+
+## 16. 用户澄清：视角完全一致仍漂；排除视角与实体哈希顺序
+
+- 用户反馈：读档后两个实例**视角完全没动、完全一致**，仍出现漂移（Harpy 首漂）。
+  → 基本排除“视角/可见性差异”作为原因。
+- 另核实：`DXVision.DXEntity.HashCode=(int)ID` 且 `GetHashCode()` 直接返回 `HashCode`
+  → `HashSet<DXEntity>`/`Dictionary<DXEntity,...>` 的迭代顺序由 ID 决定，ID 一致时确定；排除“实体哈希顺序”。
+- 首漂类型两次不同（上次 `ZombieWeakC@220020`；这次 `ZombieHarpy@204060`）→ 进一步说明是**运行时不确定性**，
+  不是某个固定实体/视图。
+- 剩余候选（相机无关）：
+  1. **渲染帧节奏（FPS）驱动的每帧逻辑**：`UpdateSceneObjectParallel` 是渲染帧更新 `CSprite` 动画状态
+     （`CurAnim/TimeAnimationStart/AnimProgress`），若两进程帧率不同（前台/后台窗口），动画切换被检测到的
+     逻辑 tick 可能不同 → 动画相位/步态力不同 → 僵尸位置漂移（与相机是否相同无关）。
+  2. 原生接触/求解器或线程时序的非确定性（同机两进程）。
+- 下一步诊断：针对首漂实体（harpy + 普通僵尸）记录 `CurAnim/TimeAnimationStart/AnimProgress/nv`，覆盖整个窗口，
+  确认动画状态是否在首漂处先分叉；或直接把动画相位改成逻辑 tick 确定做修复尝试。
