@@ -444,3 +444,16 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
   而此前只指纹了 synced/aux/render 三条，**没有指纹 `_syncedSceneRandom`**。已新增 `rngSc=` 到 `[ReloadFP]`。
 - 已构建安装（SHA 见聊天），待测：若 `rngSc` 先于/与位置同时分叉 → 场景 RNG 是根；若 `rngSc` 也始终一致 →
   根因在物理/更新顺序/寻路，而非任何 RNG 流。
+
+## 30. 第四轮验证：RNG 全部排除，根因转向物理/更新顺序
+
+- 19:45 轮（含 `rngSc` 指纹）：
+  - **`rngS`/`rngA`/`rngSc` 全部全程无分叉** → synced、aux、synced-scene 三条确定性流一致，**RNG 可彻底排除**。
+  - `rngR`(渲染) t=201114 即分（视角不同，属正常、且隔离）。
+  - **`iter`(物理子步) 全程一致=10** → 不是子步数差异。
+  - 首漂 **t=202622**：`ZombieWeakA`，MaxDelta≈0.156（很小），随后 202980 已 47 个、203160 已 82 个 → 小误差快速扩散。
+  - `mod` t=202852、`dyn` t=203077、`dorm` t=203651，均**晚于**位置 → 是后果，不是首因。
+  - `s`（结构）本轮无分叉；HARD t=206220（`Entity=False`，纯位置）。
+- 结论：**不是 RNG、不是物理子步数**；是**物理/更新顺序的数值差异**（body/entity/grid 列表顺序，或 dormancy 反馈）。
+- 下一步：加**顺序敏感指纹**（`_Entities`/`DXPhysicWorld.Bodies` 按列表顺序的 ID FNV），确认顺序是否在 202622 前分叉；
+  若顺序分叉，修复方向是**在实体/物理体增删后按 ID 规范化重排**（当前只在读档时排序，运行期是追加）。
