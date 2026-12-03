@@ -64,6 +64,7 @@ namespace TABCoopMod.Determinism
             var corpseSb = new StringBuilder(256);
             var uDetail = new StringBuilder(2048);
             var zDetail = new StringBuilder(8192);
+            var oDetail = new StringBuilder(1024);
 
             var list = game.Entities;
             if (list != null)
@@ -107,7 +108,7 @@ namespace TABCoopMod.Determinism
                     else if (isUnit) { uSum += h; uN++; }
                     else if (isPick) { kSum += h; kN++; }
                     else if (isStructure) { sSum += h; sN++; }
-                    else { oSum += h; oN++; }
+                    else { oSum += h; oN++; if (detailed && oN <= 256) AppendOther(oDetail, e); }
                 }
             }
 
@@ -117,7 +118,11 @@ namespace TABCoopMod.Determinism
                 ModLogger.Info($"[ReloadFP-U] t={game.IAIterationInt} n={uN} {uDetail}");
 
             if (_tickIndex <= DetailTicks)
+            {
                 ModLogger.Info($"[ReloadFP-Z] t={game.IAIterationInt} n={zN + cN} {zDetail}");
+                if (oN > 0)
+                    ModLogger.Info($"[ReloadFP-O] t={game.IAIterationInt} n={oN} {oDetail}");
+            }
 
             if (pN > 0 && _tickIndex <= ProjectileDetailTicks)
                 ModLogger.Info($"[ReloadFP-Proj] t={game.IAIterationInt} n={pN} {projSb}");
@@ -138,6 +143,19 @@ namespace TABCoopMod.Determinism
             if (b != null) { vx = b.Velocity.X; vy = b.Velocity.Y; }
             sb.Append(e.ID).Append(':').Append(F2(e.Position.X)).Append(',').Append(F2(e.Position.Y))
               .Append(':').Append(F2(vx)).Append(',').Append(F2(vy)).Append(';');
+        }
+
+        private static void AppendOther(StringBuilder sb, DXEntity e)
+        {
+            string team = string.Empty;
+            try
+            {
+                var p = e.GetType().GetProperty("Team", BindingFlags.Public | BindingFlags.Instance);
+                team = p?.GetValue(e)?.ToString() ?? string.Empty;
+            }
+            catch { }
+            sb.Append(e.ID).Append(':').Append(e.GetType().Name).Append(':')
+              .Append(F2(e.Position.X)).Append(',').Append(F2(e.Position.Y)).Append(':').Append(team).Append(';');
         }
 
         private static void AppendDetail(StringBuilder sb, DXEntity e, bool dead, bool full)
