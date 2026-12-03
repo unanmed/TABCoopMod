@@ -151,3 +151,15 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
   `NormalizeMovablesAndPhysicsState` 增加 `LastPosition/Velocity/PositionComputed/LastPositionComputed`
   （及多阵营质量/步长）。
 - 验证方式（用户自行启动，勿代启动）：用操作触发一次自动同步（从发散态重载），之后空转，看是否不再漂。
+
+## 11. v0.2.23 重载归一化移植后的实测（2026-12-03 14:01）
+
+- 补丁生效：日志出现 `DXPhysicWorld.Clear -> reset cpSpace, DXEntityPool, and DXPool`。
+- 事件：初始 197208；HARD 225900 → 自动同步重载 229093（Day 82.8）；重载后无任何操作（CmdTrace=0）。
+- **即时重载漂移已消失**：重载后 `[ReloadFP]` 900 tick（229093–229992）**全类别 firstDiff=none**。
+- **但仍会在更晚处漂**：约 tick 233040（重载后 +3947 tick）开始，Host `PosDriftStats`/Client `DriftOnset`
+  显示 `Type=Sniper/SoldierRegular`、`Missing=0`，max 4.89 → 15.77（233580）持续扩大；属玩家单位、战斗中。
+- 结论：v0.2.23 移植**修掉了“重载瞬态残留导致的即时漂移”**（与之前 +6 tick 必漂相比明显改善），
+  但**仍存在重载后较慢（数千 tick）的战斗期分歧**，可能是基础原生接触/求解器非确定性，或另一未归一状态。
+- 下一步（诊断）：把指纹窗口从 900 延长到 ~5000–6000 tick（或重载后持续），以捕获 233040 附近的
+  “首次分叉类别/实体/是位置还是速度”，再判断是否与之前的 native velocity 同因。
