@@ -242,3 +242,21 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
   （如 33≈30fps、66≈15fps、100≈10fps），拉大两端帧率差，观察不同步概率是否升高。
 - 建议测试：一个实例正常，另一个设 `TABCOOP_SIM_MIN_FRAME_MS=66/100`，读稳固防线档、空转 20 分钟；
   对比 `[ReloadFP-ANIM]` 中 Harpy/Venom 的 `as/ap` 是否先分叉。
+
+## 18. 限帧实例长测（2026-12-03 16:03）：帧率差 2x，明显更快不同步
+
+- 日志：Host `..._160358_p60436.log`；Client 根目录 `TABCoopMod.manual.client.log`（被限帧实例）。
+- 帧时间：Host `frame≈35–43ms`，Client `≈67–70ms`（`TABCOOP_SIM_MIN_FRAME_MS` 生效，约 2x 差）。
+- 事件：初始 201049；**HARD 206280**（~2.9 分钟，全部 True）→ reload 206867；**PosDrift 220560**
+  （MaxDelta 26.2, NearDrifted5=2572）→ reload 222098。**两次自动同步**。
+- 指纹（block0 201049–206284）首次分叉：`z` **203077**（~1.1 分钟）、`u` 203852、`c` 203854、`p` 204108、
+  `k` 204446。重载 block1（206867–220574）：`u` **+8（206875）**、`z` +31、`c` 206929、`p` 207276、`s` 218515。
+  → 限帧下“重载即时漂”复现（等帧率时被 v0.2.23 修复为 900 tick 干净）。
+- `[ReloadFP-ANIM]`：首个 harpy 差异 t=203358 为**位置/nv 差、as/ap 相同**；自 **203418** 起
+  578 个 tick 出现 `as/ap`（TimeAnimationStart/AnimProgress）差异。→ 动画相位确实分叉，但**晚于**位置/速度。
+- 结论：
+  - **帧率差越大，不同步越快/越易**（本次 ~2.9 分钟即 HARD，等帧率时 ~10 分钟才 onset）。
+  - 最早种子是**位置/速度（物理/时序）微差**；动画（步态/跳跃）是**放大器**，不是最初种子。
+  - 物理步数早期两端相同（x23/24、pIter=7），差异更像物理/逻辑/渲染的**子步相位/时序**而非步数。
+- 下一步：找“帧率敏感”的时序路径（物理子步相对逻辑 tick 的相位、`UpdatePhysics` 由 `SetCamera` 驱动、
+  动画更新频率等）；可试 `TABCOOP_ADAPTIVE_PHYS_ITER=0` 或固定物理/动画相位来验证。
