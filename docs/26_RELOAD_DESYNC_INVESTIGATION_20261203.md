@@ -360,3 +360,20 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
      已累积的漂移推成硬不同步。
   3. 即：Doom 小屋在士兵骚扰下持续/阶段刷怪，与首漂（Day 73 11:10）和大 HARD（Day 74 16:05）都相关；
      后续应把“新僵尸生成/实体创建”视为重要诱因之一（会扰动 ID/RNG/更新调度）。
+
+## 25. Doom 刷怪坐标使用全局 RNG + ReloadFP 增加 RNG 流指纹（静态结论）
+
+- `ZX.Components.CUnitGenerator`（Doom/感染巢的刷怪组件）在 `#=zzHXxhbjNa0Zf()` 中：
+  - 生成数量：`new DXRandom(generationRequest.GenerationSeed)`（固定种子，确定性）。
+  - 生成坐标：`dXEntity.Position = @this.GetRandomPoint()`（`@this = base.Entity.Area`，RectangleF）；
+    且 `MaxCellDispersionGeneration` 分支用 `GetRandomPoint(0f, new DXRandom(seed))`。
+- `DXVision.DXExtensions_Rectangle.GetRandomPoint(this RectangleF, float margin=0, DXRandom rand=null)`：
+  **当 `rand==null` 时用 `DXRandom.Global`**。故普通 Doom 刷怪坐标来自**全局共享流**（顺序相关）。
+- mod 已把 `DXRandom.Global` getter 按上下文重定向：逻辑/加载→`GetSyncedGlobalRandom()`，
+  物理线程→`GetAuxGlobalRandom()`，音频/VFX/渲染→`GetRenderGlobalRandom()`（LockstepClock.cs:2838）。
+  刷怪在逻辑 tick 内，应走 synced 流；但 synced 流是**单一顺序流**，任何消费者抽取次数不同都会整体平移。
+- 关键风险：刷怪的 `while(num7<=200)` 重试循环（`IsCellAvailable` 失败就再抽一次坐标）会因**占位/实体状态
+  细微差异**改变重试次数 → 平移 synced 流 → 后续所有 spawn/全局 RNG 消费者一起漂移，形成正反馈。
+- 已加仪器：`[ReloadFP]` 每 tick 新增 `rngS=`/`rngA=`/`rngR=`（synced/aux/render 三条流指纹，只读不推进）。
+  可定位**哪条流先分叉**：若 `rngS` 先于位置漂移分叉 → 全局流消费差异（刷怪/逻辑）是根因；若位置先于 `rngS`
+  → 物理/碰撞顺序是根因。构建已安装（RNG 指纹版），待实机测试。
