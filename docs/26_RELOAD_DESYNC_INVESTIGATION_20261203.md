@@ -512,3 +512,17 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
 - 已构建安装（SHA 211360D6…），待测：看 `[RenderDrainGate]` 是否出现、首漂/HARD 是否消失或推迟。
 - 风险：若 `OnRender` 也像 `InvokeOnFinishFrame` 那样被 Harmony 跳过（Eazfuscator/MonoMod），
   日志会出现 `Skipped patch class RenderFramePostMethodGatePatch`，则需换 transpiler 方案。
+
+## 35. 回退 OnRender gate（破坏尸潮逻辑）
+
+- 实测 `[RenderDrainGate]` 已生效，但该 patch **在 tick=0 / 加载阶段也跳过了引擎 drain**
+  （`Skipped patch class` 未出现，说明挂上了）。这会影响**所有**依赖 Start/Finish 帧回调的系统（尸潮/刷怪等），
+  且不同步仍未解决。
+- 已删除 `RenderFramePostMethodGatePatch.cs`，恢复到"tick 末 drain（det 上下文）"版本（= commit 0d79437 行为）。
+  重新构建安装（SHA E596C575…）。
+- 结论：**不能全局禁掉引擎 OnRender drain**。若仍要改，必须只针对刷怪的那两个 callback，
+  而不是整个 `PostMethods_OnStartFrame/OnFinishFrame` 队列。
+- 后续可行方向（未实现，待定）：
+  1) 只把 `CUnitGenerator`/`SpawnInfectedUnits` 的 AddToScene 动作重定向到 mod 自有队列（tick 末执行），不碰引擎队列；
+  2) 或在逻辑 tick 内同步执行这两个 AddToScene（需注意集合迭代安全）；
+  3) 或只为这两个 callback 打标记，在 `ExecuteAll` 里只跳过被标记的 action（保留其它帧回调）。
