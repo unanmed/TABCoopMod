@@ -188,3 +188,10 @@ ID 计数器、Level/GameState/Behaviour RNG 重种、路径缓存清空、manag
   与重载/操作无关；5 分钟指纹窗口太短没覆盖到 onset。
 - 下一步：无需重新编译，启动时设 `TABCOOP_RELOAD_FP_TICKS=18000`（10 分钟）即可覆盖 onset；另
   单独查清“other 多 2 个”的实体类型。
+
+## 14. 新增 `[ReloadFP-O]`（other 明细）
+
+- 提交 `d9c484b`（`debug/reload-fingerprint`）：重载后前 30 tick 额外输出 `[ReloadFP-O] id:Type:pos:team`，
+  列出归入 “other” 的实体（非 抛射物/僵尸/尸体/玩家单位/可拾取/建筑），用于确认加载时客户端多出的 2 个实体。
+- 已装机：DLL SHA256 `0BCF86566C4434FFAC96BD53F8973256337BE14297FA699ACE6175450B95AEE4`（未启动游戏）。
+- 下次加载后对比两端 `[ReloadFP-O]` 即可看到具体类型/ID。
