@@ -408,3 +408,15 @@
   - `entity.HashCode` 经查是 `(int)ID`（同步），相位本身确定；与 5B 门控 `CheckMovableFrameGate=(IAIterationInt+HashCode)%(iteration>>1)` 也是确定的。
   - 路点弹出受 5B `_activeSequentialSkipStep`（本 tick 是否跳过该实体）门控，而跳过决策依赖 `_fastInspectZombie` 的 `stateMask`（Urgent/AttackCC/**HasGoalOrTarget**：Watcher.Target/BData/WasAttacked）——这些**尚未被指纹覆盖**，是最可能的“skip 决策两端不同”的来源（感知/watcher/targeting）。
 - 未定位到可确定修复点 → 按计划转 `TABCOOP_PARALLEL_WORKERS=1` 查竞态（同样的深度指纹）。
+
+## 28. WORKERS=1 仍漂（更早）→ 非多线程竞态
+
+- 测试：失败配置 + `TABCOOP_PARALLEL_WORKERS=1`（单 worker）+ 深度指纹；跑到 tick 222590。
+  - host `HARD=2 / SOFT=4 / TRANS=62`，221544 自动重载；client DriftOnset。
+  - 首分叉：**`rawPN`/`rawNV`/`rawZ` 同在 t=201602（Day 73 00:33）**；`rawTG` 201952、`rawNF` 202316、`ordB` 202317、`rawU` 203815、`dorm` 204337；`seedC`/`rngS` 无分叉。
+- 结论：
+  - **单 worker 并不消除漂移，反而更早** → **不是多线程竞态**（点1排除；与用户印象一致）。
+  - 非 RNG、非多线程；`all-off` 又 bit-exact → 缺陷在 **LOD/dorm 跳过机制所依赖的输入**，且与线程数无关。
+  - 最可能的未覆盖输入：`_fastInspectZombie` 的 `stateMask`（UrgentActive/AttackCC/**HasGoalOrTarget**：Watcher.Target / BData 目标 / WasAttacked）与/或 `bodyAtRest` 原生速度读取。这些决定 5A/5B 是否跳过 → 影响 CMovable 路点弹出/路径（`rawPN` 首变）。
+- 备注：onset 波动大（不同轮 Day 73 00:33 / Day 73 15:29 / Day 75 15:34）→ 时序/顺序敏感，非固定种子事件。
+- 下一步（建议）：给每只僵尸逐 tick 指纹 `stateMask`（Urgent/AttackCC/HasGoalOrTarget 位）+ `Watcher.Target`(id)/`WasAttacked`/`BData` 目标(id) → 判断“跳过决策输入”是否在 `rawPN` 之前就两端不同。若是 → 感知/watcher 确定性问题；若否 → CMovable 路点弹出本身。
