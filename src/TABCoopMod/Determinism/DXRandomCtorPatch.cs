@@ -38,6 +38,12 @@ namespace TABCoopMod.Determinism
             Interlocked.Exchange(ref _nonSimSeedCounter, 0L);
         }
 
+        // Read-only diagnostics: number of synced (sim-context) DXRandom constructions consumed.
+        // Compared per tick between peers to detect a construction/RNG-count leak (e.g. a visual
+        // entity constructing DXRandom inside the sim context), which rngS/rngSc cannot see.
+        internal static long SyncedSeedCounter => Interlocked.Read(ref _seedCounter);
+        internal static long NonSimSeedCounter => Interlocked.Read(ref _nonSimSeedCounter);
+
         /// <summary>Anchors the synced simulation DXRandom construction counter to a specific sim tick.</summary>
         public static void ResetSimCounterForTick(int tick)
         {

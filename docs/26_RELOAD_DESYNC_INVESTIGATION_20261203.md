@@ -364,3 +364,18 @@
   - 首个真实分叉（忽略 `ap` 1-tick 采样伪影）：**ZombieDressedA id=180247 @ t=208222**：`tg`(目标)**相同**、`as/aa` 相同、`g=0`，但 **`pn`=1 vs 2**、位置不同。
 - 结论：**CosmeticLocal 相机剔除是真 bug（仅视觉），但不是逻辑漂移根因**（与早期静态结论“相机不影响逻辑”一致）。逻辑根因仍是 **CMovable 路径/repath（5B 行为 LOD）在同目标下产生不同路径**。
 - 备注：rawdump 只记录“变化”的实体，跨端比较存在“一端该 tick 未变化→不出现”的盲点，故 208222 这一处是可靠命中，但首个 rawZ(208220) 的实体需用“每端累积状态”重建才能精确对齐。
+
+## 25. RNG 泄漏排除：seedC/seedN/rngS 全程一致，漂移非 RNG
+
+- 新增指纹：`[ReloadFP] seedC=` 同步上下文 `DXRandom` 构造计数（`DXRandomCtorPatch._seedCounter`，每 tick 以 `tick<<16` 重置后按“逻辑上下文构造次数”自增）、`seedN=` 非同步（UI/渲染）构造计数。
+- 复测（LOD/dorm 开、async 关、LOCK 关=多 tick、quant1024、host 无限帧/27099、client 66ms/frp）：跑到 tick 222570。
+  - **`seedC` 无分叉、`seedN` 无分叉、`rngS` 无分叉**（全程）。
+  - `rawZ`/`z` 首分叉同在 **t=206772**（离散）；`rawU` 221820、`dorm` 215162、`ordB` 217847；HARD=0/SOFT=14/TRANS=19，221547 自动重载。
+- 结论：
+  - **“视觉/装饰实体消费逻辑 RNG 导致种子错位（植被质量那类）”被排除**——同步构造计数、非同步计数、全局同步 RNG 全部逐 tick 一致。
+  - CosmeticLocal 相机剔除是**纯视觉**问题（已修），与逻辑漂移无 RNG 因果。
+  - 逻辑漂移是**非 RNG 的确定性/顺序问题**：与之前定位的 **CMovable 路径/repath（同目标不同 `pn`）** 和 **LOD 跳过导致的“每 tick 更新集合/顺序”差异**一致。
+- 下一步：既然 RNG 已排除，查**有序遍历/寻路 tie-break/repath 触发时机**：
+  - 给 `CMovable.NewPath`/`ZXBehaviour.Run` 加事件日志（id/tick/目标/是否 repath/结果 pn）；
+  - 审寻路 open-set/heap tie-break 是否按节点 id 稳定排序（而非依赖字典/哈希遍历顺序）；
+  - 审 5B `skipLodStep` 是否把 repath 推迟到两端不同的 tick。
