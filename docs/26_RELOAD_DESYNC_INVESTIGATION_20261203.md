@@ -328,3 +328,15 @@
   - `v`/`nv` 不同（都很小，近静止）；`ap` 略差（0.6455 vs 0.6625）。
 - ⇒ 0.2.26 **没有修复**该漂移；首因仍是 **5B 行为 LOD 下 CMovable 目标/转向（`tg` 存在性 + 速度）**，不是 5A dorm、不是动画。dorm 分叉在 219179，属下游。
 - 备注：`Survival.zxsav` 加载后仍会被消耗，下轮测试前需重新复制。
+
+## 22. 复测 LOCK（强制 1 帧 1 tick，0.2.26-6p + frp）：**仍然漂**，multi-tick 不是根因
+
+- 配置：两端 `TABCOOP_LOCK_FRAME_TO_TICK=1`、async 关、quant1024、dorm+5B 开、rawdump+dormtrace；host 27099、client `frp-hip.com:11070`（rtt≈81ms）、不额外设帧长。Perf 显示 `want=1 ran=1`（确为 1 tick/帧）。跑到 tick **222498**（≈day 80）。
+- **仍不同步**：host `HARD=2 / SOFT=15 / TRANSIENT=10`，**220799 自动重载**；client `DriftOnset=1`。
+- `z` 在 t=201183 出现**瞬时**数量差（H z=6920/c=171 vs C z=6921/c=170），**t=201184 即恢复一致** → 是“宿主权威死亡”导致客户端晚 1 tick 变尸体（z↔c 转移），**良性，非模拟分叉**（rawZ 含死亡僵尸、不受此影响）。
+- **首个真实位级分叉：`rawZ` t=204667**（`rawU` 无分叉；dorm 214298、ordB 218152 更晚；iter/rngS 干净）。
+- 首个分叉实体：**ZombieWeakA id=172091 @ t=204667**
+  - `p / pp / f / g(0.300) / as / aa=Walk/2000 / life` 相同；位置完全相同；
+  - **`tg`：Host=`-`（无目标），Client=有目标**；**`pn`：1 vs 2**；`v` 不同；`rest` H=1/C=0。
+- ⇒ **与多 tick/帧 无关**：即便 1 帧 1 tick，首因仍是 **CMovable 漫游目标/路径（5B 行为）的确定性**（一端有 wander 目标、另一端没有 → 路径/速度分叉）。**之前"LOCK 干净"只跑过一次，本轮不可复现。**
+- 推断（下一步查）：漫游/repath 若用**帧数/墙钟计时**（而非 sim tick），即使 1 tick/帧，两端帧计数/时序仍不同 → 一端 repath/设目标、另一端没有。需审 `CMovable`/`ZXBehaviour` 的 roam/repath 计时来源（`FrameIndex`/`CurrentFrameIAFactor`/`DXHelper_Environment.Ticks`/`AnimProgress` 等）并改为 sim-tick 确定；同时给 roam/repath 加事件日志（id/tick/目标/是否 repath）。
