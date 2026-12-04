@@ -397,3 +397,14 @@
   - **没有比僵尸更早的非僵尸逻辑类别**——所以“视觉不一致由更早的投射物/其它类别引起”这一支**不成立**；视觉不一致更可能是**下游/渲染侧**（非逻辑因果）。
   - 首分叉是**僵尸**，且**onset 随运行时机波动**（同 seed 20261109：上一轮 Day 75 01:47，本轮 Day 73 15:29）→ 更像**时序/顺序敏感的竞态/遍历**，而非由数据种子决定的固定事件。
   - RNG（含 ctor 计数）彻底排除。方向收敛到 **LOD 跳过时机的非确定性**（更新集合/顺序）→ 影响 `tg/pn/速度`。
+
+## 27. 深度指纹（原生速度/力 + 目标/路径）：`rawPN`（路径点数）最先分叉
+
+- 新增（`TABCOOP_RAW_DEEP=1`，仅僵尸每 tick）：`rawNV`(原生速度位)、`rawNF`(原生力位)、`rawTG`(CMovable 目标位+有无)、`rawPN`(Path.Count)。
+- 复测（LOD/dorm 开、多 tick、frp、RAW_DEEP+RAW_DUMP）：跑到 tick 220454，HARD=0/SOFT=15。
+  - 首分叉先后：**`rawPN` t=208218（Day 75 15:34）** < `rawNV`/`rawZ` t=208220 < `z` t=208222 < `rawTG` t=208254；`rawNF` 无分叉；`seedC/rngS/ordB/dorm` 无分叉。
+- 解读：
+  - **最早是“路径点数”变化**（某个僵尸在某一端弹出了路点/重算路径，另一端没有），2 tick 后原生速度才变、再后来目标变。→ 首因在 **CMovable 路点处理/路径**。
+  - `entity.HashCode` 经查是 `(int)ID`（同步），相位本身确定；与 5B 门控 `CheckMovableFrameGate=(IAIterationInt+HashCode)%(iteration>>1)` 也是确定的。
+  - 路点弹出受 5B `_activeSequentialSkipStep`（本 tick 是否跳过该实体）门控，而跳过决策依赖 `_fastInspectZombie` 的 `stateMask`（Urgent/AttackCC/**HasGoalOrTarget**：Watcher.Target/BData/WasAttacked）——这些**尚未被指纹覆盖**，是最可能的“skip 决策两端不同”的来源（感知/watcher/targeting）。
+- 未定位到可确定修复点 → 按计划转 `TABCOOP_PARALLEL_WORKERS=1` 查竞态（同样的深度指纹）。

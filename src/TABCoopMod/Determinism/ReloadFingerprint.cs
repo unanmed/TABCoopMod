@@ -52,6 +52,7 @@ namespace TABCoopMod.Determinism
 
         private static bool _rawTraceInit;
         private static bool _rawDump;
+        private static bool _rawDeep;
         private static System.IO.StreamWriter _rawWriter;
         private static readonly System.Collections.Generic.HashSet<ulong> _rawDumpIds =
             new System.Collections.Generic.HashSet<ulong>();
@@ -93,6 +94,7 @@ namespace TABCoopMod.Determinism
 
             ulong allSum = 0, zSum = 0, cSum = 0, uSum = 0, pSum = 0, kSum = 0, sSum = 0, oSum = 0;
             ulong rawAll = 0, rawZ = 0, rawU = 0, rawS = 0, rawC = 0, rawP = 0, rawK = 0, rawO = 0;
+            ulong rawNV = 0, rawNF = 0, rawTG = 0, rawPN = 0;
             int allN = 0, zN = 0, cN = 0, uN = 0, pN = 0, kN = 0, sN = 0, oN = 0;
             var projSb = new StringBuilder(256);
             var corpseSb = new StringBuilder(256);
@@ -157,6 +159,34 @@ namespace TABCoopMod.Determinism
                         if (isPick) rawK += rb;
                         if (isStructure) rawS += rb;
                         if (!isZombie && !isUnit && !isProj && !isPick && !isStructure) rawO += rb;
+
+                        if (_rawDeep && isZombie)
+                        {
+                            var nb = e.Body;
+                            if (nb != null && LockstepClock.NativePhysicsDirectAccessor.IsEnabled && nb.Handle != IntPtr.Zero)
+                            {
+                                try { var nv = LockstepClock.NativePhysicsDirectAccessor.ReadVel(nb.Handle); rawNV += Mix(((ulong)FBits(nv.X) << 32) | (uint)FBits(nv.Y)); } catch { }
+                                try { var ff = LockstepClock.NativePhysicsDirectAccessor.ReadForce(nb.Handle); rawNF += Mix(((ulong)FBits(ff.X) << 32) | (uint)FBits(ff.Y)); } catch { }
+                            }
+                            EnsureMovableProbe();
+                            var comps2 = e.Components;
+                            if (comps2 != null && _cMovableType != null)
+                            {
+                                for (int ci = 0; ci < comps2.Count; ci++)
+                                {
+                                    var mc = comps2[ci];
+                                    if (mc == null || !_cMovableType.IsInstanceOfType(mc)) continue;
+                                    ulong tgb = 0UL; bool hasT = false;
+                                    if (_pMovableTarget != null) { try { object tv = _pMovableTarget.GetValue(mc); if (tv is System.Drawing.PointF tp) { hasT = true; tgb = ((ulong)FBits(tp.X) << 32) | (uint)FBits(tp.Y); } } catch { } }
+                                    int pc = 0;
+                                    if (_pMovablePath != null) { try { object pv = _pMovablePath.GetValue(mc); if (pv is System.Collections.ICollection col) pc = col.Count; } catch { } }
+                                    rawTG += Mix(hasT ? (tgb | (1UL << 63)) : 0UL);
+                                    rawPN += Mix((ulong)(uint)pc);
+                                    break;
+                                }
+                            }
+                        }
+
                         if (_rawDump && (isZombie || isUnit) && (_rawDumpIds.Count == 0 || _rawDumpIds.Contains(e.ID)))
                         {
                             bool changed = !_prevRawHash.TryGetValue(e.ID, out ulong prev) || prev != rh;
@@ -223,7 +253,7 @@ namespace TABCoopMod.Determinism
                 }
             }
 
-            ModLogger.Info($"[ReloadFP] t={game.IAIterationInt} i={_tickIndex} gt={game.GameTimeInt} all={allN}/{allSum:X16} z={zN}/{zSum:X16} c={cN}/{cSum:X16} u={uN}/{uSum:X16} p={pN}/{pSum:X16} k={kN}/{kSum:X16} s={sN}/{sSum:X16} o={oN}/{oSum:X16} rngS={LockstepClock.SyncedRngFingerprint:X16} rngA={LockstepClock.AuxRngFingerprint:X16} rngR={LockstepClock.RenderRngFingerprint:X16} rngSc={LockstepClock.SyncedSceneRngFingerprint:X16} ordE={ordE:X16} ordB={ordB:X16} dyn={LockstepClock.SyncedDynamicBodyCount} mod={LockstepClock.SyncedModifiedBodyCount} dorm={ZombieSimulationLodManager.LastTickDormantZombieCount} iter={AdaptivePhysicsStepPatch.CurrentIterations} async={(DeterministicSandboxPatches.IsAsyncTickInFlight ? 1 : 0)} rawA={rawAll:X16} rawZ={rawZ:X16} rawU={rawU:X16} rawS={rawS:X16} rawC={rawC:X16} rawP={rawP:X16} rawK={rawK:X16} rawO={rawO:X16} seedC={DXRandomCtorPatch.SyncedSeedCounter} seedN={DXRandomCtorPatch.NonSimSeedCounter}");
+            ModLogger.Info($"[ReloadFP] t={game.IAIterationInt} i={_tickIndex} gt={game.GameTimeInt} all={allN}/{allSum:X16} z={zN}/{zSum:X16} c={cN}/{cSum:X16} u={uN}/{uSum:X16} p={pN}/{pSum:X16} k={kN}/{kSum:X16} s={sN}/{sSum:X16} o={oN}/{oSum:X16} rngS={LockstepClock.SyncedRngFingerprint:X16} rngA={LockstepClock.AuxRngFingerprint:X16} rngR={LockstepClock.RenderRngFingerprint:X16} rngSc={LockstepClock.SyncedSceneRngFingerprint:X16} ordE={ordE:X16} ordB={ordB:X16} dyn={LockstepClock.SyncedDynamicBodyCount} mod={LockstepClock.SyncedModifiedBodyCount} dorm={ZombieSimulationLodManager.LastTickDormantZombieCount} iter={AdaptivePhysicsStepPatch.CurrentIterations} async={(DeterministicSandboxPatches.IsAsyncTickInFlight ? 1 : 0)} rawA={rawAll:X16} rawZ={rawZ:X16} rawU={rawU:X16} rawS={rawS:X16} rawC={rawC:X16} rawP={rawP:X16} rawK={rawK:X16} rawO={rawO:X16} rawNV={rawNV:X16} rawNF={rawNF:X16} rawTG={rawTG:X16} rawPN={rawPN:X16} seedC={DXRandomCtorPatch.SyncedSeedCounter} seedN={DXRandomCtorPatch.NonSimSeedCounter}");
 
             if (_tickIndex <= DetailTicks || (_tickIndex % SparseUnitDetailInterval == 0))
                 ModLogger.Info($"[ReloadFP-U] t={game.IAIterationInt} n={uN} {uDetail}");
@@ -362,6 +392,7 @@ namespace TABCoopMod.Determinism
             _rawTraceInit = true;
             string env = Environment.GetEnvironmentVariable("TABCOOP_RAW_DUMP");
             _rawDump = env == "1" || string.Equals(env, "true", StringComparison.OrdinalIgnoreCase);
+            _rawDeep = string.Equals(Environment.GetEnvironmentVariable("TABCOOP_RAW_DEEP"), "1", StringComparison.Ordinal);
             string ids = Environment.GetEnvironmentVariable("TABCOOP_RAW_DUMP_IDS");
             if (!string.IsNullOrEmpty(ids))
                 foreach (string s in ids.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
