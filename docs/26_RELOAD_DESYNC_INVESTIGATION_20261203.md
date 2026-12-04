@@ -379,3 +379,21 @@
   - 给 `CMovable.NewPath`/`ZXBehaviour.Run` 加事件日志（id/tick/目标/是否 repath/结果 pn）；
   - 审寻路 open-set/heap tie-break 是否按节点 id 稳定排序（而非依赖字典/哈希遍历顺序）；
   - 审 5B `skipLodStep` 是否把 repath 推迟到两端不同的 tick。
+
+## 26. 按类别原始位指纹：僵尸仍是最早分叉（Day 73 15:29）；无更早的非僵尸类别
+
+- 新增 `[ReloadFP] rawS/rawC/rawP/rawK/rawO`（结构/尸体/投射物/可拾取/其它，均原始 float32 pos/physpos/vel 位）。
+- 复测（LOD/dorm 开、async 关、LOCK 关=多 tick、quant1024、host 无限帧/27099、client 66ms/frp；rawdump+dormtrace）：跑到 tick 222552。
+  - host `HARD=2 / SOFT=16 / TRANS=19`，221344 自动重载。
+  - **`seedC`/`seedN`/`rngS` 全程无分叉**（再次排除 RNG）。
+  - 各类别首分叉：
+    - `rawO` t=201049（**已知 client 多 2 个 “other” 实体**，非逻辑，恒差）；
+    - **`rawZ` t=203170 → Day 73 15:29**（僵尸，最早的真实分叉）；
+    - `z` t=203172（+2 tick，离散）；
+    - `rawC` t=204558 → Day 74 04:42（尸体，僵尸死亡的后续）；
+    - `rawP` t=217618 → Day 79 09:05；`rawS` t=217910 → Day 79 11:52；
+    - `rawU`/`rawK` 无分叉；`dorm` 219195、`ordB` 204760（更晚）。
+- 结论：
+  - **没有比僵尸更早的非僵尸逻辑类别**——所以“视觉不一致由更早的投射物/其它类别引起”这一支**不成立**；视觉不一致更可能是**下游/渲染侧**（非逻辑因果）。
+  - 首分叉是**僵尸**，且**onset 随运行时机波动**（同 seed 20261109：上一轮 Day 75 01:47，本轮 Day 73 15:29）→ 更像**时序/顺序敏感的竞态/遍历**，而非由数据种子决定的固定事件。
+  - RNG（含 ctor 计数）彻底排除。方向收敛到 **LOD 跳过时机的非确定性**（更新集合/顺序）→ 影响 `tg/pn/速度`。
