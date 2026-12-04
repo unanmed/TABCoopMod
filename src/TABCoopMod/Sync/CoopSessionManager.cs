@@ -8844,7 +8844,7 @@ namespace TABCoopMod.Sync
                     try
                     {
                         File.AppendAllText(
-                            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TABCoopMod.drift_onsets.log"),
+                            Path.Combine(ModLogger.LogDirectory, "TABCoopMod.drift_onsets.log"),
                             $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {onsetLine}{Environment.NewLine}");
                     }
                     catch { }

@@ -416,7 +416,7 @@ namespace TABCoopMod.Determinism
                 try
                 {
                     string role = Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost ? "Host" : "Client";
-                    _pathWriter = new System.IO.StreamWriter(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TABCoopMod.pathtrace_" + role + ".log"), false);
+                    _pathWriter = new System.IO.StreamWriter(System.IO.Path.Combine(ModLogger.LogDirectory, "TABCoopMod.pathtrace_" + role + ".log"), false);
                     _pathWriter.AutoFlush = false;
                 }
                 catch { _pathWriter = null; }
@@ -430,7 +430,7 @@ namespace TABCoopMod.Determinism
                 try
                 {
                     string role = Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost ? "Host" : "Client";
-                    string path = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TABCoopMod.rawdump_" + role + ".log");
+                    string path = System.IO.Path.Combine(ModLogger.LogDirectory, "TABCoopMod.rawdump_" + role + ".log");
                     _rawWriter = new System.IO.StreamWriter(path, false);
                     _rawWriter.AutoFlush = true;
                 }

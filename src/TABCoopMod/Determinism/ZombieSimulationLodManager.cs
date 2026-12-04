@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Reflection;
@@ -125,6 +125,9 @@ namespace TABCoopMod.Determinism
         private static ulong _curTickDormDecHash;
         private static bool _dormTraceInit;
         private static bool _dormTrace;
+        private static bool _lodTraceInit;
+        private static bool _lodTrace;
+        private static System.IO.StreamWriter _lodWriter;
         internal static int LastTickDormantZombieCount { get; private set; }
         internal static int LastTickTotalZombieCount { get; private set; }
 
@@ -140,6 +143,28 @@ namespace TABCoopMod.Determinism
             _dormTraceInit = true;
             string e = Environment.GetEnvironmentVariable("TABCOOP_DORM_TRACE");
             _dormTrace = e == "1" || string.Equals(e, "true", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void EnsureLodTrace()
+        {
+            if (_lodTraceInit) return;
+            _lodTraceInit = true;
+            string env = Environment.GetEnvironmentVariable("TABCOOP_LOD_TRACE");
+            _lodTrace = env == "1" || string.Equals(env, "true", StringComparison.OrdinalIgnoreCase);
+            if (!_lodTrace) return;
+            try
+            {
+                string role = Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost ? "Host" : "Client";
+                _lodWriter = new System.IO.StreamWriter(System.IO.Path.Combine(ModLogger.LogDirectory, "TABCoopMod.lodskip_" + role + ".log"), false);
+                _lodWriter.AutoFlush = false;
+            }
+            catch { _lodWriter = null; }
+        }
+
+        private static void LodLogSkip(int tick, DXEntity e, char reason)
+        {
+            if (!_lodTrace || _lodWriter == null || e == null) return;
+            try { _lodWriter.Write(tick); _lodWriter.Write(' '); _lodWriter.Write(e.ID); _lodWriter.Write(' '); _lodWriter.Write(reason); _lodWriter.Write('\n'); } catch { }
         }
 
         private static ulong MixTrace(ulong z)
@@ -1089,6 +1114,7 @@ namespace TABCoopMod.Determinism
             if (activeList == null) return;
             int simTick = _builtSimTick;
             EnsureDormTrace();
+            EnsureLodTrace();
             if (_dormTrace) { _curTickDormEvalN = 0; _curTickDormAtRestN = 0; _curTickDormParkN = 0; _curTickDormDecHash = 0; }
             bool allowParking = EffectiveDormancyEnabled && !_bypassDormancyEndgame && _fieldReadyForTick;
             byte[] tileFlags = _tileFlags;
@@ -1112,6 +1138,7 @@ namespace TABCoopMod.Determinism
                                 int rIdx = ActiveUpdateEntityManager.SlotRawIndex[j];
                                 if ((uint)rIdx < (uint)_entityDormantSimTick.Length)
                                     _entityDormantSimTick[rIdx] = simTick + 1;
+                                LodLogSkip(simTick, activeList[j], 'A');
                                 continue;
                             }
                         }
@@ -1132,6 +1159,7 @@ namespace TABCoopMod.Determinism
 
             if (_dormTrace)
                 ModLogger.Info($"[DormFP] t={simTick} eval={_curTickDormEvalN} atRest={_curTickDormAtRestN} park={_curTickDormParkN} dormant={_curTickDormantCount} dec={_curTickDormDecHash:X16}");
+            if (_lodTrace && _lodWriter != null) { try { _lodWriter.Flush(); } catch { } }
         }
 
         /// <summary>
@@ -1271,6 +1299,7 @@ namespace TABCoopMod.Determinism
                         float v2 = velX * velX + velY * velY;
                         ModLogger.Info($"[DormTrace] act=park t={simTick} id={entity.ID} vel={velX.ToString("F5", System.Globalization.CultureInfo.InvariantCulture)},{velY.ToString("F5", System.Globalization.CultureInfo.InvariantCulture)} v2={v2.ToString("F5", System.Globalization.CultureInfo.InvariantCulture)}");
                     }
+                    LodLogSkip(simTick, entity, 'A');
                     _curTickDormantCount++;
                     if (rawIndex >= 0)
                     {
@@ -1339,6 +1368,7 @@ namespace TABCoopMod.Determinism
 
             if (skipLodStep)
             {
+                LodLogSkip(simTick, entity, 'B');
                 _activeSequentialZombie = entity;
                 _activeSequentialSkipStep = true;
                 InvokeEntityUpdate(entity);

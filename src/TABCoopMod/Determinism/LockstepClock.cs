@@ -6380,7 +6380,7 @@ namespace TABCoopMod.Determinism
             try
             {
                 string role = Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost ? "Host" : "Client";
-                _pathFinWriter = new System.IO.StreamWriter(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TABCoopMod.pathfin_" + role + ".log"), false);
+                _pathFinWriter = new System.IO.StreamWriter(System.IO.Path.Combine(ModLogger.LogDirectory, "TABCoopMod.pathfin_" + role + ".log"), false);
                 _pathFinWriter.AutoFlush = true;
             }
             catch { _pathFinWriter = null; }
