@@ -905,6 +905,16 @@ namespace TABCoopMod.Sync
         private static int _verifiedChecksumCycles;
         private static bool _econEarlyBypassUsed;
         private static bool _driftOnsetLogged;
+        private static float _driftOnsetEpsCache = -1f;
+        private static float DriftOnsetEpsValue()
+        {
+            if (_driftOnsetEpsCache < 0f)
+            {
+                string env = Environment.GetEnvironmentVariable("TABCOOP_DRIFT_ONSET_EPS");
+                _driftOnsetEpsCache = float.TryParse(env, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float v) && v > 0f ? v : 0.05f;
+            }
+            return _driftOnsetEpsCache;
+        }
         private static int _onsetStateSenderLogged;
         private static int _posSyncSeq;
 
@@ -7733,7 +7743,7 @@ namespace TABCoopMod.Sync
 
                 DXEntity maxEnt = item.MaxDeltaEntityId != 0 ? game?.GetEntityByID(item.MaxDeltaEntityId) : null;
                 string maxType = maxEnt != null ? maxEnt.GetType().Name : "None";
-                if (!_driftOnsetLogged && item.MaxDelta >= 0.05f && maxEnt != null)
+                if (!_driftOnsetLogged && item.MaxDelta >= DriftOnsetEpsValue() && maxEnt != null)
                 {
                     _driftOnsetLogged = true;
                     string onsetLine = $"[DriftOnset] First observed pos drift at Tick={item.Tick}: EntityId={item.MaxDeltaEntityId}, Type={maxType}, Pos=({maxEnt.Position.X:F3},{maxEnt.Position.Y:F3}), MaxDelta={item.MaxDelta:F4}, Drifted001={item.Drifted001}, Rms={item.RmsDelta:F4}";
@@ -9561,7 +9571,7 @@ namespace TABCoopMod.Sync
 
                     float rmsDelta = drifted001 > 0 ? (float)Math.Sqrt(sumSq / drifted001) : 0f;
                     float nearPlayerRms = nearPlayerDrifted001 > 0 ? (float)Math.Sqrt(nearPlayerSumSq / nearPlayerDrifted001) : 0f;
-                    if (maxDelta >= 0.05f && maxDeltaId != 0 && _onsetStateSenderLogged < 3)
+                    if (maxDelta >= DriftOnsetEpsValue() && maxDeltaId != 0 && _onsetStateSenderLogged < 3)
                     {
                         _onsetStateSenderLogged++;
                         ReloadFingerprint.LogEntityStateOnset("sender", DXGame.Current?.GetEntityByID(maxDeltaId), simTick, $"maxD={maxDelta:F3}");
