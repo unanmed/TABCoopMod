@@ -210,3 +210,16 @@
 - 后果（单帧多 tick）：一帧内 tick #1 与 tick #2..N 共用**同一帧起始时的动画选择/起始时刻**；而 1 tick/帧 时每个 tick 之间有帧更新。CMovable 的**步态加速度/跳跃力读 `AnimProgress`/动画相位** → 多 tick/帧 与 1 tick/帧 的步态力不同 → 速度/位置微差（随后被位置量化放大）。
 - 这与实测一致：`LOCK_FRAME_TO_TICK`(1 tick/帧) 干净；多 tick/帧 漂；且 `[ReloadFP-ANIM]` 里 `as/ap` 会分叉（此前看似的"下游"，可能是**帧→动画→步态**这条桥）。
 - 待验证/修复方向：让**动画选择**也按逻辑 tick 确定（例如每 tick 对所有 movable 调一次选择 setter，或把选择逻辑从 `UpdateSceneObjectParallel` 移到 tick），或对首漂实体逐 tick 记录 `CurAnim/TimeAnimationStart/AnimProgress/gaitFactor/nv` 在"多 tick/帧 vs LOCK"下对比。
+
+## 14. 量化放大器的对照（quant-on 长跑 vs quant-off）
+
+- quant-on（14:23 轮）：`physQuant=1024/0`、LOD/dorm 全开、async=0、帧率 32ms vs 67ms（多 tick/帧）。
+  - Host：**HARD=4、SOFT=14、TRANSIENT=22**；block0 `z` 首分叉 **t=201702**、ordB 201897、dorm 202035。
+  - `[DriftOnset]`：t=201720 SoldierRegular(0.069)、t=207240 WeakC(1.456)；中途 **HARD 触发自动重载**（SessionStart tick 206603）。
+- quant-off（14:05 轮）：`physQuant=0/0`、同 LOD/async/多 tick；**HARD=0**、`z` 首分叉 **t=213275**、DriftOnset 213420。
+- 对比：quant-on 比 quant-off **首分叉早 ~11.5k tick、并出现 4 次 HARD**（quant-off 0 次 HARD）。
+  → **量化（1/1024）确实是强放大器**：它把 <1/1024 的原始微差在桶边界放大成整 1 格并写回物理，使漂移更早、更易 HARD。
+  - 与 §12（关量化解推迟漂移）一致。
+- 注意（混杂因素）：两轮 **seed 不同**（1732164116 vs -819919828）、且用户中途离开（动作/时长可能不同）→ 不是严格对照。
+  - 建议若要做铁证对照：**同一 seed、同一动作/时长**下仅切换 `TABCOOP_PHYSICS_QUANT=1024` vs `0`，比较首分叉/HARD。
+- 结论：量化不是根因（quant-off 仍会漂），但**强烈放大**漂移/加速 HARD；根因仍是 LOD×多tick 的每 tick 微差。
