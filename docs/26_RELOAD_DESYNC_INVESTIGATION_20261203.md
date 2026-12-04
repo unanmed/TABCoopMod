@@ -464,3 +464,17 @@
 - 下一步（区分①/②）：
   - 记录**寻路请求发起 tick**（enqueue）与目标，和“应用/路径变化 tick”配对；
   - 审 mod 的寻路确定性：`_parallelPfs`（每 worker 一个 `PathFinderFast`）、`_fastFindPath8`、`ZombieMidpointCanceller`、`_exactPathCache`/flow cache 的状态复用与 tie-break 是否与 worker/线程相关。
+
+## 34. 确认根因方向：PathFinderFast 对“相同网格+相同查询”返回不同 A* 结果
+
+- pathfin 增字段：`src`(cache/flow/astar/unreach)、`q/qn`(实际 queryEnd/queryNear)、`tid`、`ver`、`gp1/gp2`(p1/p2 阻挡位)、`gh`(p1..p2 走廊 ±4 区域网格哈希)。
+- 过滤 bit63/排除本地 `ver`(进程本地计数) 后的首个逻辑差异：
+  - tick=**202347**，id=163653，cellSize1，`p1(181,224)→p2(256,259)`，mask=FFFF86FF，near=1，maxNodes=-1；
+  - Host：pn=**18**，src=**astar**，hit=0，gp1=gp2=0，q=256,259，qn=0，**gh=3FC05131CED19FAF**；
+  - Client：pn=**17**，src=**astar**，hit=0，gp1=gp2=0，q=256,259，qn=0，**gh=3FC05131CED19FAF（相同）**。
+  - 本 run raw：rawPW=rawPN t=202348，rawNV/rawZ 202350，rawTG 203350（path 先）。
+- 结论：
+  - **不是网格**（gh 全同）、**不是输入**（p1/p2/mask/near/max/q/qn 同）、**不是 flow/cache/端点**（都 astar/miss/gp=0）。
+  - 是 **`PathFinderFast`（mod 同步寻路用的共享 `pfArr[0]`）对相同 grid+query 返回不同路径**——典型来源：**内部状态/历史依赖**（open/closed/heap/g 分数复用未彻底 reset），或多个线程并发使用同一实例（竞态）。
+  - **帧率/LOD/dorm 是放大器**：它们改变“每 tick 发起哪些请求、以什么顺序”，从而改变共享路径器的遗留状态/并发窗口 → 同一查询得到不同解。
+- 修法方向（下一步，先做最小验证）：让每次查询**与历史无关**——查询前**重置 PathFinderFast 内部状态**（或每次用全新实例/每线程实例），并**串行化**（锁）；或完全走 mod 自身的确定性 A*/流场，不经共享 `pfArr[0]`。先做“查询前 reset/串行”最小改动，看 rawPN 首分叉是否消失。

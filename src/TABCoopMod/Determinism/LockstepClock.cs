@@ -5273,6 +5273,9 @@ namespace TABCoopMod.Determinism
         private static Func<Dictionary<int, uint[,]>> _fastGetGrids;
         private static FindPath8Delegate _fastFindPath8;
         private static bool _findPath8Resolved;
+        private static bool _pathFinInit;
+        private static System.IO.StreamWriter _pathFinWriter;
+        private static readonly object _pathFinLock = new object();
         private static int _gridMutationVersion;
         private static int _cachedGridVersion = -1;
         private static readonly Dictionary<PathCacheKey, List<Point>> _exactPathCache =
@@ -6366,6 +6369,59 @@ namespace TABCoopMod.Determinism
             return false;
         }
 
+        private static void EnsurePathFin()
+        {
+            if (_pathFinInit) return;
+            _pathFinInit = true;
+            string env = Environment.GetEnvironmentVariable("TABCOOP_PATHFIN_TRACE");
+            if (!(env == "1" || string.Equals(env, "true", StringComparison.OrdinalIgnoreCase))) return;
+            try
+            {
+                string role = Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost ? "Host" : "Client";
+                _pathFinWriter = new System.IO.StreamWriter(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TABCoopMod.pathfin_" + role + ".log"), false);
+                _pathFinWriter.AutoFlush = true;
+            }
+            catch { _pathFinWriter = null; }
+        }
+
+        private static void WritePathFin(int tick, object userData, int cellSize, Point p1, Point p2, Point cl, uint mask, bool nearPath, int? maxNodes, bool cacheHit, List<Point> path,
+            bool solvedByFlow, bool fastUnreachable, Point queryEnd, bool queryNear, int tid, int ver, uint gp1, uint gp2, bool hasGrid, ulong gh)
+        {
+            if (_pathFinWriter == null) return;
+            ulong id = 0UL;
+            if (userData is DXComponent udc && udc.Entity != null) id = udc.Entity.ID;
+            int pn = path != null ? path.Count : -1;
+            ulong h = 14695981039346656037UL;
+            if (path != null) { for (int i = 0; i < path.Count; i++) { var pt = path[i]; h = (h ^ (((ulong)(uint)pt.X << 32) | (uint)pt.Y)) * 1099511628211UL; } }
+            try
+            {
+                lock (_pathFinLock)
+                {
+                    _pathFinWriter.Write(tick); _pathFinWriter.Write(' ');
+                    _pathFinWriter.Write(id); _pathFinWriter.Write(' ');
+                    _pathFinWriter.Write(cellSize); _pathFinWriter.Write(' ');
+                    _pathFinWriter.Write(p1.X); _pathFinWriter.Write(','); _pathFinWriter.Write(p1.Y); _pathFinWriter.Write(' ');
+                    _pathFinWriter.Write(p2.X); _pathFinWriter.Write(','); _pathFinWriter.Write(p2.Y); _pathFinWriter.Write(' ');
+                    _pathFinWriter.Write(cl.X); _pathFinWriter.Write(','); _pathFinWriter.Write(cl.Y); _pathFinWriter.Write(' ');
+                    _pathFinWriter.Write(mask.ToString("X8")); _pathFinWriter.Write(' ');
+                    _pathFinWriter.Write(nearPath ? 1 : 0); _pathFinWriter.Write(' ');
+                    _pathFinWriter.Write(maxNodes.HasValue ? maxNodes.Value : -1); _pathFinWriter.Write(' ');
+                    _pathFinWriter.Write(cacheHit ? 1 : 0); _pathFinWriter.Write(' ');
+                    _pathFinWriter.Write(pn); _pathFinWriter.Write(' ');
+                    _pathFinWriter.Write(h.ToString("X16"));
+                    _pathFinWriter.Write(' ');
+                    _pathFinWriter.Write(cacheHit ? "cache" : (solvedByFlow ? "flow" : (fastUnreachable ? "unreach" : "astar")));
+                    _pathFinWriter.Write(" q="); _pathFinWriter.Write(queryEnd.X); _pathFinWriter.Write(','); _pathFinWriter.Write(queryEnd.Y);
+                    _pathFinWriter.Write(" qn="); _pathFinWriter.Write(queryNear ? 1 : 0);
+                    _pathFinWriter.Write(" ver="); _pathFinWriter.Write(ver);
+                    _pathFinWriter.Write(" tid="); _pathFinWriter.Write(tid);
+                    if (hasGrid) { _pathFinWriter.Write(" gp1="); _pathFinWriter.Write(gp1.ToString("X8")); _pathFinWriter.Write(" gp2="); _pathFinWriter.Write(gp2.ToString("X8")); _pathFinWriter.Write(" gh="); _pathFinWriter.Write(gh.ToString("X16")); }
+                    _pathFinWriter.Write('\n');
+                }
+            }
+            catch { }
+        }
+
         private static void RunSyncPathfinding(
             out DXWorldGrid.PathFindingRequest pfr,
             int cellSize,
@@ -6379,6 +6435,7 @@ namespace TABCoopMod.Determinism
         {
             bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
             long t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+            EnsurePathFin();
             int safeCellSize = cellSize < 1 ? 1 : (cellSize > 3 ? 3 : cellSize);
             var req = new DXWorldGrid.PathFindingRequest(safeCellSize, p1, p2, mask, nearPath, onPathFound, userData, maxNodes, false);
             pfr = req;
@@ -6432,8 +6489,11 @@ namespace TABCoopMod.Determinism
                 MaxNodes = maxNodes ?? -1
             };
 
+            bool cacheHit = false;
+            bool solvedByFlow = false; bool fastUnreachable = false; Point queryEnd = p2; bool queryNear = nearPath;
             if (_exactPathCache.TryGetValue(key, out List<Point> cachedPath))
             {
+                cacheHit = true;
                 req.Path = cachedPath != null ? new List<Point>(cachedPath) : null;
                 if (samplePerf)
                     System.Threading.Interlocked.Increment(ref DeterministicSandboxPatches.DiagTickPathfindCacheHits);
@@ -6441,11 +6501,6 @@ namespace TABCoopMod.Determinism
             else
             {
                 List<Point> solved = null;
-                bool solvedByFlow = false;
-                Point queryEnd = p2;
-                bool queryNear = nearPath;
-                bool fastUnreachable = false;
-
                 uint[,] grid = null;
                 bool hasGrid = !isCosmeticLocal && grids != null && grids.TryGetValue(safeCellSize, out grid) && grid != null;
                 if (hasGrid && (uint)p2.X < (uint)grid.GetLength(0) && (uint)p2.Y < (uint)grid.GetLength(1))
@@ -6534,6 +6589,21 @@ namespace TABCoopMod.Determinism
                 req.Path = solved;
             }
 
+            int _tid = System.Threading.Thread.CurrentThread.ManagedThreadId;
+            uint _gp1 = 0u, _gp2 = 0u; bool _hasGrid = false; ulong _gh = 0UL;
+            if (grids != null && grids.TryGetValue(safeCellSize, out var _g) && _g != null)
+            {
+                _hasGrid = true;
+                int gw = _g.GetLength(0), gh2 = _g.GetLength(1);
+                if ((uint)p1.X < (uint)gw && (uint)p1.Y < (uint)gh2) _gp1 = _g[p1.X, p1.Y] & mask;
+                if ((uint)p2.X < (uint)gw && (uint)p2.Y < (uint)gh2) _gp2 = _g[p2.X, p2.Y] & mask;
+                int minX = Math.Max(0, Math.Min(p1.X, p2.X) - 4), maxX = Math.Min(gw - 1, Math.Max(p1.X, p2.X) + 4);
+                int minY = Math.Max(0, Math.Min(p1.Y, p2.Y) - 4), maxY = Math.Min(gh2 - 1, Math.Max(p1.Y, p2.Y) + 4);
+                ulong hh = 14695981039346656037UL; int cells = 0;
+                for (int yy = minY; yy <= maxY; yy++) { for (int xx = minX; xx <= maxX; xx++) { hh = (hh ^ (_g[xx, yy] & mask)) * 1099511628211UL; if (++cells > 200000) break; } if (cells > 200000) break; }
+                _gh = hh;
+            }
+            WritePathFin(DXGame.Current?.IAIterationInt ?? -1, userData, safeCellSize, p1, p2, clusteredP1, mask, nearPath, maxNodes, cacheHit, req.Path, solvedByFlow, fastUnreachable, queryEnd, queryNear, _tid, curVer, _gp1, _gp2, _hasGrid, _gh);
             req.Status = DXWorldGrid.PathFindingRequest.TStatus.Computed;
             onPathFound?.Invoke(req);
             req.Status = DXWorldGrid.PathFindingRequest.TStatus.Finished;
