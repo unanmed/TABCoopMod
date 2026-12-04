@@ -201,3 +201,12 @@
   - **根因仍是** LOD×多tick 造成的**每 tick 微小差**；位置量化只是叠加在上面的**非线性放大器**。
   - 量化（1/1024）本是为跨机 FP 尾差设计的；**同机**时可能利大于弊。可尝试：不同 `TABCOOP_PHYSICS_QUANT`（如 32768 更细）、或只量化速度 `TABCOOP_PHYSICS_VEL_QUANT`、或对桶边界做迟滞/不在边界写回。
   - 但**不要把 quant off 当修复**：它只推迟；真正的种子仍是 LOD 跳过 + 每帧多 tick（LOCK=1 tick/帧 时干净）。
+
+## 13. 单帧多 tick 下"未每 tick 推进"的状态：CSprite 动画选择
+
+- `CSprite.TimeAnimationStart` 全代码**只有一处赋值**：`CSprite.#=zHT0zbX8=(SpriteAnimation anim, bool force)`（动画切换 setter）：`#=za7pUzvqbWjrs = anim; TimeAnimationStart = DXGame.Current.GameTimeInt;`。
+- 该 setter 的调用来源是**动画选择**；按 mod 自己的注释，原版动画在 **`UpdateSceneObjectParallel`（渲染帧、仅本地相机可见实体）** 里更新选择。→ **`CurAnim / TimeAnimationStart` 不是每逻辑 tick 推进**。
+- mod 的 `CMovableSpriteProgressSyncPatch` 只对"CMovable 读取前"按 `simTimeInt - TimeAnimationStart` **重算 `AnimProgress`**，**不重算/不推进 `CurAnim` 与 `TimeAnimationStart`**。
+- 后果（单帧多 tick）：一帧内 tick #1 与 tick #2..N 共用**同一帧起始时的动画选择/起始时刻**；而 1 tick/帧 时每个 tick 之间有帧更新。CMovable 的**步态加速度/跳跃力读 `AnimProgress`/动画相位** → 多 tick/帧 与 1 tick/帧 的步态力不同 → 速度/位置微差（随后被位置量化放大）。
+- 这与实测一致：`LOCK_FRAME_TO_TICK`(1 tick/帧) 干净；多 tick/帧 漂；且 `[ReloadFP-ANIM]` 里 `as/ap` 会分叉（此前看似的"下游"，可能是**帧→动画→步态**这条桥）。
+- 待验证/修复方向：让**动画选择**也按逻辑 tick 确定（例如每 tick 对所有 movable 调一次选择 setter，或把选择逻辑从 `UpdateSceneObjectParallel` 移到 tick），或对首漂实体逐 tick 记录 `CurAnim/TimeAnimationStart/AnimProgress/gaitFactor/nv` 在"多 tick/帧 vs LOCK"下对比。
