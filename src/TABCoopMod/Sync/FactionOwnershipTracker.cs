@@ -399,6 +399,7 @@ namespace TABCoopMod.Sync
             FactionContextManager.Reset();
             WonderCrowdfundManager.Reset();
             MultiWaveSwarmContext.Reset();
+            CoopTechManager.Reset();
             GameBridge.SetZeroFeeMayorActive(false);
         }
 
@@ -1675,6 +1676,7 @@ namespace TABCoopMod.Sync
                 }
                 vars[OriginMetaVarKey] = Convert.ToBase64String(ms.ToArray());
             }
+            CoopTechManager.SaveToLevelScriptVariables();
         }
 
         public static bool TryLoadOriginMetaFromScriptVariables(out CoopGameMode mode, out CoopBalancePreset preset)
@@ -1729,6 +1731,7 @@ namespace TABCoopMod.Sync
                     ActiveZombiePopPercent = popPct;
                     ActiveMapSeed = mapSeed;
                 }
+                CoopTechManager.TryLoadFromLevelScriptVariables();
                 return true;
             }
             catch
@@ -1792,6 +1795,7 @@ namespace TABCoopMod.Sync
                 bool ok = DeserializeFromBytes(bytes);
                 if (ok)
                 {
+                    CoopTechManager.TryLoadFromLevelScriptVariables();
                     ModLogger.Info($"[FactionOwnership] Restored {TrackedEntityCount} owner entries from ScriptVariables (mode={CoopSessionManager.GameMode}, defeat={CoopSessionManager.DefeatRule}).");
                 }
                 return ok;

@@ -197,10 +197,138 @@ namespace TABCoopMod.UI
             _ringParent = null;
         }
 
+        public static bool ShowArchonOwnershipRings = true;
+        private static readonly Dictionary<byte, DXImage> _archonRingImages = new Dictionary<byte, DXImage>();
+        private static readonly HashSet<ulong> _archonRingVisitedIds = new HashSet<ulong>();
+
+        private static DXImage GetOrCreateArchonRingImage(byte playerId)
+        {
+            if (_archonRingImages.TryGetValue(playerId, out var img) && img != null)
+                return img;
+
+            Color c = GetPlayerColor(playerId);
+            img = DXImage.FromFunction(() =>
+            {
+                var bmp = new Bitmap(64, 64, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.Clear(Color.Transparent);
+                    using (var fillBrush = new SolidBrush(Color.FromArgb(24, c.R, c.G, c.B)))
+                        g.FillEllipse(fillBrush, 5f, 5f, 54f, 54f);
+                    using (var shadowPen = new Pen(Color.FromArgb(120, 0, 0, 0), 6.2f))
+                        g.DrawEllipse(shadowPen, 5f, 5f, 54f, 54f);
+                    using (var ringPen = new Pen(Color.FromArgb(215, c.R, c.G, c.B), 3.6f))
+                        g.DrawEllipse(ringPen, 5f, 5f, 54f, 54f);
+                }
+                return bmp;
+            });
+            _archonRingImages[playerId] = img;
+            return img;
+        }
+
+        private static void UpdateArchonUnitOwnershipRings()
+        {
+            if (!ShowArchonOwnershipRings || !CoopSessionManager.IsArchonStickyOwnerRingsActive || LockstepClock.LoadingLevel)
+            {
+                if (_unitRingPool.Count > 0) ClearUnitFactionRings();
+                return;
+            }
+
+            try
+            {
+                var game = DXGame.Current;
+                var middle = DXIsometricGridObject.Current?.IsometricMiddle;
+                if (game == null || middle == null)
+                {
+                    if (_unitRingPool.Count > 0) ClearUnitFactionRings();
+                    return;
+                }
+
+                if (!object.ReferenceEquals(_ringParent, middle))
+                {
+                    if (_unitRingPool.Count > 0) ClearUnitFactionRings();
+                    _ringParent = middle;
+                }
+
+                double nowMs = DXHelper_Environment.Ticks;
+                if (_lastRingUpdateMs >= 0 && (nowMs - _lastRingUpdateMs) < 50.0)
+                    return;
+                _lastRingUpdateMs = nowMs;
+
+                CoopSessionManager.CopyArchonUnitRingOwners(_trackedOwnersBuffer);
+                RectangleF camScene = DXScene.Current != null ? DXScene.Current.CameraArea : RectangleF.Empty;
+                RectangleF worldView = camScene.Width > 0f && camScene.Height > 0f
+                    ? DXWorldGrid.WorldAreaContainingSceneArea(camScene)
+                    : RectangleF.Empty;
+                if (worldView.Width > 0f)
+                    worldView.Inflate(3.0f, 3.0f);
+
+                _archonRingVisitedIds.Clear();
+                int idx = 0;
+                const int maxRings = 350;
+                for (int i = 0; i < _trackedOwnersBuffer.Count && idx < maxRings; i++)
+                {
+                    var kv = _trackedOwnersBuffer[i];
+                    if (kv.Value < 1 || kv.Value > 3 || !_archonRingVisitedIds.Add(kv.Key))
+                        continue;
+
+                    DXEntity ent = game.GetEntityByID(kv.Key);
+                    if (ent == null || ent.Disposed || !ent.InScene) continue;
+                    if (ent.SceneObject != null && !ent.SceneObject.Visible) continue;
+
+                    PointF pos = ent.Position;
+                    if (worldView.Width > 0f && !worldView.Contains(pos)) continue;
+
+                    DXObject ring;
+                    if (idx < _unitRingPool.Count)
+                    {
+                        ring = _unitRingPool[idx];
+                    }
+                    else
+                    {
+                        ring = new DXObject($"CoopArchonRing_{idx}", DXImage.FromColor(Color.Transparent))
+                        {
+                            Z = -10,
+                            InheritImageAttributes = false,
+                            MouseClickInteractionEnabled = false
+                        };
+                        _unitRingPool.Add(ring);
+                        middle.AddObject(ring);
+                    }
+
+                    DXImage targetImg = GetOrCreateArchonRingImage(kv.Value);
+                    if (!object.ReferenceEquals(ring.Image, targetImg))
+                        ring.Image = targetImg;
+
+                    float size = Math.Max(1.05f, Math.Max(ent.Width, ent.Height) * 1.45f);
+                    ring.Width = size;
+                    ring.Height = size;
+                    ring.Center = pos;
+                    ring.Z = -10;
+                    ring.Visible = true;
+                    idx++;
+                }
+
+                for (int i = idx; i < _unitRingPool.Count; i++)
+                    _unitRingPool[i].Visible = false;
+                _activeRingCount = idx;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[AllyOverlayRenderer] UpdateArchonUnitOwnershipRings failed: {ex.Message}");
+            }
+        }
+
         public static void UpdateUnitFactionRings()
         {
-            if (!CoopSessionManager.IsMultiFactionActive
-                || !CoopSessionManager.IsInSyncedLevel
+            if (!CoopSessionManager.IsMultiFactionActive)
+            {
+                UpdateArchonUnitOwnershipRings();
+                return;
+            }
+
+            if (!CoopSessionManager.IsInSyncedLevel
                 || !FactionOwnershipTracker.IsInitialized
                 || LockstepClock.LoadingLevel)
             {
