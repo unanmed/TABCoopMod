@@ -420,3 +420,15 @@
   - 最可能的未覆盖输入：`_fastInspectZombie` 的 `stateMask`（UrgentActive/AttackCC/**HasGoalOrTarget**：Watcher.Target / BData 目标 / WasAttacked）与/或 `bodyAtRest` 原生速度读取。这些决定 5A/5B 是否跳过 → 影响 CMovable 路点弹出/路径（`rawPN` 首变）。
 - 备注：onset 波动大（不同轮 Day 73 00:33 / Day 73 15:29 / Day 75 15:34）→ 时序/顺序敏感，非固定种子事件。
 - 下一步（建议）：给每只僵尸逐 tick 指纹 `stateMask`（Urgent/AttackCC/HasGoalOrTarget 位）+ `Watcher.Target`(id)/`WasAttacked`/`BData` 目标(id) → 判断“跳过决策输入”是否在 `rawPN` 之前就两端不同。若是 → 感知/watcher 确定性问题；若否 → CMovable 路点弹出本身。
+
+## 30. 关闭 60-tick dorm 停放（refresh=1）仍漂 → 60-tick 不是触发点
+
+- 新增 `TABCOOP_DORM_REFRESH_TICKS`（默认 60；`DormantRefreshTicks` 改为可配置）。设 `=1` 时 `%1==0` 恒真 → `bodyAtRest && !refresh` 永假 → **5A 停放不再发生**（DormFP `park=0 dormant=0`），但 dorm 标志仍开（`ShouldSuppressFarFieldIdleRoam` 仍生效）、5B 仍开。
+- 测试（refresh=1、5B 开、async 关、quant1024 默认、多 tick、frp）：跑到 tick 222490。
+  - **仍漂**：host `HARD=2 / SOFT=15 / TRANS=17`。
+  - 首分叉：`rawPN` 202694、`rawNV/rawZ` 202695、`z` 202697、`rawTG` 203496、`rawU` 206390、`rawNF/ordB` 206694；**`dorm` 无差异（无停放）**；`seedC/rngS` 干净。
+- 结论：
+  - **不是 60-tick dorm 停放触发的**（关停放仍漂，且同样“路径先、速度随后”）。
+  - 剩余漂移来自 **5B 行为 LOD** 和/或 **dorm 开启下的 `ShouldSuppressFarFieldIdleRoam`（远场空闲漫游抑制，dorm 开即生效，与停放无关）**。两者共同作用于 **漫游目标获取/路径（`PickRoamingCell`/`ZXBehaviour.Run` → `tg`/`pn`）**。
+  - 这也**统一解释了 5A-only 与 5B-only 都会漂**：都改写了“漫游目标/路径”，而非停放本身。
+- 下一步：把 `ShouldSuppressFarFieldIdleRoam` 也做成 env 开关，做 `5B off + roam-suppress off` vs `5B off + roam-suppress on` 对照，确认它是否是 5A 侧漂移的来源；并给“漫游目标获取”加逐 tick 事件日志。

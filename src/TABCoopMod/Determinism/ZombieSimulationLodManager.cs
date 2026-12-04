@@ -56,7 +56,8 @@ namespace TABCoopMod.Determinism
 
         // Keep far-field idle zombies periodically active so wilderness random roaming still exists.
         // Refresh slots are spread by entity HashCode, so roughly 1/60 of dormant zombies wake each tick.
-        private const int DormantRefreshTicks = 60;
+        private static readonly int DormantRefreshTicks =
+            int.TryParse(Environment.GetEnvironmentVariable("TABCOOP_DORM_REFRESH_TICKS"), out int _drt) && _drt > 0 ? _drt : 60;
 
         private delegate int InspectZombieDel(DXEntity entity, bool checkDormantGoals, out int cellX, out int cellY, out int rawIndex);
 
