@@ -241,3 +241,16 @@
 - 字段来源：`CSprite.#=za7pUzvqbWjrs`(CurAnim).Action/Duration、`TimeAnimationStart`、`#=zbBN4HvXVWuDv`(AnimProgress)、`CanBePulled`；`CMovable.#=z0l82Y9z76YJp58yPhQ==`(gaitFactor)、`JumpDestiny`。
 - 对比方法：主机/客户端日志按 `t=`（=`IAIterationInt`，逻辑 tick）对齐；多 tick/帧 时同一帧内出现连续 t，LOCK 时 1 tick/帧。看首个分叉实体的第二 tick 的 `g/jd/as/ap/aa` 是否与 LOCK 不一致。
 - 提交 `1806fac`；已打包安装，DLL SHA256 `26D28B92C31D5E7B72CBA7C21BF6F72B03A0436FE2B2AF1E3E4D327F1CAA65BD`。
+
+## 17. anim trace 实测（15:13 轮）：有真实分叉但很晚；ap 差异是采样相位伪影
+
+- 配置：`physQuant=1024/0`、LOD/dorm 全开、async=0、多 tick/帧（host 26ms / client 69ms），`TABCOOP_ANIM_TRACE=1`。
+- 结果：**HARD=0 / SOFT=0 / TRANSIENT=0 / DriftOnset=0**，但 `z` 首分叉 **t=220477**（host 最后 t=220536）→ **确有真实但很小、很晚的位置分叉**（跑完前未达报告阈值）。
+- `[ReloadFP-ANIM]` 抓到：t=220478 实体 **164419 ZombieWeakA**，`as=6573980 / aa=Run/1000 / pos / g=0.30 / nv / jd` 全同，仅 **`ap`=0.19(H) vs 0.15(C)**。
+  - 算术：`aa=Run/1000`，`as=6573980`，t=220478 的 `gt≈6679165` → elapsed≈105185ms，`elapsed%1000=185→0.185≈0.19(H)`；client 0.15≈elapsed%1000=150 → 约**早 1 个 tick**。
+  - 即 **client 的 `ap` 对应 t=220477 的 elapsed**（少 1 tick）。
+- 结论：这唯一的 `ap` 差异是**采样相位/1-tick 陈旧伪影**——`ap` 由 mod 的 fastSync **惰性**重算（仅在 jump/gait 路径），而 `[ReloadFP-ANIM]` 在主线程 `OnLogicTick` 采样；两端“采样 vs 重算”的相位差 1 tick 就会让 `ap` 差一个 tick。**不能据此判定 AnimProgress 真的分叉**。
+- 本轮 **anim trace 未证实** AnimProgress 是根因；真正的证据仍只是 `z` 在 220477 的微小位置分叉。
+- 下一步（让 trace 可靠）：
+  1. trace 里**按需重算** `ap = CurAnim.GetProgress(thisTick.simTimeInt - as)`（用当前 tick 的 GameTime），不要读可能陈旧的存储字段；并打印实际 `simTimeInt`。
+  2. 定位分叉僵尸：在首个 `z` 分叉 tick 打印**全部僵尸**的 F3/F4 位置（或提高 cap 并用 F4），找出第一个位置不同的 ID。
