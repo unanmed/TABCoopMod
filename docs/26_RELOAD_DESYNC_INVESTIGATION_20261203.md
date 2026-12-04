@@ -154,3 +154,13 @@
 3. **加每 tick 无序哈希 `zrest/zfar/zgoal/zflag`**（atRest/MovableMarchFar/HasGoalOrTarget/zone 集合），在荒野型首漂前看哪类先分叉。
 4. **静态/运行时审 `_activeSequentialSkipStep` 线程安全**（改 `[ThreadStatic]` 或确认单线程），以及 active-list 槽位映射一致性。
 5. 若仍无解：抓首漂实体在 `bodyAtRest(distSq/v²)/目标/路点` 的确切取值，确认是否“状态相同却跳/不跳不同”（即执行期非确定）。
+
+## 10. 诊断开关：锁帧到 tick（TABCOOP_LOCK_FRAME_TO_TICK=1）
+
+- 目的：验证“低帧率下一帧跑多个 tick（tick 批处理/帧相位）”是否是漂移来源。
+- 行为（两端都设）：
+  - `maxTicksThisFrame` **强制 ≤1**（不会一帧跑 2+ tick）；async 开启时也因此不会走 FinishFrame 帧末补跑。
+  - 帧间隔下限锁到 `floor(MsPerLogicTick)=33ms`（`StartFrame` 的 min-frame sleep），使**帧率≈30fps ≈ tick rate**，并避免 0/多 tick 抖动。
+- 用法：Host 和 Client 都设 `TABCOOP_LOCK_FRAME_TO_TICK=1`，**不要**再单独设 `TABCOOP_SIM_MIN_FRAME_MS`（否则 max 会取更大值、仍降帧）。
+- 判读：若多轮空转**都不漂** → 锁定“一帧多 tick / 帧相位”是根因；若仍漂 → 是每 tick 的帧相位/其它时序，而非批处理数量。
+- 注意：cap=1 会让低帧率端**慢动作**（15fps→15TPS）；两端都锁 33ms 时应都约 30TPS，属受控实验。

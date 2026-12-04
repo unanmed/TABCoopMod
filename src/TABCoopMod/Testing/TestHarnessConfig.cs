@@ -62,6 +62,9 @@ namespace TABCoopMod.Testing
         /// <summary>Optional per-frame floor in ms (TABCOOP_SIM_MIN_FRAME_MS) to simulate lower FPS peers in tests.</summary>
         public static int SimMinFrameMs { get; private set; }
 
+        /// <summary>Force at most 1 logic tick per frame and lock frame interval to the logic tick interval (TABCOOP_LOCK_FRAME_TO_TICK=1).</summary>
+        public static bool LockFrameToTick { get; private set; }
+
         /// <summary>Optional per-tick delay in ms (TABCOOP_SIM_EXTRA_TICK_MS) to simulate slower CPU tick rate in tests.</summary>
         public static int SimExtraTickMs { get; private set; }
 
@@ -176,6 +179,7 @@ namespace TABCoopMod.Testing
             PhysicsQuantScale = Math.Max(0, Math.Min(32768, ParseInt(Env("TABCOOP_PHYSICS_QUANT"), DefaultPhysicsQuantScale)));
             PhysicsVelQuantScale = Math.Max(0, Math.Min(32768, ParseInt(Env("TABCOOP_PHYSICS_VEL_QUANT"), DefaultPhysicsVelQuantScale)));
             SimMinFrameMs = Math.Max(0, ParseInt(Env("TABCOOP_SIM_MIN_FRAME_MS"), 0));
+            LockFrameToTick = Env("TABCOOP_LOCK_FRAME_TO_TICK") == "1";
             SimExtraTickMs = Math.Max(0, ParseInt(Env("TABCOOP_SIM_EXTRA_TICK_MS"), 0));
             int defaultWorkers = Math.Min(4, Math.Max(1, Environment.ProcessorCount));
             ParallelWorkers = Math.Max(1, Math.Min(8, ParseInt(Env("TABCOOP_PARALLEL_WORKERS"), defaultWorkers)));
@@ -230,6 +234,8 @@ namespace TABCoopMod.Testing
             {
                 ModLogger.Info($"[TestHarness] enabled={Enabled}: replaySave={ReplaySave ?? "(none)"}, ticks={ReplayTicks}, run={ReplayRun}, gate={TickGate}, intercept={Intercept}, scenario={Scenario}, role={Role}, chaos={ChaosSpec ?? "(none)"}, physQuant={PhysicsQuantScale}/{PhysicsVelQuantScale}, workers={ParallelWorkers}, heteroUlp={HeteroPhysUlp}, heteroFtz={HeteroMxcsrFtz}, jank={SimJankSpikeMs}:{SimJankIntervalMs}, timeoutScale={TimeoutScale:F1}");
             }
+            if (LockFrameToTick)
+                ModLogger.Info("[TestHarness] LockFrameToTick=1 (max 1 tick/frame, frame floor ~33ms so frame rate ≈ tick rate).");
         }
 
         public static bool HasChaos => !string.IsNullOrEmpty(ChaosSpec);

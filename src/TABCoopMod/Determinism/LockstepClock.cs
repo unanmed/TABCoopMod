@@ -3508,6 +3508,11 @@ namespace TABCoopMod.Determinism
                 LockstepClock.ResetHostTickPacing();
             }
 
+            // Diagnostic: force at most one logic tick per render frame so a low-FPS peer never
+            // batches multiple ticks into one frame (frame rate is locked to the tick rate separately).
+            if (Testing.TestHarnessConfig.LockFrameToTick && maxTicksThisFrame > 1)
+                maxTicksThisFrame = 1;
+
             if (maxTicksThisFrame <= 0)
             {
                 LockstepClock.SetDeterministicGameTime(__instance, DXGame.LastGameTimeIAUpdate);
@@ -4206,6 +4211,8 @@ namespace TABCoopMod.Determinism
             double sinceLastStepMs = lastStepTs > 0L ? (nowTs - lastStepTs) * _swTickToMs : 999.0;
 
             int minFrameMs = Testing.TestHarnessConfig.SimMinFrameMs;
+            if (Testing.TestHarnessConfig.LockFrameToTick)
+                minFrameMs = Math.Max(minFrameMs, (int)Math.Floor(LockstepClock.MsPerLogicTick));
             int jankSpikeMs = Testing.TestHarnessConfig.SimJankSpikeMs;
             double targetIntervalMs = minFrameMs > 0 ? Math.Max(20.0, minFrameMs) : 20.0;
 
@@ -4290,6 +4297,8 @@ namespace TABCoopMod.Determinism
             }
 
             int minFrameMs = Testing.TestHarnessConfig.SimMinFrameMs;
+            if (Testing.TestHarnessConfig.LockFrameToTick)
+                minFrameMs = Math.Max(minFrameMs, (int)Math.Floor(LockstepClock.MsPerLogicTick));
             int jankSpikeMs = Testing.TestHarnessConfig.SimJankSpikeMs;
             if ((minFrameMs > 0 || jankSpikeMs > 0)
                 && (Sync.CoopSessionManager.IsInSyncedLevel || Testing.DeterministicReplayVerifier.IsRunning)
