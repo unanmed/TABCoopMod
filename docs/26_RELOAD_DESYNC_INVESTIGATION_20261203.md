@@ -254,3 +254,21 @@
 - 下一步（让 trace 可靠）：
   1. trace 里**按需重算** `ap = CurAnim.GetProgress(thisTick.simTimeInt - as)`（用当前 tick 的 GameTime），不要读可能陈旧的存储字段；并打印实际 `simTimeInt`。
   2. 定位分叉僵尸：在首个 `z` 分叉 tick 打印**全部僵尸**的 F3/F4 位置（或提高 cap 并用 F4），找出第一个位置不同的 ID。
+
+## 18. 结论修正：动画几乎可以排除；新增首个分叉实体探针
+
+- 用户关键点：读档后**全程视角在基地、未移动视角/未操作**，短期内视野内没有僵尸。
+- 分析：
+  - 原版 `AnimProgress` 确实只在**相机可见**时更新；**但 mod 的 `CMovableSpriteProgressSyncPatch` 已改为每 tick 对所有 movable（含视野外）重算** `ap = CurAnim.GetProgress(simTimeInt - TimeAnimationStart)`。`CurAnim/TimeAnimationStart` 由**行为树逻辑 tick**设置（非相机）。→ 同步模式下 `ap` 是 `(tick, as, anim)` 的**确定性函数**，视野外也照常按 tick 推进。
+  - 15:13 轮证据：相机不动，远处僵尸（如 231,265）`ap` 仍随时间变化（0.59→0.19），说明 mod 在视野外也在推进 `ap`。→ **不存在"视野裁剪导致 ap 不推进"的分叉**。
+  - 唯一 `ap` 差异（0.19 vs 0.15）已证明是 **1-tick 采样相位伪影**（H=tick N，C=tick N-1），不是真实模拟差异。
+  - ⇒ **动画不是根因；anim trace 未证实动画分叉。** 期间唯一真实证据仍是 `z` 在 t=220477 的微小位置分叉。
+- 新探针（提交 `1fd7b89`）：环境变量 **`TABCOOP_DRIFT_ONSET_EPS`**（默认 0.05）同时用于
+  - receiver `[DriftOnset]`（L7746）与
+  - sender `[OnsetState]`（L9574）。
+  设为如 **`0.001`** 时，首个 ≥0.001 的位置差会立即打印：
+  - `[DriftOnset] ... EntityId=<id> Type=<type> Pos=... MaxDelta=...`（含实体 id）
+  - `[OnsetState] role=sender/receiver ... id=... pos=... vel=... force=... idle=... sleeping=... tgt=...`（含速度/力/静止/目标）
+  → 直接得到**首个分叉实体**及其完整状态，再回溯它的 LOD 跳过/目标/路径。
+- 已打包安装；DLL SHA256 `089C517FB63A46A107AB172C34785C1846CB15B1FF1ED120D0C349BFE6338455`。
+- 下一轮建议：`TABCOOP_DRIFT_ONSET_EPS=0.001`（可选仍开 `TABCOOP_ANIM_TRACE=1`），跑同样的多 tick/帧 复现；拿到 `[DriftOnset]`/`[OnsetState]` 的实体 id 后，用 `TABCOOP_ANIM_TRACE_IDS=<id>` 精确跟踪。
