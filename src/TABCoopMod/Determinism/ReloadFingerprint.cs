@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Reflection;
 using System.Text;
 using DXVision;
@@ -59,6 +59,11 @@ namespace TABCoopMod.Determinism
         private static readonly System.Collections.Generic.Dictionary<ulong, ulong> _prevRawHash =
             new System.Collections.Generic.Dictionary<ulong, ulong>();
 
+        private static bool _pathTrace;
+        private static System.IO.StreamWriter _pathWriter;
+        private static readonly System.Collections.Generic.Dictionary<ulong, ulong> _prevPathHash =
+            new System.Collections.Generic.Dictionary<ulong, ulong>();
+
         internal static void Start(int ticks = -1)
         {
             if (ticks < 0)
@@ -72,6 +77,7 @@ namespace TABCoopMod.Determinism
             _prevCorpseCount = -1;
             _prevTargetState.Clear();
             _prevRawHash.Clear();
+            _prevPathHash.Clear();
             if (_remainingTicks <= 0) return;
             var game = DXGame.Current;
             string role = Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost ? "Host" : "Client";
@@ -94,7 +100,7 @@ namespace TABCoopMod.Determinism
 
             ulong allSum = 0, zSum = 0, cSum = 0, uSum = 0, pSum = 0, kSum = 0, sSum = 0, oSum = 0;
             ulong rawAll = 0, rawZ = 0, rawU = 0, rawS = 0, rawC = 0, rawP = 0, rawK = 0, rawO = 0;
-            ulong rawNV = 0, rawNF = 0, rawTG = 0, rawPN = 0;
+            ulong rawNV = 0, rawNF = 0, rawTG = 0, rawPN = 0, rawPW = 0;
             int allN = 0, zN = 0, cN = 0, uN = 0, pN = 0, kN = 0, sN = 0, oN = 0;
             var projSb = new StringBuilder(256);
             var corpseSb = new StringBuilder(256);
@@ -178,10 +184,20 @@ namespace TABCoopMod.Determinism
                                     if (mc == null || !_cMovableType.IsInstanceOfType(mc)) continue;
                                     ulong tgb = 0UL; bool hasT = false;
                                     if (_pMovableTarget != null) { try { object tv = _pMovableTarget.GetValue(mc); if (tv is System.Drawing.PointF tp) { hasT = true; tgb = ((ulong)FBits(tp.X) << 32) | (uint)FBits(tp.Y); } } catch { } }
-                                    int pc = 0;
-                                    if (_pMovablePath != null) { try { object pv = _pMovablePath.GetValue(mc); if (pv is System.Collections.ICollection col) pc = col.Count; } catch { } }
+                                    int pc = 0; ulong pw = 0UL;
+                                    if (_pMovablePath != null) { try { object pv = _pMovablePath.GetValue(mc); if (pv is System.Collections.ICollection col) { pc = col.Count; int pi = 0; foreach (object po in col) { if (po is System.Drawing.Point ppt) pw += Mix(((ulong)(uint)ppt.X << 32) | (uint)ppt.Y); if (++pi >= 256) break; } } } catch { } }
                                     rawTG += Mix(hasT ? (tgb | (1UL << 63)) : 0UL);
                                     rawPN += Mix((ulong)(uint)pc);
+                                    rawPW += Mix(pw ^ (ulong)(uint)pc);
+                                    if (_pathTrace && _pathWriter != null)
+                                    {
+                                        ulong cur = pw ^ ((ulong)(uint)pc << 1);
+                                        if (!_prevPathHash.TryGetValue(e.ID, out ulong prevP) || prevP != cur)
+                                        {
+                                            _prevPathHash[e.ID] = cur;
+                                            try { _pathWriter.Write(game.IAIterationInt); _pathWriter.Write(' '); _pathWriter.Write(e.ID); _pathWriter.Write(' '); _pathWriter.Write(pc); _pathWriter.Write(' '); _pathWriter.Write(cur.ToString("X16")); _pathWriter.Write('\n'); } catch { }
+                                        }
+                                    }
                                     break;
                                 }
                             }
@@ -253,7 +269,8 @@ namespace TABCoopMod.Determinism
                 }
             }
 
-            ModLogger.Info($"[ReloadFP] t={game.IAIterationInt} i={_tickIndex} gt={game.GameTimeInt} all={allN}/{allSum:X16} z={zN}/{zSum:X16} c={cN}/{cSum:X16} u={uN}/{uSum:X16} p={pN}/{pSum:X16} k={kN}/{kSum:X16} s={sN}/{sSum:X16} o={oN}/{oSum:X16} rngS={LockstepClock.SyncedRngFingerprint:X16} rngA={LockstepClock.AuxRngFingerprint:X16} rngR={LockstepClock.RenderRngFingerprint:X16} rngSc={LockstepClock.SyncedSceneRngFingerprint:X16} ordE={ordE:X16} ordB={ordB:X16} dyn={LockstepClock.SyncedDynamicBodyCount} mod={LockstepClock.SyncedModifiedBodyCount} dorm={ZombieSimulationLodManager.LastTickDormantZombieCount} iter={AdaptivePhysicsStepPatch.CurrentIterations} async={(DeterministicSandboxPatches.IsAsyncTickInFlight ? 1 : 0)} rawA={rawAll:X16} rawZ={rawZ:X16} rawU={rawU:X16} rawS={rawS:X16} rawC={rawC:X16} rawP={rawP:X16} rawK={rawK:X16} rawO={rawO:X16} rawNV={rawNV:X16} rawNF={rawNF:X16} rawTG={rawTG:X16} rawPN={rawPN:X16} seedC={DXRandomCtorPatch.SyncedSeedCounter} seedN={DXRandomCtorPatch.NonSimSeedCounter}");
+            ModLogger.Info($"[ReloadFP] t={game.IAIterationInt} i={_tickIndex} gt={game.GameTimeInt} all={allN}/{allSum:X16} z={zN}/{zSum:X16} c={cN}/{cSum:X16} u={uN}/{uSum:X16} p={pN}/{pSum:X16} k={kN}/{kSum:X16} s={sN}/{sSum:X16} o={oN}/{oSum:X16} rngS={LockstepClock.SyncedRngFingerprint:X16} rngA={LockstepClock.AuxRngFingerprint:X16} rngR={LockstepClock.RenderRngFingerprint:X16} rngSc={LockstepClock.SyncedSceneRngFingerprint:X16} ordE={ordE:X16} ordB={ordB:X16} dyn={LockstepClock.SyncedDynamicBodyCount} mod={LockstepClock.SyncedModifiedBodyCount} dorm={ZombieSimulationLodManager.LastTickDormantZombieCount} iter={AdaptivePhysicsStepPatch.CurrentIterations} async={(DeterministicSandboxPatches.IsAsyncTickInFlight ? 1 : 0)} rawA={rawAll:X16} rawZ={rawZ:X16} rawU={rawU:X16} rawS={rawS:X16} rawC={rawC:X16} rawP={rawP:X16} rawK={rawK:X16} rawO={rawO:X16} rawNV={rawNV:X16} rawNF={rawNF:X16} rawTG={rawTG:X16} rawPN={rawPN:X16} rawPW={rawPW:X16} seedC={DXRandomCtorPatch.SyncedSeedCounter} seedN={DXRandomCtorPatch.NonSimSeedCounter}");
+            if (_pathTrace && _pathWriter != null) { try { _pathWriter.Flush(); } catch { } }
 
             if (_tickIndex <= DetailTicks || (_tickIndex % SparseUnitDetailInterval == 0))
                 ModLogger.Info($"[ReloadFP-U] t={game.IAIterationInt} n={uN} {uDetail}");
@@ -393,6 +410,17 @@ namespace TABCoopMod.Determinism
             string env = Environment.GetEnvironmentVariable("TABCOOP_RAW_DUMP");
             _rawDump = env == "1" || string.Equals(env, "true", StringComparison.OrdinalIgnoreCase);
             _rawDeep = string.Equals(Environment.GetEnvironmentVariable("TABCOOP_RAW_DEEP"), "1", StringComparison.Ordinal);
+            _pathTrace = string.Equals(Environment.GetEnvironmentVariable("TABCOOP_PATH_TRACE"), "1", StringComparison.Ordinal);
+            if (_pathTrace)
+            {
+                try
+                {
+                    string role = Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost ? "Host" : "Client";
+                    _pathWriter = new System.IO.StreamWriter(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TABCoopMod.pathtrace_" + role + ".log"), false);
+                    _pathWriter.AutoFlush = false;
+                }
+                catch { _pathWriter = null; }
+            }
             string ids = Environment.GetEnvironmentVariable("TABCOOP_RAW_DUMP_IDS");
             if (!string.IsNullOrEmpty(ids))
                 foreach (string s in ids.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
@@ -764,7 +792,7 @@ namespace TABCoopMod.Determinism
 
     /// <summary>
     /// Debug-only: log every roaming-cell pick (ZXBehaviour's PickRoamingCell OnOpen) with tick,
-    /// owner id/type/pos, native speed²/at-rest, and the chosen target cell. Confirms whether the
+    /// owner id/type/pos, native speedﾂｲ/at-rest, and the chosen target cell. Confirms whether the
     /// same zombie picks a roam cell on different ticks / with a different target across peers.
     /// </summary>
     [HarmonyPatch]

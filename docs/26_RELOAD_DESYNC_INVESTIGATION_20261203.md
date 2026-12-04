@@ -449,3 +449,18 @@
   1. 逐僵尸指纹**路径内容哈希**（`rawPW` = Σ Mix(waypoint 坐标)，非仅 Count）→ 看是否 Path 内容比 Count/位置更早分叉；
   2. 记录**寻路请求事件**（id/tick：enqueue、Computing、Finished、应用）→ 看同一实体路径“就绪 tick”是否两端不同；
   3. 核查 `DXWorldGrid` 寻路队列是否被 mod **按 tick 串行化/确定**（`PendingPathfindingCount` 与 request 完成顺序）。
+
+## 33. 路径事件逐实体日志：同一 tick 同一实体，两端拿到**不同路径**（8 vs 6 点）
+
+- 新增（`TABCOOP_RAW_DEEP=1`）`rawPW` = 僵尸路点**内容**哈希；`TABCOOP_PATH_TRACE=1` → `TABCoopMod.pathtrace_<role>.log`（每条：`tick id 路径点数 内容哈希`，路径变化时记）。
+- 开跑前校验补丁：两端 `All Harmony patches applied. Classes OK=203, failed-tolerant=0`、`Transpiled CMovable.OnUpdate frame gate … replaced=1`（确认加上）。
+- 结果（LOD/dorm 开、多 tick、frp，到 tick 220450）：
+  - `rawPW` 与 `rawPN` **同在 t=206981（Day 75 03:47）**首分叉；`rawNV/rawZ` 206982（+1），`rawTG` 217680，`rawU` 无分叉。
+  - pathtrace 首差异：**tick=206981，id=8434702389226766338** → Host 路径 **n=8**（h=5F42…），Client **n=6**（h=6934…）。**同一 tick、两端不同路径。**
+- 解读（两种，均指向“寻路请求/worker 确定性”）：
+  1. 对**相同输入**（同 tick、同实体、位置/目标相同——rawTG 到 217680 才分叉、rawZ 206982 才分叉），寻路算法给出**不同解**（worker/`PathFinderFast` 实例状态/tie-break 非确定）；
+  2. 两端在**不同 tick 发起寻路请求**（异步/后台），世界快照略不同 → 不同路径，只是都恰在 206981 应用。
+  - 二者都与 LOD 选谁、RNG 无关；与“多 tick/帧 时后台寻路来不及/排队不同 → 响应时有时无”的直觉一致。
+- 下一步（区分①/②）：
+  - 记录**寻路请求发起 tick**（enqueue）与目标，和“应用/路径变化 tick”配对；
+  - 审 mod 的寻路确定性：`_parallelPfs`（每 worker 一个 `PathFinderFast`）、`_fastFindPath8`、`ZombieMidpointCanceller`、`_exactPathCache`/flow cache 的状态复用与 tie-break 是否与 worker/线程相关。
