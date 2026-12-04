@@ -432,3 +432,20 @@
   - 剩余漂移来自 **5B 行为 LOD** 和/或 **dorm 开启下的 `ShouldSuppressFarFieldIdleRoam`（远场空闲漫游抑制，dorm 开即生效，与停放无关）**。两者共同作用于 **漫游目标获取/路径（`PickRoamingCell`/`ZXBehaviour.Run` → `tg`/`pn`）**。
   - 这也**统一解释了 5A-only 与 5B-only 都会漂**：都改写了“漫游目标/路径”，而非停放本身。
 - 下一步：把 `ShouldSuppressFarFieldIdleRoam` 也做成 env 开关，做 `5B off + roam-suppress off` vs `5B off + roam-suppress on` 对照，确认它是否是 5A 侧漂移的来源；并给“漫游目标获取”加逐 tick 事件日志。
+
+## 32. CMovable 静态审查：IsIAFrameModule 是确定性的；新嫌疑=异步寻路请求时机
+
+- **更正**：`DXVision.DXEntity.IsIAFrameModule(int iteration)` 的实现是
+  `iteration<=1 ? true : (DXGame.Current.IAIterationInt + HashCode) % (iteration>>1) == 0`；
+  `DXComponent.IsIAFrameModule => Entity.IsIAFrameModule`。`IAIterationInt` 同步、`HashCode=(int)ID` 同步 → **确定性**；与 mod 的 `CheckMovableFrameGate` **完全等价**（仅多一个 5B skip 短路）。
+  - 另有 `IsDrawingFrameModule` 用 `DXScene.Current.Render_Iteration % iteration`（渲染帧、非确定），但**游戏里没有任何调用**（Grep 为空）→ 无关。
+  - ⇒ 之前“CMovable 里未替换的 IsIAFrameModule(...) 帧制调用导致非确定”的假设**推翻**；这些 cadence 门（4/30/60/120/36×/2×/600×/360×）都是确定性的。
+- CMovable 路径变化来源：
+  - 路点弹出/平滑：`IsIAFrameModule(2 * cellSize)` 等；
+  - **重寻路**：`CMovable.#=zUPt0E_k=(...)` 通过 `DXWorldGrid.PathFindingRequest`（`Status` = Computing/Computed/Finished/Cancelled）**异步**完成后再应用；还有 `DXWorldGrid.PendingPathfindingCount > 10 && !(is Human) → return` 的**全局节流**；以及 `IsFreePath/IsFreePhysicPath`（读物理世界）；
+  - 卡住检查：`IsIAFrameModule(600×/360× cellSize)`。
+- **新嫌疑（最符合现象）**：**异步寻路请求的完成时机/队列**——同一实体在新路径“就绪(Finished)”的 tick 若两端不同（受后台寻路线程/节流计数/跨帧影响），就会“路点/路径点数先变、速度/位置后变”，且与 LOD skip 集合、RNG 都无关，也解释“响应有时有有时没有”的手感与 WORKERS=1 仍漂。
+- 下一步：
+  1. 逐僵尸指纹**路径内容哈希**（`rawPW` = Σ Mix(waypoint 坐标)，非仅 Count）→ 看是否 Path 内容比 Count/位置更早分叉；
+  2. 记录**寻路请求事件**（id/tick：enqueue、Computing、Finished、应用）→ 看同一实体路径“就绪 tick”是否两端不同；
+  3. 核查 `DXWorldGrid` 寻路队列是否被 mod **按 tick 串行化/确定**（`PendingPathfindingCount` 与 request 完成顺序）。
