@@ -478,3 +478,14 @@
   - 是 **`PathFinderFast`（mod 同步寻路用的共享 `pfArr[0]`）对相同 grid+query 返回不同路径**——典型来源：**内部状态/历史依赖**（open/closed/heap/g 分数复用未彻底 reset），或多个线程并发使用同一实例（竞态）。
   - **帧率/LOD/dorm 是放大器**：它们改变“每 tick 发起哪些请求、以什么顺序”，从而改变共享路径器的遗留状态/并发窗口 → 同一查询得到不同解。
 - 修法方向（下一步，先做最小验证）：让每次查询**与历史无关**——查询前**重置 PathFinderFast 内部状态**（或每次用全新实例/每线程实例），并**串行化**（锁）；或完全走 mod 自身的确定性 A*/流场，不经共享 `pfArr[0]`。先做“查询前 reset/串行”最小改动，看 rawPN 首分叉是否消失。
+
+## 35. 修复验证成功：每查询用干净 PathFinderFast → 漂移消失
+
+- 根因确认：`PathFinderFast.FindPath` 用 `mCalcGrid[].Status`(byte) 与 `mOpenNodeValue/mCloseNodeValue`(int，每次 +2、跨查询累计) 做搜索代 id；结果**依赖此前查询次数/顺序**。两端在本次查询前的寻路次数不同（被 LOD/dorm 跳过、多 tick/帧 改变）→ 代 id 相位/陈旧节点命中不同 → **相同 grid+query 得到不同路径（如 18 vs 17 点）** → 漂移。帧率/LOD/dorm 是**放大器**。
+- 修复：`DeterministicPathfindingPatch` 中新增 `TABCOOP_PATH_FRESH_PF`（**默认开启**，`=0` 回退）。命中缓存 miss 时，用 `DXWorldGrid.CreatePathFinder(grid)` **为每次查询新建干净实例**（失败则回退共享 `pfArr[0]`），使结果只依赖 grid+query，与历史无关。
+- 验证轮（LOD/dorm 开、多 tick、frp；补丁 `OK=203/failed-tolerant=0`、`replaced=1`；跑到 tick 220454）：
+  - **`rawPW/rawPN/rawNV/rawZ/rawTG/rawU/z/ordB/seedC/rngS` 全程无分叉** → **模拟零漂移**。
+  - pathfin：≤tick 220447 逻辑请求两端全同；仅 220448–220454 收尾处 62 个请求集合差（`C=<none>`），raw 未受影响。
+  - 速度与之前相当（~13min 到 220454），可接受。
+- 含义：之前所有“帧率/LOD/dorm/量化 是放大器”的现象，都可由这一个**寻路器历史状态残留**统一解释；LOD/dorm/多 tick 只是改变查询序列，触发同一查询得到不同路径。
+- 下一步：再跑 1~2 轮确认；评估正常游玩下每查询新建 PathFinderFast 的开销（必要时改为“复用但每查询重置搜索代 id/矩阵”以省分配）；确认后把 `TABCOOP_PATH_FRESH_PF` 默认行为固化到主线。

@@ -5273,6 +5273,8 @@ namespace TABCoopMod.Determinism
         private static Func<Dictionary<int, uint[,]>> _fastGetGrids;
         private static FindPath8Delegate _fastFindPath8;
         private static bool _findPath8Resolved;
+        private static readonly bool _pathFreshPf =
+            !string.Equals(Environment.GetEnvironmentVariable("TABCOOP_PATH_FRESH_PF"), "0", StringComparison.Ordinal);
         private static bool _pathFinInit;
         private static System.IO.StreamWriter _pathFinWriter;
         private static readonly object _pathFinLock = new object();
@@ -6568,16 +6570,21 @@ namespace TABCoopMod.Determinism
                     else
                     {
                         var pfDict = _fastGetPathFinders?.Invoke();
-                        if (_fastFindPath8 != null &&
-                            pfDict != null &&
-                            pfDict.TryGetValue(safeCellSize, out var pfArr) &&
-                            pfArr != null &&
-                            pfArr.Length > 0 &&
-                            pfArr[0] != null)
+                        Algorithms.PathFinderFast pfUse = null;
+                        if (_pathFreshPf && grids != null && grids.TryGetValue(safeCellSize, out var pfGrid) && pfGrid != null)
+                        {
+                            // Fresh pathfinder instance per query => result depends only on grid+query,
+                            // not on the byte-vs-int search-id state left by prior queries (which differs
+                            // between peers whenever their per-tick query count/order differs under LOD/frame).
+                            try { pfUse = DXWorldGrid.CreatePathFinder(pfGrid); } catch { pfUse = null; }
+                        }
+                        if (pfUse == null && pfDict != null && pfDict.TryGetValue(safeCellSize, out var pfArr) && pfArr != null && pfArr.Length > 0)
+                            pfUse = pfArr[0];
+                        if (_fastFindPath8 != null && pfUse != null)
                         {
                             // Use the 8-arg internal DXWorldGrid.FindPath overload so maxNodes (pf.SearchLimit)
                             // is honored instead of silently dropped by the 6-arg overload.
-                            solved = _fastFindPath8(safeCellSize, pfArr[0], clusteredP1, queryEnd, mask, queryNear, maxNodes, false);
+                            solved = _fastFindPath8(safeCellSize, pfUse, clusteredP1, queryEnd, mask, queryNear, maxNodes, false);
                         }
                         else
                         {
