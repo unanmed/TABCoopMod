@@ -230,3 +230,14 @@
 - **进度**（`#=zbBN4HvXVWuDv` = AnimProgress）：原版只在 **`UpdateSceneObjectParallel`（渲染期）** 且**仅本地相机可见、图集帧推进**时更新；CMovable 的 **僵尸步态加速度 / Harpy 跳跃时机** 读它。→ **是的，摄像机之外的动画进度在 vanilla 是冻结/被裁剪的**。**但 mod 已修**：`CMovableSpriteProgressSyncPatch` 在 CMovable 力计算前按 tick 对**所有 movable** 重算 `AnimProgress`（不需要可见）。
 - **拉拽/移动模式动画同步**（`CSprite.#=zykGuoNdyOv10tsMpy8FzNkE=`）：原版同样在 `UpdateSceneObjectParallel` 里、按相机可见+帧推进执行；**mod 已修**：`CSpritePullIsolationPatch` 按**物理步**对**所有 `CanBePulled`** 实体执行。
 - 结论：动画管线三层里，**选择=逻辑 tick（不裁剪）**；**进度/拉拽=vanilla 渲染期+相机裁剪，mod 已各自改为按 tick/物理步全量**。因此 **§13 把"选择"当多 tick/帧 的桥是错的**；多 tick/帧 的剩余根因需另找（或需验证这两个 patch 是否真的覆盖全部步态/跳跃路径、LOD 跳过时是否仍被覆盖）。
+
+## 16. TABCOOP_ANIM_TRACE：逐 tick 动画/步态/跳跃/拉拽跟踪
+
+- 用途：验证多 tick/帧 下 `AnimProgress/TimeAnimationStart/gait/JumpDestiny/CanBePulled` 是否与 1 tick/帧（LOCK）不同，定位"帧→动画→步态"链。
+- 开关（环境变量）：
+  - `TABCOOP_ANIM_TRACE=1`：对**每个逻辑 tick**输出 `[ReloadFP-ANIM] ... trace=1`，对象为**正在移动或跳跃的 movable**（`gaitFactor>0` 或 `JumpDestiny.HasValue`），每 tick 上限 600 条。
+  - `TABCOOP_ANIM_TRACE_IDS=id1,id2`：只跟踪指定实体（即使静止也记录）。
+- 新增字段（每条）：`aa=Action/Duration`、`cp=CanBePulled(0/1)`、`g=gaitFactor`、`jd=JumpDestiny(或-)`；原有 `nv/v2/bt/as/ap/tgt/pn`。
+- 字段来源：`CSprite.#=za7pUzvqbWjrs`(CurAnim).Action/Duration、`TimeAnimationStart`、`#=zbBN4HvXVWuDv`(AnimProgress)、`CanBePulled`；`CMovable.#=z0l82Y9z76YJp58yPhQ==`(gaitFactor)、`JumpDestiny`。
+- 对比方法：主机/客户端日志按 `t=`（=`IAIterationInt`，逻辑 tick）对齐；多 tick/帧 时同一帧内出现连续 t，LOCK 时 1 tick/帧。看首个分叉实体的第二 tick 的 `g/jd/as/ap/aa` 是否与 LOCK 不一致。
+- 提交 `1806fac`；已打包安装，DLL SHA256 `26D28B92C31D5E7B72CBA7C21BF6F72B03A0436FE2B2AF1E3E4D327F1CAA65BD`。
