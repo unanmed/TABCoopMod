@@ -164,3 +164,28 @@
 - 用法：Host 和 Client 都设 `TABCOOP_LOCK_FRAME_TO_TICK=1`，**不要**再单独设 `TABCOOP_SIM_MIN_FRAME_MS`（否则 max 会取更大值、仍降帧）。
 - 判读：若多轮空转**都不漂** → 锁定“一帧多 tick / 帧相位”是根因；若仍漂 → 是每 tick 的帧相位/其它时序，而非批处理数量。
 - 注意：cap=1 会让低帧率端**慢动作**（15fps→15TPS）；两端都锁 33ms 时应都约 30TPS，属受控实验。
+
+## 11. LOCK_FRAME_TO_TICK 干净 + 多 tick 路径静查 + 位置量化开关（2026-12-04）
+
+### 诊断开关与结果
+- 新增 `TABCOOP_LOCK_FRAME_TO_TICK=1`（commit 1194b91）：`maxTicksThisFrame` 强制 ≤1，且帧间隔下限锁到 `floor(MsPerLogicTick)=33ms`，使帧率≈tick rate、永不在一帧跑多 tick。
+- 实测轮（13:37）：两端都开 LOCK、async=0、**LOD/dorm 全开**、不设帧率上限、两端 ~37-38ms（≈1 tick/帧）：
+  - **19,408 tick `z/s/mod/ordB/dorm/dyn/iter/rngS/rngA/rngSc` 全无分叉；SOFT/TRANSIENT/HARD=0**。
+  - 对比：同配置但多 tick/帧（不 LOCK）会漂 → **"一帧多 tick / 帧- tick 相位"是必要条件**（1 tick/帧 + LOD 开 = 干净）。
+  - 注意：单轮干净不等于证明；且 LOCK 会让跑不到 30fps 的端变慢动作。
+
+### 位置/速度量化
+- 位置：`TABCOOP_PHYSICS_QUANT`，默认 1024(=1/1024)；**设 0 关闭**（`QuantizeScalar` 在 scale<=0 时原样返回）。
+- 速度：`TABCOOP_PHYSICS_VEL_QUANT`，默认 0(关)。
+- 时序：`QuantizePhysicsBodiesPostStep()` 在 `UpdatePhysics_Exit`（每物理步后）对 Dynamic 体量化位置；**默认不量化速度**。
+- 推断：位置量化只把**<半格(~0.00049)**的差藏起来；**持续的速度/力微差每步重新把位置推开**，超过半格后两端落入不同 1/1024 桶 → 差跳到 ~0.001 并继续增长。→ 正好解释"前几千 tick 差<0.001 被藏、204647 跨过 0.001、再加速"。
+
+### 单帧多 tick 路径静查
+- **per-tick 缓存是每 tick 重建**：`ZombieWatcherCoarseGrid`/`ActiveUpdateEntityManager`/`ZombieSimulationLodManager`/`PrecomputedPerception` 的 `RebuildForTick` 在 `ZXSystemGameLevel.OnStartUpdate` 的 **Postfix**；`OnStartUpdate` 在游戏 `UpdateGameLogic` 的 `while(GameTime>=...)` 体里，**每 tick 一次**；mod 的 `for` 每 tick 调一次 `_fastRunLogicLambda`（=该 while 体）。→ **"每帧清空、多 tick 未清空"对 LOD 缓存不成立**；2 tick/帧也不改变 tick 内 FP 运算顺序。
+- **真正的"按帧"且可能进入模拟的状态**：
+  - `CSprite.CurAnim / TimeAnimationStart / AnimProgress` 只在 `UpdateSceneObjectParallel`（渲染帧、相机可见实体）更新；**CMovable 步态/跳跃力读 AnimProgress**。mod 的 `CMovableSpriteProgressSyncPatch` 在 CMovable 读取前按 `simTimeInt - TimeAnimationStart` **每 tick 重算 AnimProgress**，但 **`TimeAnimationStart/CurAnim` 的切换仍按帧/可见性**。→ **多 tick/帧时第二个 tick 复用同一帧的动画相位**，与 1 tick/帧不同（`[ReloadFP-ANIM]` 的 `as/ap` 分叉与此相关，虽此前看似下游）。
+  - `SetCamera`/`UpdateSceneObjectParallel`/系统 `OnStartFrame`/`OnFinishFrame` 每帧一次（非每 tick）；`CurrentFrameIAFactor`/`Render_Iteration` 主要用于视觉。
+
+### 下一步（进行中）
+1. `TABCOOP_PHYSICS_QUANT=0`（关位置量化）+ 多 tick/帧 + LOD 开 → 看漂移是否**明显更早**（验证"sub-1/1024 微差被量化掩盖、缓慢积累"）。
+2. 加"每 tick 动画/gait 状态"只读日志（`TimeAnimationStart/CurAnim/AnimProgress/gaitFactor/原生速度`），在"多 tick/帧"与"LOCK 1 tick/帧"下对比，确认"帧→动画→步态力→速度→位置"链条。
