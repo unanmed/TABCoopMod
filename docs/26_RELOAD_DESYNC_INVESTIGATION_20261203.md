@@ -340,3 +340,16 @@
   - **`tg`：Host=`-`（无目标），Client=有目标**；**`pn`：1 vs 2**；`v` 不同；`rest` H=1/C=0。
 - ⇒ **与多 tick/帧 无关**：即便 1 帧 1 tick，首因仍是 **CMovable 漫游目标/路径（5B 行为）的确定性**（一端有 wander 目标、另一端没有 → 路径/速度分叉）。**之前"LOCK 干净"只跑过一次，本轮不可复现。**
 - 推断（下一步查）：漫游/repath 若用**帧数/墙钟计时**（而非 sim tick），即使 1 tick/帧，两端帧计数/时序仍不同 → 一端 repath/设目标、另一端没有。需审 `CMovable`/`ZXBehaviour` 的 roam/repath 计时来源（`FrameIndex`/`CurrentFrameIAFactor`/`DXHelper_Environment.Ticks`/`AnimProgress` 等）并改为 sim-tick 确定；同时给 roam/repath 加事件日志（id/tick/目标/是否 repath）。
+
+## 23. all-off 亚量化复测（0.2.26-6p + frp，多 tick）：**bit-exact，无漂移**
+
+- 配置：dorm/5B/5C **全关**、async 关、**LOCK 关（多 tick/帧）**、`PHYSICS_QUANT=1024`；host 无限帧 `27099`、client `SIM_MIN_FRAME_MS=66` 经 `frp-hip.com:11070`；`TABCOOP_RAW_DUMP=1`。跑到 tick **220428**（host 末段 clientLag≈9t，确有多 tick/帧差）。
+- 结果：**`rawZ`（僵尸原始 float32 pos/physpos/velocity 位）无分叉；`rawU`、`z`、`dorm`、`ordB`、`iter`、`rngS` 全部无分叉**（匹配 ~19380 tick）。
+  - host `HARD=0 / SOFT=0 / TRANSIENT=1`（单次瞬态、无位置漂移、无重载）；client 全 0；reload 仅 201049（无自动重载）。
+- 含义（重要，且**推翻“LOD/dorm/fps/tick/quant 都是放大器、根因在基础层竞态/无序”**的表述）：
+  - 在**亚 1/1024（原始 float32 速度/位置位）**精度下，**去掉 LOD/dorm 后，即使多 tick/帧、两端帧率不同、quant=1024，仿真仍 bit-exact**。
+  - ⇒ **fps / tick rate / 多 tick / 量化本身不产生漂移**（连“放大器”都不是必需：没有 LOD/dorm 就没有漂移）。
+  - ⇒ **基础模拟没有竞态/无序不确定性问题**；确定性缺陷**位于 LOD/dorm 的实现路径内**（即用户点1/2的“竞态 / 无序集合遍历”若存在，也只可能在 LOD/dorm 代码里，例如 `_activeSequentialSkipStep/_activeSequentialZombie` 普通 static、parked/active 列表或 HashSet 遍历顺序）。
+- 下一步（区分点1竞态 vs 点2无序遍历）：保持 LOD/dorm **开**，设 `TABCOOP_PARALLEL_WORKERS=1`（单 worker）再跑。
+  - 若单 worker 下漂移消失 → **多线程竞态**（点1）。
+  - 若仍漂 → 非线程竞态，更可能是**遍历/排序不一致或逻辑**（点2/逻辑）。
