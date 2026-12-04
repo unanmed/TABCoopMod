@@ -316,3 +316,15 @@
   1. 加 **5B 决策指纹**（每 tick 对进入 5B 判定的僵尸累计 `skipLodStep` 的 id/标志哈希）+ **路径重算事件日志**（id/tick/target/结果 pn），直接对比两端 5B skip 与路径结果。
   2. 隔离测试：仅关 5B（`TABCOOP_DISABLE_BEHAVIOUR_LOD=1`，5A 保持开）看首个 `rawZ`/路径分叉是否消失；再仅关 5A 对照。
 - 每次测试前必须**重新复制 `Survival.zxsav/.zxcheck`**，否则提示存档失效。
+
+## 21. 合并上游 v0.2.26 后复测（frp，fresh）：问题仍存在，首因仍是 5B 目标/转向
+
+- 构建安装：`v0.2.26-6p`（DLL SHA256 `50AB798B...`），合并上游 `99ed3f7`。fresh 启动，配置同前（host 无限帧 27099；client `SIM_MIN_FRAME_MS=66` 经 `frp-hip.com:11070`；quant1024、async 关、dorm+5B 开）。空转到 tick **222612**（≈day 80）。
+- **仍不同步**：host `HARD=2 / SOFT=6 / TRANSIENT=13`，**221609 自动重载**；client `DriftOnset=1`。
+- 位级：**`rawZ` 首分叉 t=213215，`z` 仅晚 2 tick（213217，离散）**；`dorm` 219179、`ordB` 218147（都更晚）；`iter/rngS` 干净。
+- rawdump 首个分叉实体：**ZombieDressedA id=171225 @ t=213215**
+  - `p / pp / f / g(0.300) / rest(1) / slp / as / aa=Walk/2000 / pn(1) / life` **相同**；
+  - **`tg` 不同：Host=`-`（无目标），Client=`4369E5A8,43A4D6E0`（有目标）**；
+  - `v`/`nv` 不同（都很小，近静止）；`ap` 略差（0.6455 vs 0.6625）。
+- ⇒ 0.2.26 **没有修复**该漂移；首因仍是 **5B 行为 LOD 下 CMovable 目标/转向（`tg` 存在性 + 速度）**，不是 5A dorm、不是动画。dorm 分叉在 219179，属下游。
+- 备注：`Survival.zxsav` 加载后仍会被消耗，下轮测试前需重新复制。
