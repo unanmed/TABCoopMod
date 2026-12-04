@@ -289,3 +289,30 @@
   - 定位方法：先用 `rawA/rawZ` 找到首个分叉 tick，再在该 tick 的 dump 里找 `p/pp/v/nv/f` 位不同的实体与字段。
 - 注意：`rawA/rawZ/rawU` 常开（开销小）；`RAW_DUMP` 文件可能较大（仅变动实体，闲置基地场景可控）。
 - 已打包安装；DLL SHA256 `064E91A5E6CF8737E8067BF7A01B14ACEE9AFF668D80498FE50853A1327B9495`。
+
+## 20. frp 实测（16:53 无dump / 17:16 带dump）：首因是 5B 路径/转向，不是 5A dorm、不是动画
+
+环境（两轮相同）：host 无限帧 `0.0.0.0:27099`；client `TABCOOP_SIM_MIN_FRAME_MS=66` 经 `frp-hip.com:11070`；`physQuant=1024`、async 关、dorm+5B 开；读档 `Survival.zxsav`（加载后**存档会被消耗**，下次必须重新复制）。空转到 ~220560（≈day 80）结束。
+
+### Run A（16:53，无 rawdump）
+- `rawA` t=201049 差异 = **client 多 2 个 "other" 实体**（`o` 86 vs 88）→ 良性（已知 client-only）。
+- **`rawZ` 首分叉 t=203497**；F3 `z` 到 t=203897（**慢，~400 tick**）；`DormFP dec` 到 **209825**（晚 ~6300 tick）。iter/rngS 干净。
+- host HARD=2/SOFT=16/TRANS=22；自动重载 221535。
+
+### Run B（17:16，fresh + `TABCOOP_RAW_DUMP=1`）
+- **`rawZ` 首分叉 t=205650；`z` 仅晚 2 tick（205652）** → 这次是**离散跳变**（非慢积累）；`DormFP dec` 207566、ordB 217897（都更晚）。HARD=2/SOFT=14/TRANS=13；重载 221271。
+- rawdump 定位首个分叉实体：**ZombieDressedA id=168759 @ t=205650**
+  - `p / pp / tg / f / g / as / ap / life / rest / slp` **全部相同**；位置完全相同。
+  - **仅 `v`(速度) 不同**：H≈(+2.54,-0.68) vs C≈(-2.00,-0.68)（X 反向）；
+  - **`pn`(CMovable.Path.Count) 不同：H=8 vs C=4**；
+  - t=205645 时两端 `pn=0` 完全一致；205650 两端都重新生成了路径，但**同一目标 `tg` 下得到不同路径**（8 vs 4）。
+- ⇒ **首因是 CMovable 路径/转向（5B 行为 LOD 区）**：同目标、同先前状态，路径结果却不同 → 速度反向 → 位置分叉。**5A dorm(dec) 更晚，是下游；动画无关。**
+
+### 结论 / 下一步
+- 两轮首因**形态不同**（A：慢 ULP 级累积；B：离散路径跳变），但都发生在 **LOD 跳过改变“每 tick 更新集合/顺序”** 的框架内：
+  - A 更像 LOD 跳过导致逐 tick 亚量化差累积；
+  - B 明确是 **5B 路径/转向在同一目标下产生不同路径**（路径点数 8 vs 4）。
+- 首选下一步（二选一/可同跑）：
+  1. 加 **5B 决策指纹**（每 tick 对进入 5B 判定的僵尸累计 `skipLodStep` 的 id/标志哈希）+ **路径重算事件日志**（id/tick/target/结果 pn），直接对比两端 5B skip 与路径结果。
+  2. 隔离测试：仅关 5B（`TABCOOP_DISABLE_BEHAVIOUR_LOD=1`，5A 保持开）看首个 `rawZ`/路径分叉是否消失；再仅关 5A 对照。
+- 每次测试前必须**重新复制 `Survival.zxsav/.zxcheck`**，否则提示存档失效。
