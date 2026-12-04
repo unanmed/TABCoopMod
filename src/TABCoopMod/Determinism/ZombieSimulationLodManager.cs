@@ -113,6 +113,12 @@ namespace TABCoopMod.Determinism
 
         private static int _curTickDormantCount;
         private static int _curTickZombieTotal;
+        private static int _curTickDormEvalN;
+        private static int _curTickDormAtRestN;
+        private static int _curTickDormParkN;
+        private static ulong _curTickDormDecHash;
+        private static bool _dormTraceInit;
+        private static bool _dormTrace;
         internal static int LastTickDormantZombieCount { get; private set; }
         internal static int LastTickTotalZombieCount { get; private set; }
 
@@ -121,6 +127,22 @@ namespace TABCoopMod.Determinism
         internal static long DiagWindowZombieTotalTicks;
         internal static long DiagWindowBehLodSkipped;
         internal static long DiagWindowPhys1Bypassed;
+
+        private static void EnsureDormTrace()
+        {
+            if (_dormTraceInit) return;
+            _dormTraceInit = true;
+            string e = Environment.GetEnvironmentVariable("TABCOOP_DORM_TRACE");
+            _dormTrace = e == "1" || string.Equals(e, "true", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static ulong MixTrace(ulong z)
+        {
+            z += 0x9E3779B97F4A7C15UL;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+            return z ^ (z >> 31);
+        }
 
         internal static bool EffectiveDormancyEnabled =>
             Sync.CoopSessionManager.IsInSyncedLevel
@@ -1014,6 +1036,8 @@ namespace TABCoopMod.Determinism
         {
             if (activeList == null) return;
             int simTick = _builtSimTick;
+            EnsureDormTrace();
+            if (_dormTrace) { _curTickDormEvalN = 0; _curTickDormAtRestN = 0; _curTickDormParkN = 0; _curTickDormDecHash = 0; }
             bool allowParking = EffectiveDormancyEnabled && !_bypassDormancyEndgame && _fieldReadyForTick;
             byte[] tileFlags = _tileFlags;
             int tileLen = tileFlags.Length;
@@ -1053,6 +1077,9 @@ namespace TABCoopMod.Determinism
                     UpdateEntitySlotInDeterministicLoop(ent, j);
                 }
             }
+
+            if (_dormTrace)
+                ModLogger.Info($"[DormFP] t={simTick} eval={_curTickDormEvalN} atRest={_curTickDormAtRestN} park={_curTickDormParkN} dormant={_curTickDormantCount} dec={_curTickDormDecHash:X16}");
         }
 
         /// <summary>
@@ -1169,15 +1196,29 @@ namespace TABCoopMod.Determinism
             {
                 var body = entity.Body;
                 bool bodyAtRest = true;
+                float velX = 0f, velY = 0f;
                 if (body != null && body.Handle != IntPtr.Zero && LockstepClock.NativePhysicsDirectAccessor.IsEnabled)
                 {
                     PointF vel = LockstepClock.NativePhysicsDirectAccessor.ReadVel(body.Handle);
+                    velX = vel.X; velY = vel.Y;
                     if (vel.X * vel.X + vel.Y * vel.Y >= 0.0025f)
                         bodyAtRest = false;
+                }
+                if (_dormTrace)
+                {
+                    _curTickDormEvalN++;
+                    if (bodyAtRest) _curTickDormAtRestN++;
+                    _curTickDormDecHash += MixTrace(entity.ID ^ (bodyAtRest ? 1UL : 0UL));
                 }
 
                 if (bodyAtRest && !dormantRefreshTick)
                 {
+                    if (_dormTrace)
+                    {
+                        _curTickDormParkN++;
+                        float v2 = velX * velX + velY * velY;
+                        ModLogger.Info($"[DormTrace] act=park t={simTick} id={entity.ID} vel={velX.ToString("F5", System.Globalization.CultureInfo.InvariantCulture)},{velY.ToString("F5", System.Globalization.CultureInfo.InvariantCulture)} v2={v2.ToString("F5", System.Globalization.CultureInfo.InvariantCulture)}");
+                    }
                     _curTickDormantCount++;
                     if (rawIndex >= 0)
                     {
@@ -1222,6 +1263,8 @@ namespace TABCoopMod.Determinism
 
             if ((uint)slotIdx < (uint)ActiveUpdateEntityManager.ParkedTilePlusOne.Length)
             {
+                if (_dormTrace && ActiveUpdateEntityManager.ParkedTilePlusOne[slotIdx] != 0)
+                    ModLogger.Info($"[DormTrace] act=unpark t={simTick} id={entity.ID}");
                 ActiveUpdateEntityManager.ParkedTilePlusOne[slotIdx] = 0;
                 ActiveUpdateEntityManager.DormantStreakBySlot[slotIdx] = 0;
             }

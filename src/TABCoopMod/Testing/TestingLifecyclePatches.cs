@@ -181,8 +181,10 @@ namespace TABCoopMod.Testing
             {
                 try
                 {
-                    ModLogger.Info("[TestHarness] Auto-starting loopback HOST session.");
-                    CoopSessionManager.StartHostSession(useLoopback: true);
+                    int lanPort = 0;
+                    int.TryParse(System.Environment.GetEnvironmentVariable("TABCOOP_LAN_PORT"), out lanPort);
+                    ModLogger.Info($"[TestHarness] Auto-starting HOST session (lanPort={(lanPort > 0 ? lanPort.ToString() : "default")}).");
+                    CoopSessionManager.StartHostSession(useLoopback: true, lanPort: lanPort);
                     _roleApplied = true;
                 }
                 catch (Exception ex)
@@ -195,8 +197,11 @@ namespace TABCoopMod.Testing
                 // Host may not be listening yet; retry each frame until the blocking connect succeeds.
                 try
                 {
-                    ModLogger.Info("[TestHarness] Auto-joining loopback session as CLIENT.");
-                    CoopSessionManager.JoinSession(useLoopback: true, targetAddressOrSteamId: "127.0.0.1:27099");
+                    string joinTarget = System.Environment.GetEnvironmentVariable("TABCOOP_LAN_JOIN");
+                    bool lanJoin = !string.IsNullOrWhiteSpace(joinTarget);
+                    if (!lanJoin) joinTarget = "127.0.0.1:27099";
+                    ModLogger.Info($"[TestHarness] Auto-joining session as CLIENT target={joinTarget} lanMode={lanJoin}.");
+                    CoopSessionManager.JoinSession(useLoopback: true, targetAddressOrSteamId: joinTarget, lanMode: lanJoin);
                     _roleApplied = true;
                 }
                 catch (Exception ex)
