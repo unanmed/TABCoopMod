@@ -223,3 +223,10 @@
 - 注意（混杂因素）：两轮 **seed 不同**（1732164116 vs -819919828）、且用户中途离开（动作/时长可能不同）→ 不是严格对照。
   - 建议若要做铁证对照：**同一 seed、同一动作/时长**下仅切换 `TABCOOP_PHYSICS_QUANT=1024` vs `0`，比较首分叉/HARD。
 - 结论：量化不是根因（quant-off 仍会漂），但**强烈放大**漂移/加速 HARD；根因仍是 LOD×多tick 的每 tick 微差。
+
+## 15. 更正 §13：动画"选择"是逻辑 tick，非渲染帧；被相机裁剪的是"进度/拉拽"
+
+- **选择**（放哪个动画 Walk/Run/Fly/Jump/Die…）：由 **AI 行为树 `DXBehaviour` 节点**（反编译里大量 `DXBehaviour.New(..., delegate{ CSprite.#=zHT0zbX8=(new SpriteAnimation(...)) })`）在**逻辑 tick** 决定，并同时设 `MovementMode`。`CSprite.#=zHT0zbX8=` 是唯一设 `CurAnim` 与 `TimeAnimationStart = DXGame.Current.GameTimeInt` 的地方。→ **选择不是每帧、也不被相机裁剪**，§13 的"选择按帧"不准确。
+- **进度**（`#=zbBN4HvXVWuDv` = AnimProgress）：原版只在 **`UpdateSceneObjectParallel`（渲染期）** 且**仅本地相机可见、图集帧推进**时更新；CMovable 的 **僵尸步态加速度 / Harpy 跳跃时机** 读它。→ **是的，摄像机之外的动画进度在 vanilla 是冻结/被裁剪的**。**但 mod 已修**：`CMovableSpriteProgressSyncPatch` 在 CMovable 力计算前按 tick 对**所有 movable** 重算 `AnimProgress`（不需要可见）。
+- **拉拽/移动模式动画同步**（`CSprite.#=zykGuoNdyOv10tsMpy8FzNkE=`）：原版同样在 `UpdateSceneObjectParallel` 里、按相机可见+帧推进执行；**mod 已修**：`CSpritePullIsolationPatch` 按**物理步**对**所有 `CanBePulled`** 实体执行。
+- 结论：动画管线三层里，**选择=逻辑 tick（不裁剪）**；**进度/拉拽=vanilla 渲染期+相机裁剪，mod 已各自改为按 tick/物理步全量**。因此 **§13 把"选择"当多 tick/帧 的桥是错的**；多 tick/帧 的剩余根因需另找（或需验证这两个 patch 是否真的覆盖全部步态/跳跃路径、LOD 跳过时是否仍被覆盖）。
