@@ -353,3 +353,14 @@
 - 下一步（区分点1竞态 vs 点2无序遍历）：保持 LOD/dorm **开**，设 `TABCOOP_PARALLEL_WORKERS=1`（单 worker）再跑。
   - 若单 worker 下漂移消失 → **多线程竞态**（点1）。
   - 若仍漂 → 非线程竞态，更可能是**遍历/排序不一致或逻辑**（点2/逻辑）。
+
+## 24. 修复 CosmeticLocal 相机剔除 + 验证：视觉 bug，非逻辑根因
+
+- 改动（commit 见下）：`ZombieSimulationLodManager` 的 `ZombieKind_CosmeticLocal`（Colonist/Raven，bit63 视觉）默认**不再按本地相机范围 `_localCamSceneBounds` 剔除**，每 tick 都更新；保留 `TABCOOP_COSMETIC_CAM_CULL=1` 回退旧行为。
+  - 这修复了“居民/乌鸦在两端不一致”的视觉现象（此前 LOD/dorm 开时按本地相机 cull；两端视口不同 → 视觉分叉；全关时 `_fieldReadyForTick=false` 走快速路径全更新 → 视觉一致）。
+- 验证轮（LOD/dorm 开、async 关、LOCK 关=多 tick、quant1024、host 无限帧/27099、client 66ms/frp、fresh、rawdump）：跑到 tick 220450。
+  - host `HARD=0 / SOFT=5 / TRANSIENT=2`；client `DriftOnset=1`。
+  - **`dorm` 决策全程无分叉**（`DormFP dec` 无 diff）→ 非 5A；`iter/rngS` 干净。
+  - 首个真实分叉（忽略 `ap` 1-tick 采样伪影）：**ZombieDressedA id=180247 @ t=208222**：`tg`(目标)**相同**、`as/aa` 相同、`g=0`，但 **`pn`=1 vs 2**、位置不同。
+- 结论：**CosmeticLocal 相机剔除是真 bug（仅视觉），但不是逻辑漂移根因**（与早期静态结论“相机不影响逻辑”一致）。逻辑根因仍是 **CMovable 路径/repath（5B 行为 LOD）在同目标下产生不同路径**。
+- 备注：rawdump 只记录“变化”的实体，跨端比较存在“一端该 tick 未变化→不出现”的盲点，故 208222 这一处是可靠命中，但首个 rawZ(208220) 的实体需用“每端累积状态”重建才能精确对齐。

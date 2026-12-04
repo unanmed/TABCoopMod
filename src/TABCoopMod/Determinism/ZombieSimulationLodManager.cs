@@ -42,6 +42,11 @@ namespace TABCoopMod.Determinism
         private const byte ZombieKind_StandardMelee  = 3; // Weak, Medium, Worker, Dressed, Strong (Chubby), etc.
         private const byte ZombieKind_CosmeticLocal  = 4; // Colonist, Raven (0x8000... non-synced ambient visuals)
 
+        // A/B switch: default (0) = NEVER cull CosmeticLocal visuals by the local camera bounds; always
+        // update them each logic tick. Set TABCOOP_COSMETIC_CAM_CULL=1 to restore the old camera-cull path.
+        private static readonly bool _cosmeticCamCull =
+            string.Equals(Environment.GetEnvironmentVariable("TABCOOP_COSMETIC_CAM_CULL"), "1", StringComparison.Ordinal);
+
         // Bitmask returned by compiled fast inspector TABCoop_InspectZombieLod
         private const int StateBit_UrgentActive      = 1 << 0; // !IsAlive, damaged, pendingDelta!=0, WasAttacked, ForcedActivity
         private const int StateBit_Disabled          = 1 << 1; // !ZXEntity.Enabled (InfectedDisabledUntilWatched)
@@ -1161,7 +1166,7 @@ namespace TABCoopMod.Determinism
                 if ((entity.ID & 0x8000000000000000UL) != 0UL)
                 {
                     int cSimTick = _builtSimTick;
-                    if (_hasLocalCamSceneBounds && (unchecked((uint)(cSimTick + entity.HashCode)) & 31u) != 0u)
+                    if (_cosmeticCamCull && _hasLocalCamSceneBounds && (unchecked((uint)(cSimTick + entity.HashCode)) & 31u) != 0u)
                     {
                         Point cCell = _fastGetRawCell(entity);
                         PointF cScenePt = DXWorldGrid.ScenePointFromWorldCell(cCell.X, cCell.Y);
