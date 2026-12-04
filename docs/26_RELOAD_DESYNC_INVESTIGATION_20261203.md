@@ -272,3 +272,20 @@
   → 直接得到**首个分叉实体**及其完整状态，再回溯它的 LOD 跳过/目标/路径。
 - 已打包安装；DLL SHA256 `089C517FB63A46A107AB172C34785C1846CB15B1FF1ED120D0C349BFE6338455`。
 - 下一轮建议：`TABCOOP_DRIFT_ONSET_EPS=0.001`（可选仍开 `TABCOOP_ANIM_TRACE=1`），跑同样的多 tick/帧 复现；拿到 `[DriftOnset]`/`[OnsetState]` 的实体 id 后，用 `TABCOOP_ANIM_TRACE_IDS=<id>` 精确跟踪。
+
+## 19. 位级（raw float32）探针：绕开量化，一次跑饱
+
+- **确认现有通道看不到 ULP**：
+  - `[ReloadFP] z` 用 `Math.Round(pos*1000)` → 分辨率 **1e-3**（`HashEntity` L554）。
+  - 漂移统计比较的快照位置用 `TryPackPos5B` → 分辨率 **1/256≈0.0039**（`CoopSessionManager.TryPackPos5B`）。
+  - ⇒ `TABCOOP_DRIFT_ONSET_EPS` 设 0.05/0.001/1e-6 都无用：数据到达比较前已被量化；`DriftOnset` 报的是“越过台阶后当下 max-delta”的晚实体。
+- **新增位级指纹（提交 `7bf434e`）**：`[ReloadFP]` 每 tick 追加
+  - `rawA`（所有非 UI：`Position`+`PhysicPosition`+`Velocity` 原始 float32 位的无序哈希和）
+  - `rawZ`（僵尸同上）、`rawU`（单位同上）。
+  - 两端逐 tick 比对 → **第一个位级分叉的 tick**（远早于 1e-3）。
+- **新增逐实体变更 dump**：`TABCOOP_RAW_DUMP=1`（可选 `TABCOOP_RAW_DUMP_IDS=id1,id2` 限定）→ 在游戏目录写 `TABCoopMod.rawdump_Host.log` / `TABCoopMod.rawdump_Client.log`。
+  - 每 tick 只写**状态位发生变化的僵尸/单位**（按 raw 位哈希变化判定），每条含：
+    `t id Type z p=px,py pp=ppx,ppy v=vx,vy nv=nvx,nvy f=fx,fy idle slp rest pd g tg pn as aa ap life`（数值均为 `X8` 原始位，`ap` 为 AnimProgress 位）。
+  - 定位方法：先用 `rawA/rawZ` 找到首个分叉 tick，再在该 tick 的 dump 里找 `p/pp/v/nv/f` 位不同的实体与字段。
+- 注意：`rawA/rawZ/rawU` 常开（开销小）；`RAW_DUMP` 文件可能较大（仅变动实体，闲置基地场景可控）。
+- 已打包安装；DLL SHA256 `064E91A5E6CF8737E8067BF7A01B14ACEE9AFF668D80498FE50853A1327B9495`。
