@@ -33,11 +33,22 @@ namespace TABCoopMod.Determinism
         private static Type _cMovableType;
         private static PropertyInfo _pMovableTarget;
         private static PropertyInfo _pMovablePath;
+        private static FieldInfo _fMovableGait;
+        private static PropertyInfo _pMovableJump;
 
         private static bool _animProbeInit;
         private static Type _typeCSprite;
         private static PropertyInfo _pSpriteAnimStart;
         private static FieldInfo _fSpriteAnimProgress;
+        private static FieldInfo _fCurAnim;
+        private static PropertyInfo _pAnimAction;
+        private static PropertyInfo _pAnimDuration;
+        private static PropertyInfo _pCanBePulled;
+
+        private static bool _animTraceInit;
+        private static bool _animTrace;
+        private static readonly System.Collections.Generic.HashSet<ulong> _animTraceIds =
+            new System.Collections.Generic.HashSet<ulong>();
 
         internal static void Start(int ticks = -1)
         {
@@ -62,6 +73,7 @@ namespace TABCoopMod.Determinism
             if (_remainingTicks <= 0 || game == null || LockstepClock.LoadingLevel) return;
             _remainingTicks--;
             _tickIndex++;
+            EnsureAnimTrace();
 
             if (!_projTypeResolved)
             {
@@ -134,7 +146,17 @@ namespace TABCoopMod.Determinism
                     if (isUnit && sparseUnit) AppendDetail(uDetail, e, false, full: true);
                     else if (isZombie && detailed) AppendDetail(zDetail, e, isCorpse, full: false);
 
-                    if (isZombie && animTick)
+                    if (_animTrace && (isZombie || isUnit) &&
+                        ((_animTraceIds.Count > 0 && _animTraceIds.Contains(e.ID)) ||
+                         (_animTraceIds.Count == 0 && IsAnimActive(e))))
+                    {
+                        if (animN < 600)
+                        {
+                            AppendAnim(animSb, e, e.GetType() == GameBridge.TypeZombieHarpy || e.GetType() == GameBridge.TypeZombieVenom);
+                            animN++;
+                        }
+                    }
+                    else if (isZombie && animTick)
                     {
                         bool special = e.GetType() == GameBridge.TypeZombieHarpy || e.GetType() == GameBridge.TypeZombieVenom;
                         if (special || animNormalSample < 5)
@@ -178,8 +200,8 @@ namespace TABCoopMod.Determinism
                     ModLogger.Info($"[ReloadFP-O] t={game.IAIterationInt} n={oN} {oDetail}");
             }
 
-            if (animTick && animN > 0)
-                ModLogger.Info($"[ReloadFP-ANIM] t={game.IAIterationInt} n={animN} {animSb}");
+            if ((animTick || _animTrace) && animN > 0)
+                ModLogger.Info($"[ReloadFP-ANIM] t={game.IAIterationInt} n={animN}{(_animTrace ? " trace=1" : "")} {animSb}");
 
             if (pN > 0 && _tickIndex <= ProjectileDetailTicks)
                 ModLogger.Info($"[ReloadFP-Proj] t={game.IAIterationInt} n={pN} {projSb}");
@@ -309,7 +331,52 @@ namespace TABCoopMod.Determinism
                 const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
                 _pSpriteAnimStart = _typeCSprite.GetProperty("TimeAnimationStart", F);
                 _fSpriteAnimProgress = _typeCSprite.GetField("#=zbBN4HvXVWuDv", F);
+                _fCurAnim = _typeCSprite.GetField("#=za7pUzvqbWjrs", F);
+                _pCanBePulled = _typeCSprite.GetProperty("CanBePulled", F);
+                Type tAnim = _fCurAnim?.FieldType;
+                if (tAnim != null)
+                {
+                    _pAnimAction = tAnim.GetProperty("Action", F);
+                    _pAnimDuration = tAnim.GetProperty("Duration", F);
+                }
             }
+        }
+
+        private static void EnsureAnimTrace()
+        {
+            if (_animTraceInit) return;
+            _animTraceInit = true;
+            string env = Environment.GetEnvironmentVariable("TABCOOP_ANIM_TRACE");
+            _animTrace = env == "1" || string.Equals(env, "true", StringComparison.OrdinalIgnoreCase);
+            string ids = Environment.GetEnvironmentVariable("TABCOOP_ANIM_TRACE_IDS");
+            if (!string.IsNullOrEmpty(ids))
+            {
+                foreach (string s in ids.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+                    if (ulong.TryParse(s.Trim(), out ulong id)) _animTraceIds.Add(id);
+            }
+        }
+
+        private static bool IsAnimActive(DXEntity e)
+        {
+            var comps = e.Components;
+            if (comps == null) return false;
+            EnsureMovableProbe();
+            if (_cMovableType == null) return false;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
+                if (c == null || !_cMovableType.IsInstanceOfType(c)) continue;
+                if (_fMovableGait != null)
+                {
+                    try { object g = _fMovableGait.GetValue(c); if (g is float gf && gf > 0f) return true; } catch { }
+                }
+                if (_pMovableJump != null)
+                {
+                    try { object j = _pMovableJump.GetValue(c); if (j is System.Drawing.PointF) return true; } catch { }
+                }
+                return false;
+            }
+            return false;
         }
 
         private static void AppendAnim(StringBuilder sb, DXEntity e, bool special)
@@ -328,6 +395,12 @@ namespace TABCoopMod.Determinism
             int animStart = 0;
             float animProg = 0f;
             bool found = false;
+            bool canPulled = false;
+            string animAction = "-";
+            int animDur = 0;
+            float gait = 0f;
+            bool hasJump = false;
+            float jumpx = 0f, jumpy = 0f;
             EnsureAnimProbe();
             var comps = e.Components;
             if (comps != null && _typeCSprite != null)
@@ -340,6 +413,16 @@ namespace TABCoopMod.Determinism
                     {
                         if (_pSpriteAnimStart != null) animStart = (int)_pSpriteAnimStart.GetValue(comp);
                         if (_fSpriteAnimProgress != null) animProg = (float)_fSpriteAnimProgress.GetValue(comp);
+                        if (_pCanBePulled != null) { object cpv = _pCanBePulled.GetValue(comp); canPulled = cpv is bool cpb && cpb; }
+                        if (_fCurAnim != null)
+                        {
+                            object animObj = _fCurAnim.GetValue(comp);
+                            if (animObj != null)
+                            {
+                                if (_pAnimAction != null) animAction = _pAnimAction.GetValue(animObj)?.ToString() ?? "-";
+                                if (_pAnimDuration != null) { object dv = _pAnimDuration.GetValue(animObj); if (dv != null) animDur = Convert.ToInt32(dv); }
+                            }
+                        }
                         found = true;
                     }
                     catch { }
@@ -362,6 +445,8 @@ namespace TABCoopMod.Determinism
                     if (tv is System.Drawing.PointF ptp) { tgtx = ptp.X; tgty = ptp.Y; hasTgt = true; }
                     object pv = _pMovablePath?.GetValue(mc);
                     pn = pv is System.Collections.ICollection col ? col.Count : 0;
+                    if (_fMovableGait != null) { object gv = _fMovableGait.GetValue(mc); if (gv is float gf) gait = gf; }
+                    if (_pMovableJump != null) { object jv = _pMovableJump.GetValue(mc); if (jv is System.Drawing.PointF jp) { hasJump = true; jumpx = jp.X; jumpy = jp.Y; } }
                     break;
                 }
             }
@@ -369,7 +454,11 @@ namespace TABCoopMod.Determinism
             sb.Append(e.ID).Append(':').Append(e.GetType().Name).Append(':').Append(F2(e.Position.X)).Append(',').Append(F2(e.Position.Y))
               .Append(":nv=").Append(F2(nvx)).Append(',').Append(F2(nvy))
               .Append(":v2=").Append(F2(v2)).Append(":bt=").Append(bt)
-              .Append(":as=").Append(animStart).Append(":ap=").Append(F2(animProg));
+              .Append(":as=").Append(animStart).Append(":ap=").Append(F2(animProg))
+              .Append(":aa=").Append(animAction).Append('/').Append(animDur)
+              .Append(":cp=").Append(canPulled ? 1 : 0)
+              .Append(":g=").Append(F2(gait))
+              .Append(hasJump ? ":jd=" + F2(jumpx) + "," + F2(jumpy) : ":jd=-");
             if (hasTgt) sb.Append(":tgt=").Append(F2(tgtx)).Append(',').Append(F2(tgty));
             else sb.Append(":tgt=-");
             sb.Append(":pn=").Append(pn);
@@ -447,6 +536,8 @@ namespace TABCoopMod.Determinism
             {
                 _pMovableTarget = _cMovableType.GetProperty("TargetPosition", BindingFlags.Public | BindingFlags.Instance);
                 _pMovablePath = _cMovableType.GetProperty("Path", BindingFlags.Public | BindingFlags.Instance);
+                _fMovableGait = _cMovableType.GetField("#=z0l82Y9z76YJp58yPhQ==", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                _pMovableJump = _cMovableType.GetProperty("JumpDestiny", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             }
         }
 
