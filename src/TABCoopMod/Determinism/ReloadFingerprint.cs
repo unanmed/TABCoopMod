@@ -50,6 +50,14 @@ namespace TABCoopMod.Determinism
         private static readonly System.Collections.Generic.HashSet<ulong> _animTraceIds =
             new System.Collections.Generic.HashSet<ulong>();
 
+        private static bool _rawTraceInit;
+        private static bool _rawDump;
+        private static System.IO.StreamWriter _rawWriter;
+        private static readonly System.Collections.Generic.HashSet<ulong> _rawDumpIds =
+            new System.Collections.Generic.HashSet<ulong>();
+        private static readonly System.Collections.Generic.Dictionary<ulong, ulong> _prevRawHash =
+            new System.Collections.Generic.Dictionary<ulong, ulong>();
+
         internal static void Start(int ticks = -1)
         {
             if (ticks < 0)
@@ -62,6 +70,7 @@ namespace TABCoopMod.Determinism
             _prevCorpseSum = 0UL;
             _prevCorpseCount = -1;
             _prevTargetState.Clear();
+            _prevRawHash.Clear();
             if (_remainingTicks <= 0) return;
             var game = DXGame.Current;
             string role = Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost ? "Host" : "Client";
@@ -74,6 +83,7 @@ namespace TABCoopMod.Determinism
             _remainingTicks--;
             _tickIndex++;
             EnsureAnimTrace();
+            EnsureRawTrace();
 
             if (!_projTypeResolved)
             {
@@ -82,6 +92,7 @@ namespace TABCoopMod.Determinism
             }
 
             ulong allSum = 0, zSum = 0, cSum = 0, uSum = 0, pSum = 0, kSum = 0, sSum = 0, oSum = 0;
+            ulong rawAll = 0, rawZ = 0, rawU = 0;
             int allN = 0, zN = 0, cN = 0, uN = 0, pN = 0, kN = 0, sN = 0, oN = 0;
             var projSb = new StringBuilder(256);
             var corpseSb = new StringBuilder(256);
@@ -130,6 +141,25 @@ namespace TABCoopMod.Determinism
                         isCorpse = life <= 0;
                     }
                     bool isUnit = !isZombie && !isStructure && !isPick && !isProj && GameBridge.IsPlayerEntity(e);
+
+                    // Bit-exact (raw float32) position/velocity fingerprint (no rounding). Any ULP-level
+                    // divergence changes rawAll/rawZ/rawU, revealing the exact first divergent tick before
+                    // the 1e-3 / 1-256 quantization in [ReloadFP] z and the packed position snapshot hides it.
+                    {
+                        uint px, py, ppx, ppy, vx, vy;
+                        ulong rh = RawStateHash(e, out px, out py, out ppx, out ppy, out vx, out vy);
+                        ulong rb = Mix(rh);
+                        rawAll += rb;
+                        if (isZombie) rawZ += rb;
+                        else if (isUnit) rawU += rb;
+                        if (_rawDump && (isZombie || isUnit) && (_rawDumpIds.Count == 0 || _rawDumpIds.Contains(e.ID)))
+                        {
+                            bool changed = !_prevRawHash.TryGetValue(e.ID, out ulong prev) || prev != rh;
+                            _prevRawHash[e.ID] = rh;
+                            if (changed && _rawWriter != null)
+                                AppendRawState(_rawWriter, e, game.IAIterationInt, isZombie, px, py, ppx, ppy, vx, vy);
+                        }
+                    }
 
                     if ((isZombie || isUnit) && _tickIndex <= TargetLogTicks && (_tickIndex % TargetSampleInterval == 0)
                         && TryReadTarget(e, out string tgtDesc, out string tgtPacked))
@@ -188,7 +218,7 @@ namespace TABCoopMod.Determinism
                 }
             }
 
-            ModLogger.Info($"[ReloadFP] t={game.IAIterationInt} i={_tickIndex} gt={game.GameTimeInt} all={allN}/{allSum:X16} z={zN}/{zSum:X16} c={cN}/{cSum:X16} u={uN}/{uSum:X16} p={pN}/{pSum:X16} k={kN}/{kSum:X16} s={sN}/{sSum:X16} o={oN}/{oSum:X16} rngS={LockstepClock.SyncedRngFingerprint:X16} rngA={LockstepClock.AuxRngFingerprint:X16} rngR={LockstepClock.RenderRngFingerprint:X16} rngSc={LockstepClock.SyncedSceneRngFingerprint:X16} ordE={ordE:X16} ordB={ordB:X16} dyn={LockstepClock.SyncedDynamicBodyCount} mod={LockstepClock.SyncedModifiedBodyCount} dorm={ZombieSimulationLodManager.LastTickDormantZombieCount} iter={AdaptivePhysicsStepPatch.CurrentIterations} async={(DeterministicSandboxPatches.IsAsyncTickInFlight ? 1 : 0)}");
+            ModLogger.Info($"[ReloadFP] t={game.IAIterationInt} i={_tickIndex} gt={game.GameTimeInt} all={allN}/{allSum:X16} z={zN}/{zSum:X16} c={cN}/{cSum:X16} u={uN}/{uSum:X16} p={pN}/{pSum:X16} k={kN}/{kSum:X16} s={sN}/{sSum:X16} o={oN}/{oSum:X16} rngS={LockstepClock.SyncedRngFingerprint:X16} rngA={LockstepClock.AuxRngFingerprint:X16} rngR={LockstepClock.RenderRngFingerprint:X16} rngSc={LockstepClock.SyncedSceneRngFingerprint:X16} ordE={ordE:X16} ordB={ordB:X16} dyn={LockstepClock.SyncedDynamicBodyCount} mod={LockstepClock.SyncedModifiedBodyCount} dorm={ZombieSimulationLodManager.LastTickDormantZombieCount} iter={AdaptivePhysicsStepPatch.CurrentIterations} async={(DeterministicSandboxPatches.IsAsyncTickInFlight ? 1 : 0)} rawA={rawAll:X16} rawZ={rawZ:X16} rawU={rawU:X16}");
 
             if (_tickIndex <= DetailTicks || (_tickIndex % SparseUnitDetailInterval == 0))
                 ModLogger.Info($"[ReloadFP-U] t={game.IAIterationInt} n={uN} {uDetail}");
@@ -319,6 +349,122 @@ namespace TABCoopMod.Determinism
                 ModLogger.Info(sb.ToString());
             }
             catch { }
+        }
+
+        private static void EnsureRawTrace()
+        {
+            if (_rawTraceInit) return;
+            _rawTraceInit = true;
+            string env = Environment.GetEnvironmentVariable("TABCOOP_RAW_DUMP");
+            _rawDump = env == "1" || string.Equals(env, "true", StringComparison.OrdinalIgnoreCase);
+            string ids = Environment.GetEnvironmentVariable("TABCOOP_RAW_DUMP_IDS");
+            if (!string.IsNullOrEmpty(ids))
+                foreach (string s in ids.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+                    if (ulong.TryParse(s.Trim(), out ulong id)) _rawDumpIds.Add(id);
+            if (_rawDump)
+            {
+                try
+                {
+                    string role = Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost ? "Host" : "Client";
+                    string path = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TABCoopMod.rawdump_" + role + ".log");
+                    _rawWriter = new System.IO.StreamWriter(path, false);
+                    _rawWriter.AutoFlush = true;
+                }
+                catch { _rawWriter = null; }
+            }
+        }
+
+        private static ulong RawStateHash(DXEntity e, out uint px, out uint py, out uint ppx, out uint ppy, out uint vx, out uint vy)
+        {
+            px = (uint)FBits(e.Position.X);
+            py = (uint)FBits(e.Position.Y);
+            var b = e.Body;
+            ppx = b != null ? (uint)FBits(b.PhysicPosition.X) : 0u;
+            ppy = b != null ? (uint)FBits(b.PhysicPosition.Y) : 0u;
+            vx = b != null ? (uint)FBits(b.Velocity.X) : 0u;
+            vy = b != null ? (uint)FBits(b.Velocity.Y) : 0u;
+            ulong h = 14695981039346656037UL;
+            h = (h ^ px) * 1099511628211UL;
+            h = (h ^ py) * 1099511628211UL;
+            h = (h ^ ppx) * 1099511628211UL;
+            h = (h ^ ppy) * 1099511628211UL;
+            h = (h ^ vx) * 1099511628211UL;
+            h = (h ^ vy) * 1099511628211UL;
+            return h;
+        }
+
+        private static void AppendRawState(System.IO.TextWriter w, DXEntity e, int tick, bool isZombie,
+            uint px, uint py, uint ppx, uint ppy, uint vx, uint vy)
+        {
+            float nvx = 0f, nvy = 0f, fxx = 0f, fyy = 0f, idle = 0f;
+            bool slp = false;
+            var b = e.Body;
+            if (b != null && LockstepClock.NativePhysicsDirectAccessor.IsEnabled && b.Handle != IntPtr.Zero)
+            {
+                try
+                {
+                    var nv = LockstepClock.NativePhysicsDirectAccessor.ReadVel(b.Handle); nvx = nv.X; nvy = nv.Y;
+                    var ff = LockstepClock.NativePhysicsDirectAccessor.ReadForce(b.Handle); fxx = ff.X; fyy = ff.Y;
+                    idle = LockstepClock.NativePhysicsDirectAccessor.ReadIdleTime(b.Handle);
+                    slp = LockstepClock.NativePhysicsDirectAccessor.IsBodySleeping(b.Handle);
+                }
+                catch { }
+            }
+            float gait = 0f; int pn = 0; bool hasTgt = false; uint txb = 0, tyb = 0;
+            int animStart = 0; float animProg = 0f; string animAction = "-"; int animDur = 0;
+            var comps = e.Components;
+            EnsureMovableProbe(); EnsureAnimProbe();
+            if (comps != null)
+            {
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    var c = comps[i];
+                    if (c == null) continue;
+                    if (_cMovableType != null && _cMovableType.IsInstanceOfType(c))
+                    {
+                        if (_fMovableGait != null) { try { object gv = _fMovableGait.GetValue(c); if (gv is float gf) gait = gf; } catch { } }
+                        if (_pMovableTarget != null) { try { object tv = _pMovableTarget.GetValue(c); if (tv is System.Drawing.PointF tp) { hasTgt = true; txb = (uint)FBits(tp.X); tyb = (uint)FBits(tp.Y); } } catch { } }
+                        if (_pMovablePath != null) { try { object pv = _pMovablePath.GetValue(c); pn = pv is System.Collections.ICollection col ? col.Count : 0; } catch { } }
+                    }
+                    else if (_typeCSprite != null && _typeCSprite.IsInstanceOfType(c))
+                    {
+                        try
+                        {
+                            if (_pSpriteAnimStart != null) animStart = (int)_pSpriteAnimStart.GetValue(c);
+                            if (_fSpriteAnimProgress != null) animProg = (float)_fSpriteAnimProgress.GetValue(c);
+                            if (_fCurAnim != null)
+                            {
+                                object ao = _fCurAnim.GetValue(c);
+                                if (ao != null)
+                                {
+                                    if (_pAnimAction != null) animAction = _pAnimAction.GetValue(ao)?.ToString() ?? "-";
+                                    if (_pAnimDuration != null) { object dv = _pAnimDuration.GetValue(ao); if (dv != null) animDur = Convert.ToInt32(dv); }
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            float v2 = nvx * nvx + nvy * nvy;
+            int life = 0;
+            try { life = GameBridge.GetLifeValue(e); } catch { }
+            var sb = new StringBuilder(360);
+            sb.Append("t=").Append(tick).Append(" id=").Append(e.ID).Append(' ').Append(e.GetType().Name)
+              .Append(" z=").Append(isZombie ? 1 : 0)
+              .Append(" p=").Append(px.ToString("X8")).Append(',').Append(py.ToString("X8"))
+              .Append(" pp=").Append(ppx.ToString("X8")).Append(',').Append(ppy.ToString("X8"))
+              .Append(" v=").Append(vx.ToString("X8")).Append(',').Append(vy.ToString("X8"))
+              .Append(" nv=").Append(FBits(nvx).ToString("X8")).Append(',').Append(FBits(nvy).ToString("X8"))
+              .Append(" f=").Append(FBits(fxx).ToString("X8")).Append(',').Append(FBits(fyy).ToString("X8"))
+              .Append(" idle=").Append(F3(idle)).Append(" slp=").Append(slp ? 1 : 0)
+              .Append(" rest=").Append(v2 < 0.0025f ? 1 : 0).Append(" pd=").Append(e.PhysicsDisabled ? 1 : 0)
+              .Append(" g=").Append(F3(gait))
+              .Append(" tg=").Append(hasTgt ? txb.ToString("X8") + "," + tyb.ToString("X8") : "-").Append(" pn=").Append(pn)
+              .Append(" as=").Append(animStart).Append(" aa=").Append(animAction).Append('/').Append(animDur)
+              .Append(" ap=").Append(FBits(animProg).ToString("X8"))
+              .Append(" life=").Append(life);
+            w.WriteLine(sb.ToString());
         }
 
         private static void EnsureAnimProbe()
@@ -576,6 +722,8 @@ namespace TABCoopMod.Determinism
         }
 
         private static string F2(float v) => v.ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
+        private static string F3(float v) => v.ToString("F3", System.Globalization.CultureInfo.InvariantCulture);
+        private static unsafe uint FBits(float v) => *(uint*)&v;
     }
 
     /// <summary>
