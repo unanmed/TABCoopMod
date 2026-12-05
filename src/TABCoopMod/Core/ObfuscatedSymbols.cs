@@ -369,6 +369,7 @@ namespace TABCoopMod.Core
         public const string Type_ZXDamageType                      = "ZX.ZXDamageType";
         public const string Method_LevelState_RecordEntityDead     = "#=zmGjBHwC$KPGs";
         public const string Field_ZXBehaviour_PickRoamingCell      = "#=zxLay8zPafKGD";
+        public const string Field_ZXBehaviour_AttackCCCheck        = "#=zLrn1G$Nq2IYy9z9DhLutuXw=";
         public const string Field_ZXBehaviour_SetInfectedDestiny   = "#=zxSb56aPcvAt3Ruzqaw==";
         public const string Field_ZXBehaviour_SetInfectedDestiny2  = "#=zovJW5KjKdU4o";
         public const string Field_ZXBehaviour_TargetCurrentCC      = "#=zVrYo0VGEG7Sj";

@@ -263,6 +263,8 @@ namespace TABCoopMod.Testing
                     return GameBridge.VerifyCustomLevelAndPasswordGuard(GetStr(args, "path"));
                 case "coop_tech_diag":
                     return CoopTechDiagTool(args);
+                case "ring_bench":
+                    return RingBenchTool(args);
                 default: throw new InvalidOperationException($"unknown tool '{tool}'");
             }
         }
@@ -376,6 +378,9 @@ namespace TABCoopMod.Testing
             bool onlyPlayer = GetBool(args, "onlyPlayer", false);
             bool movable = GetBool(args, "movable", false);
             bool includeProjectiles = GetBool(args, "includeProjectiles", false);
+            bool hasNear = args != null && args.ContainsKey("nearX") && args.ContainsKey("nearY");
+            float nearX = hasNear ? GetFloat(args, "nearX") : 0f;
+            float nearY = hasNear ? GetFloat(args, "nearY") : 0f;
             int limit = GetInt(args, "limit", 50);
             if (limit <= 0 || limit > MaxListEntities) limit = MaxListEntities;
 
@@ -385,7 +390,7 @@ namespace TABCoopMod.Testing
             {
                 Type movableType = movable ? GameBridge.TypeCMovable : null;
 
-                // Sorted by ID so output is stable across calls (agents diff the result).
+                // Sorted by distance when nearX/nearY are provided, otherwise by ID for stable diffs.
                 var matched = new List<DXEntity>();
                 foreach (var e in game.Entities)
                 {
@@ -400,7 +405,22 @@ namespace TABCoopMod.Testing
                     if (movableType != null && !GameBridge.HasComponent(e, movableType)) continue;
                     matched.Add(e);
                 }
-                matched.Sort((a, b) => a.ID.CompareTo(b.ID));
+                if (hasNear)
+                {
+                    matched.Sort((a, b) =>
+                    {
+                        double dax = a.Position.X - nearX;
+                        double day = a.Position.Y - nearY;
+                        double dbx = b.Position.X - nearX;
+                        double dby = b.Position.Y - nearY;
+                        int cmp = (dax * dax + day * day).CompareTo(dbx * dbx + dby * dby);
+                        return cmp != 0 ? cmp : a.ID.CompareTo(b.ID);
+                    });
+                }
+                else
+                {
+                    matched.Sort((a, b) => a.ID.CompareTo(b.ID));
+                }
 
                 int count = 0;
                 foreach (var e in matched)
@@ -859,6 +879,25 @@ namespace TABCoopMod.Testing
                 {
                     ulong eid = GetULong(args, "entityId", 0);
                     var ent = eid != 0UL ? DXGame.Current?.GetEntityByID(eid) : null;
+                    if (ent != null
+                        && Sync.CoopSessionManager.IsMultiFactionActive
+                        && Sync.CoopSessionManager.IsSessionActive
+                        && Sync.CoopSessionManager.IsInSyncedLevel
+                        && Sync.CoopSessionManager.Transport != null
+                        && Sync.CoopSessionManager.Transport.IsHost
+                        && Sync.CoopSessionManager.DefeatRule == Sync.MultiFactionDefeatRule.AllBasesLost
+                        && GameBridge.IsCommandCenter(ent)
+                        && GameBridge.GetAllCommandCenters(aliveOnly: true).Count > 1)
+                    {
+                        Sync.CoopSessionManager.DispatchHostCommandCenterStateSync(ent.ID, 1);
+                        return new Dictionary<string, object>
+                        {
+                            ["ok"] = true,
+                            ["scheduled"] = true,
+                            ["isInfected"] = GameBridge.IsBuildingInfected(ent),
+                            ["aliveCommandCenters"] = Sync.FactionOwnershipTracker.CountAliveCommandCenters()
+                        };
+                    }
                     bool infected = ent != null && GameBridge.TryInfectBuildingForTest(ent);
                     return new Dictionary<string, object>
                     {
@@ -2090,6 +2129,32 @@ namespace TABCoopMod.Testing
         {
             var payload = new Dictionary<string, object> { ["id"] = id, ["ok"] = false, ["error"] = message ?? "unknown error" };
             return _json.Serialize(payload);
+        }
+
+        private static object RingBenchTool(Dictionary<string, object> args)
+        {
+            string action = (GetStr(args, "action") ?? "stats").Trim().ToLowerInvariant();
+            switch (action)
+            {
+                case "init_ownership":
+                    return RingBench.PrepareOwnershipForSolo();
+                case "setup":
+                    int count = GetInt(args, "unitCount", 2000);
+                    int fakeBld = GetInt(args, "fakeBuildings", 0);
+                    float camW = GetFloat(args, "camWidth", 72f);
+                    float clearR = GetFloat(args, "clearRadius", 65f);
+                    bool protect = GetBool(args, "protectBenchUnits", true);
+                    return RingBench.Setup(count, fakeBld, camW, clearR, protect);
+                case "config":
+                    string mode = GetStr(args, "mode");
+                    int cap = GetInt(args, "ringCap", -1);
+                    bool reset = GetBool(args, "resetStats", true);
+                    return RingBench.Configure(mode, cap, reset);
+                case "stats":
+                    return RingBench.GetStats();
+                default:
+                    throw new ArgumentException($"Unknown ring_bench action '{action}'");
+            }
         }
 
         private static string GetStr(Dictionary<string, object> d, string key)

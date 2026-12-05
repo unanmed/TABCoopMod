@@ -93,6 +93,10 @@ namespace TABCoopMod.Core
         private static MethodInfo _mGetEntityLife;
         private static MethodInfo _mGetEntityBehaviour;
         private static MethodInfo _mGetEntityMovable;
+        private static MethodInfo _mEntityRefreshBodyMask;
+        private static MethodInfo _mGetEntityWatcher;
+        private static Type _typeCEntityWatcher;
+        private static FieldInfo _fieldWatcherTargetEntity;
         private static MethodInfo _methodEntityGetDefaultParams;
         private static Type _typeUnit;
 
@@ -601,6 +605,11 @@ namespace TABCoopMod.Core
                 _mGetEntityLife = AccessTools.Method(typeof(ZXEntity), ObfuscatedSymbols.Method_ZXEntity_GetLife, Type.EmptyTypes);
                 _mGetEntityBehaviour = AccessTools.Method(typeof(ZXEntity), ObfuscatedSymbols.Method_ZXEntity_GetBehaviour, Type.EmptyTypes);
                 _mGetEntityMovable = AccessTools.Method(typeof(ZXEntity), ObfuscatedSymbols.Method_ZXEntity_GetMovable, Type.EmptyTypes);
+                _mEntityRefreshBodyMask = AccessTools.Method(typeof(ZXEntity), ObfuscatedSymbols.Method_ZXEntity_RefreshBodyMask, Type.EmptyTypes);
+                _mGetEntityWatcher = AccessTools.Method(typeof(ZXEntity), ObfuscatedSymbols.Method_ZXEntity_GetWatcher, Type.EmptyTypes);
+                _typeCEntityWatcher = GameAssembly.GetType(ObfuscatedSymbols.Type_CEntityWatcher);
+                _fieldWatcherTargetEntity = _typeCEntityWatcher?.GetField(ObfuscatedSymbols.Field_CEntityWatcher_TargetEntity,
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 _typeZombie = GameAssembly.GetType(ObfuscatedSymbols.Type_Zombie);
 
                 Check(_mGetEntityCmd, "ZXEntity.GetCommandable");
@@ -608,6 +617,10 @@ namespace TABCoopMod.Core
                 Check(_mGetEntityLife, "ZXEntity.GetLife");
                 Check(_mGetEntityBehaviour, "ZXEntity.GetBehaviour");
                 Check(_mGetEntityMovable, "ZXEntity.GetMovable");
+                Check(_mEntityRefreshBodyMask, "ZXEntity.RefreshBodyMask");
+                Check(_mGetEntityWatcher, "ZXEntity.GetWatcher");
+                Check(_typeCEntityWatcher, "Type ZX.Components.CEntityWatcher");
+                Check(_fieldWatcherTargetEntity, "CEntityWatcher.TargetEntity");
                 Check(_typeZombie, "Type ZX.Entities.Zombie");
 
                 _mCurCmd = AccessTools.Method(typeof(CCommandable), ObfuscatedSymbols.Method_CCommandable_GetCurrentCmd, Type.EmptyTypes);
@@ -807,6 +820,7 @@ namespace TABCoopMod.Core
                     _fieldMovablePendingPathResult = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_PendingPathResult, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                     _fieldMovableLastEvaluatedTarget = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_LastEvaluatedTarget, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                     _fieldMovableDirectPathFlag = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_DirectPathFlag, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _fieldMovableTargetPos = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_TargetPosition, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                     _propMovableMinDist = TypeCMovable.GetProperty("MinDistanceWithTarget", BindingFlags.Public | BindingFlags.Instance);
                     _propMovableNTries = TypeCMovable.GetProperty("NTriesToImproveMinDistanceWithTarget", BindingFlags.Public | BindingFlags.Instance);
                 }
@@ -1015,6 +1029,7 @@ namespace TABCoopMod.Core
                     _methodBDataGetOwner = AccessTools.Method(_typeBData, ObfuscatedSymbols.Method_BData_GetOwner, Type.EmptyTypes);
                     _propBDataTargetPos = _typeBData.GetProperty("TargetPosition", BindingFlags.Public | BindingFlags.Instance);
                     _fieldBDataTargetRef = _typeBData.GetField(ObfuscatedSymbols.Field_BData_TargetRef, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _propBDataLastEnemy = _typeBData.GetProperty("LastEnemyPosition", BindingFlags.Public | BindingFlags.Instance);
                 }
 
                 // 14. Phase 4 M2 & M3 bindings
@@ -1341,6 +1356,7 @@ namespace TABCoopMod.Core
                 Check(_fieldMovablePendingPathResult, "CMovable.PendingPathResult");
                 Check(_fieldMovableLastEvaluatedTarget, "CMovable.LastEvaluatedTarget");
                 Check(_fieldMovableDirectPathFlag, "CMovable.DirectPathFlag");
+                Check(_fieldMovableTargetPos, "CMovable.TargetPosition field");
                 Check(_propMovableMinDist, "CMovable.MinDistanceWithTarget");
                 Check(_propMovableNTries, "CMovable.NTriesToImproveMinDistanceWithTarget");
                 Check(_typeZXSystemMapLayers, "Type ZXSystemMapLayers");
@@ -1379,6 +1395,7 @@ namespace TABCoopMod.Core
                 Check(_typeBData, "Type ZX.Behaviours.BData");
                 Check(_methodBDataGetOwner, "BData.GetOwner");
                 Check(_propBDataTargetPos, "BData.TargetPosition");
+                Check(_propBDataLastEnemy, "BData.LastEnemyPosition");
                 Check(TypeTechnology, "Type ZX.Commands.Technology");
                 Check(TypeUndoBuilding, "Type ZX.Commands.UndoBuilding");
                 Check(TypeDestroy, "Type ZX.Commands.Destroy");
@@ -2279,6 +2296,84 @@ namespace TABCoopMod.Core
         private static Action<object> _fastInvokeStructUpdateEnabled;
         private delegate void FastGetCombatAndMoveTargetsDelegate(object entity, out ulong targetEntityId, out float moveX, out float moveY);
         private static FastGetCombatAndMoveTargetsDelegate _fastGetCombatAndMoveTargets;
+        private delegate bool TryGetPointFDelegate(object instance, out PointF value);
+        private static TryGetPointFDelegate _fastTryGetBDataTargetPos;
+        private static TryGetPointFDelegate _fastTryGetBDataLastEnemyPos;
+        private static Func<object, DXEntity> _fastBDataGetOwner;
+        private static Func<object, object> _fastGetEntityMovable;
+
+        private static TryGetPointFDelegate CompileNullablePointFPropertyGetter(string dmName, Type targetType, PropertyInfo prop)
+        {
+            var getter = prop?.GetGetMethod(true);
+            if (targetType == null || getter == null || prop.PropertyType != typeof(PointF?))
+                return null;
+            var mNullHasVal = typeof(PointF?).GetProperty("HasValue")?.GetGetMethod();
+            var mNullGetVal = typeof(PointF?).GetMethod("GetValueOrDefault", Type.EmptyTypes);
+            if (mNullHasVal == null || mNullGetVal == null)
+                return null;
+
+            var dm = new DynamicMethod(
+                dmName,
+                typeof(bool),
+                new[] { typeof(object), typeof(PointF).MakeByRefType() },
+                typeof(GameBridge).Module,
+                skipVisibility: true);
+            var il = dm.GetILGenerator();
+            var locTyped = il.DeclareLocal(targetType);
+            var locOptPt = il.DeclareLocal(typeof(PointF?));
+            var lblEmpty = il.DefineLabel();
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Isinst, targetType);
+            il.Emit(OpCodes.Stloc, locTyped);
+            il.Emit(OpCodes.Ldloc, locTyped);
+            il.Emit(OpCodes.Brfalse_S, lblEmpty);
+
+            il.Emit(OpCodes.Ldloc, locTyped);
+            il.Emit(OpCodes.Callvirt, getter);
+            il.Emit(OpCodes.Stloc, locOptPt);
+            il.Emit(OpCodes.Ldloca_S, locOptPt);
+            il.Emit(OpCodes.Call, mNullHasVal);
+            il.Emit(OpCodes.Brfalse_S, lblEmpty);
+
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldloca_S, locOptPt);
+            il.Emit(OpCodes.Call, mNullGetVal);
+            il.Emit(OpCodes.Stobj, typeof(PointF));
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Ret);
+
+            il.MarkLabel(lblEmpty);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Initobj, typeof(PointF));
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ret);
+            return (TryGetPointFDelegate)dm.CreateDelegate(typeof(TryGetPointFDelegate));
+        }
+
+        private static Func<object, TRet> CompileCheckedUnaryMethod<TRet>(string dmName, Type targetType, MethodInfo method)
+            where TRet : class
+        {
+            if (targetType == null || method == null || !typeof(TRet).IsAssignableFrom(method.ReturnType))
+                return null;
+            var dm = new DynamicMethod(
+                dmName,
+                typeof(TRet),
+                new[] { typeof(object) },
+                typeof(GameBridge).Module,
+                skipVisibility: true);
+            var il = dm.GetILGenerator();
+            var lblNull = il.DefineLabel();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Isinst, targetType);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Brfalse_S, lblNull);
+            il.Emit(OpCodes.Callvirt, method);
+            il.Emit(OpCodes.Ret);
+            il.MarkLabel(lblNull);
+            il.Emit(OpCodes.Ret);
+            return (Func<object, TRet>)dm.CreateDelegate(typeof(Func<object, TRet>));
+        }
 
         private static void TryCompileFastCommandDelegates()
         {
@@ -2669,6 +2764,11 @@ namespace TABCoopMod.Core
                     }
                 }
 
+                _fastTryGetBDataTargetPos = CompileNullablePointFPropertyGetter("TABCoop_TryGetBDataTargetPos", _typeBData, _propBDataTargetPos);
+                _fastTryGetBDataLastEnemyPos = CompileNullablePointFPropertyGetter("TABCoop_TryGetBDataLastEnemyPos", _typeBData, _propBDataLastEnemy);
+                _fastBDataGetOwner = CompileCheckedUnaryMethod<DXEntity>("TABCoop_FastBDataGetOwner", _typeBData, _methodBDataGetOwner);
+                _fastGetEntityMovable = CompileCheckedUnaryMethod<object>("TABCoop_FastGetEntityMovable", _mGetEntityMovable?.DeclaringType, _mGetEntityMovable);
+
                 ModLogger.Info("[Perf] Compiled DynamicMethods for fast command replay & state hashing.");
             }
             catch (Exception ex)
@@ -2693,6 +2793,10 @@ namespace TABCoopMod.Core
                 _fastGetPortraitImage = null;
                 _fastInvokeStructUpdateEnabled = null;
                 _fastGetCombatAndMoveTargets = null;
+                _fastTryGetBDataTargetPos = null;
+                _fastTryGetBDataLastEnemyPos = null;
+                _fastBDataGetOwner = null;
+                _fastGetEntityMovable = null;
                 ModLogger.Warn($"[Perf] TryCompileFastCommandDelegates failed (falling back to reflection): {ex.Message}");
             }
         }
@@ -7990,6 +8094,13 @@ namespace TABCoopMod.Core
             if (ls == null) return;
             try
             {
+                if (preferredCc == null || preferredCc.Disposed || !IsEntityAlive(preferredCc) || IsBuildingInfected(preferredCc))
+                {
+                    var healthy = GetAliveCommandCentersCached();
+                    if (healthy.Count > 0)
+                        preferredCc = healthy[0];
+                }
+
                 if (preferredCc != null && !preferredCc.Disposed)
                 {
                     _fieldLevelStateCachedCC?.SetValue(ls, preferredCc);
@@ -8327,7 +8438,10 @@ namespace TABCoopMod.Core
 
         public static DXEntity GetBDataOwner(object bData)
         {
-            if (bData == null || _methodBDataGetOwner == null) return null;
+            if (bData == null) return null;
+            var fast = _fastBDataGetOwner;
+            if (fast != null) return fast(bData);
+            if (_methodBDataGetOwner == null) return null;
             try { return _methodBDataGetOwner.Invoke(bData, null) as DXEntity; } catch { return null; }
         }
 
@@ -8359,16 +8473,146 @@ namespace TABCoopMod.Core
             catch { }
         }
 
+        private static bool TryReadNullablePointF(object instance, TryGetPointFDelegate fast, PropertyInfo prop, out PointF pos)
+        {
+            if (instance == null)
+            {
+                pos = default;
+                return false;
+            }
+            if (fast != null)
+                return fast(instance, out pos);
+            if (prop != null)
+            {
+                try
+                {
+                    PointF? val = (PointF?)prop.GetValue(instance);
+                    if (val.HasValue)
+                    {
+                        pos = val.Value;
+                        return true;
+                    }
+                }
+                catch { }
+            }
+            pos = default;
+            return false;
+        }
+
+        public static bool TryGetBDataTargetPosition(object bData, out PointF pos)
+            => TryReadNullablePointF(bData, _fastTryGetBDataTargetPos, _propBDataTargetPos, out pos);
+
         public static PointF? GetBDataTargetPosition(object bData)
         {
-            if (bData == null || _propBDataTargetPos == null) return null;
-            try { return (PointF?)_propBDataTargetPos.GetValue(bData); } catch { return null; }
+            return TryGetBDataTargetPosition(bData, out PointF pos) ? (PointF?)pos : null;
         }
 
         public static void SetBDataTargetPosition(object bData, PointF? pos)
         {
             if (bData == null || _propBDataTargetPos == null) return;
             try { _propBDataTargetPos.SetValue(bData, pos); } catch { }
+        }
+
+        public static void InvokeEntityRefreshBodyMask(DXEntity entity)
+        {
+            if (entity == null || entity.Disposed || _mEntityRefreshBodyMask == null) return;
+            if (!_mEntityRefreshBodyMask.DeclaringType.IsInstanceOfType(entity)) return;
+            try { _mEntityRefreshBodyMask.Invoke(entity, null); } catch { }
+        }
+
+        public static object GetBDataObject(DXEntity entity)
+        {
+            if (entity == null || entity.Disposed || _mGetEntityBehaviour == null) return null;
+            if (!_mGetEntityBehaviour.DeclaringType.IsInstanceOfType(entity)) return null;
+            try
+            {
+                object cbehav = _mGetEntityBehaviour.Invoke(entity, null);
+                if (cbehav == null) return null;
+                if (_propCBehavBehaviour == null)
+                    _propCBehavBehaviour = cbehav.GetType().GetProperty("Behaviour", BindingFlags.Public | BindingFlags.Instance);
+                object behav = _propCBehavBehaviour?.GetValue(cbehav);
+                if (behav == null) return null;
+                if (_propBehavData == null)
+                    _propBehavData = behav.GetType().GetProperty("Data", BindingFlags.Public | BindingFlags.Instance | BindingFlags.FlattenHierarchy);
+                return _propBehavData?.GetValue(behav);
+            }
+            catch { return null; }
+        }
+
+        public static object GetMovableObject(DXEntity entity)
+        {
+            if (entity == null || entity.Disposed) return null;
+            var fast = _fastGetEntityMovable;
+            if (fast != null) return fast(entity);
+            if (_mGetEntityMovable == null) return null;
+            if (!_mGetEntityMovable.DeclaringType.IsInstanceOfType(entity)) return null;
+            try { return _mGetEntityMovable.Invoke(entity, null); } catch { return null; }
+        }
+
+        public static object GetWatcherObject(DXEntity entity)
+        {
+            if (entity == null || entity.Disposed || _mGetEntityWatcher == null) return null;
+            if (!_mGetEntityWatcher.DeclaringType.IsInstanceOfType(entity)) return null;
+            try { return _mGetEntityWatcher.Invoke(entity, null); } catch { return null; }
+        }
+
+        public static DXEntity GetWatcherTargetEntity(object watcher)
+        {
+            if (watcher == null || _fieldWatcherTargetEntity == null) return null;
+            try { return _fieldWatcherTargetEntity.GetValue(watcher) as DXEntity; } catch { return null; }
+        }
+
+        public static void ClearWatcherTargetEntity(object watcher)
+        {
+            if (watcher == null || _fieldWatcherTargetEntity == null) return;
+            try { _fieldWatcherTargetEntity.SetValue(watcher, null); } catch { }
+        }
+
+        public static bool TryGetBDataLastEnemyPosition(object bData, out PointF pos)
+            => TryReadNullablePointF(bData, _fastTryGetBDataLastEnemyPos, _propBDataLastEnemy, out pos);
+
+        public static PointF? GetBDataLastEnemyPosition(object bData)
+        {
+            return TryGetBDataLastEnemyPosition(bData, out PointF pos) ? (PointF?)pos : null;
+        }
+
+        public static void SetBDataLastEnemyPosition(object bData, PointF? pos)
+        {
+            if (bData == null || _propBDataLastEnemy == null) return;
+            try { _propBDataLastEnemy.SetValue(bData, pos); } catch { }
+        }
+
+        public static PointF? GetMovableTargetPosition(object movable)
+        {
+            if (movable == null || _fieldMovableTargetPos == null) return null;
+            try { return (PointF?)_fieldMovableTargetPos.GetValue(movable); } catch { return null; }
+        }
+
+        public static void SetMovableTargetPosition(object movable, PointF? pos)
+        {
+            if (movable == null || _propMovableTargetPosProp == null) return;
+            try { _propMovableTargetPosProp.SetValue(movable, pos, null); } catch { }
+        }
+
+        public static HashSet<DXEntity> GetZombieEntitiesSet()
+        {
+            if (_typeZombie == null) return null;
+            try { return DXGame.Current?.EntitiesOfType(_typeZombie) as HashSet<DXEntity>; } catch { return null; }
+        }
+
+        public static void RedirectZombieToDestination(DXEntity zombie, object bData, object movable, PointF dest)
+        {
+            if (zombie == null || zombie.Disposed) return;
+            if (bData != null)
+            {
+                SetBDataLastEnemyPosition(bData, null);
+                SetBDataTargetPosition(bData, dest);
+            }
+            if (movable != null)
+            {
+                SetMovableTargetPosition(movable, dest);
+                ResetMovablePathAfterAsyncTeleport(zombie, zeroVelocity: false);
+            }
         }
 
         public static void SetEntityTeamAndRelation(DXEntity ent, ZXTeamType team, ZXRelationshipType relation)
@@ -10823,6 +11067,7 @@ namespace TABCoopMod.Core
                 cc.DeleteBodySafe();
                 cc.PhysicsDisabled = true;
                 cc.UpdateWorldGrid(add: false);
+                InvokeEntityRefreshBodyMask(cc);
 
                 object cmdComp = GetCommandableObject(cc);
                 if (cmdComp != null)
@@ -10840,6 +11085,7 @@ namespace TABCoopMod.Core
                 if (!Determinism.LockstepClock.LoadingLevel && !IsLoadingSaveLevel())
                 {
                     Patches.MultiWaveSwarmContext.InvalidateCachedSwarmPlans();
+                    Sync.FactionOwnershipTracker.RedirectZombiesAwayFromFallenCommandCenter(cc);
 
                     if (Sync.CoopSessionManager.IsMultiFactionActive && Sync.FactionContextManager.IsInitialized)
                         Sync.FactionContextManager.RecalculateAllFactions();
@@ -10876,7 +11122,9 @@ namespace TABCoopMod.Core
             try
             {
                 SetBuildingInfected(cc, false);
+                InvokeEntityRefreshBodyMask(cc);
                 InvokeStructureUpdateEnabled(cc);
+                Sync.FactionOwnershipTracker.UnregisterFallenCommandCenter(cc.ID);
                 InvalidateCommandCenterCache();
                 RebuildEnergyGridNow();
 
@@ -10983,11 +11231,13 @@ namespace TABCoopMod.Core
 
                     if (IsCommandCenter(building))
                     {
+                        Sync.FactionOwnershipTracker.UnregisterFallenCommandCenter(building.ID);
                         InvalidateCommandCenterCache();
                         Patches.MultiWaveSwarmContext.InvalidateCachedSwarmPlans();
                     }
 
                     InvokeBuildingRefreshEnergy(building, true);
+                    InvokeEntityRefreshBodyMask(building);
                     InvokeStructureUpdateEnabled(building);
                     return true;
                 }
@@ -11016,6 +11266,10 @@ namespace TABCoopMod.Core
                     else
                     {
                         SetBuildingInfected(building, true);
+                        if (IsCommandCenter(building))
+                            ApplyRepairableCommandCenterInfection(building);
+                        else
+                            InvokeEntityRefreshBodyMask(building);
                     }
 
                     if (IsCommandCenter(building))
@@ -11071,6 +11325,7 @@ namespace TABCoopMod.Core
             bool hasDestroy = false, destroyVis = false, destroyExec = false;
             bool hasRepair = false, repairVis = false, repairExec = false;
             int repairCmdId = 0;
+            string repairErr = string.Empty;
 
             IList avail = GetAvailableCommandsForEntity(entity);
             var mVis = TypeZXCommand != null && TypeZXEntity != null
@@ -11098,6 +11353,7 @@ namespace TABCoopMod.Core
                         repairVis = vis;
                         repairExec = exec;
                         repairCmdId = cid;
+                        repairErr = exec ? string.Empty : ((_fCmdErrorMsg?.GetValue(cmd) as string) ?? string.Empty);
                     }
                     cmdList.Add(new Dictionary<string, object>
                     {
@@ -11117,8 +11373,48 @@ namespace TABCoopMod.Core
             res["repairIsVisible"] = repairVis;
             res["repairCanExecute"] = repairExec;
             res["repairCommandId"] = repairCmdId;
+            res["repairError"] = repairErr;
             res["availableCount"] = cmdList.Count;
             res["commands"] = cmdList;
+            res["x"] = Math.Round(entity.Position.X, 2);
+            res["y"] = Math.Round(entity.Position.Y, 2);
+            res["bodyCategoryMask"] = (long)entity._BodyCategoryMask;
+            res["hasPeopleMask"] = (entity._BodyCategoryMask & 0x8000u) != 0u;
+            res["attackCommandCenter"] = GetUnitAttackCommandCenter(entity);
+
+            object bData = GetBDataObject(entity);
+            if (bData != null)
+            {
+                PointF? bTarget = GetBDataTargetPosition(bData);
+                if (bTarget.HasValue)
+                {
+                    res["bDataTargetX"] = Math.Round(bTarget.Value.X, 2);
+                    res["bDataTargetY"] = Math.Round(bTarget.Value.Y, 2);
+                }
+                PointF? lastEnemy = GetBDataLastEnemyPosition(bData);
+                if (lastEnemy.HasValue)
+                {
+                    res["lastEnemyX"] = Math.Round(lastEnemy.Value.X, 2);
+                    res["lastEnemyY"] = Math.Round(lastEnemy.Value.Y, 2);
+                }
+                res["bDataTargetEntityId"] = GetBDataTargetEntity(bData)?.ID ?? 0UL;
+            }
+
+            object movable = GetMovableObject(entity);
+            if (movable != null)
+            {
+                PointF? mTarget = GetMovableTargetPosition(movable);
+                if (mTarget.HasValue)
+                {
+                    res["movableTargetX"] = Math.Round(mTarget.Value.X, 2);
+                    res["movableTargetY"] = Math.Round(mTarget.Value.Y, 2);
+                }
+            }
+
+            object watcher = GetWatcherObject(entity);
+            if (watcher != null)
+                res["watcherTargetId"] = GetWatcherTargetEntity(watcher)?.ID ?? 0UL;
+
             return res;
         }
 

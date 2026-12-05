@@ -986,10 +986,54 @@ namespace TABCoopMod.Patches
                 return;
 
             DXEntity owner = GameBridge.GetBDataOwner(__0);
+            if (FactionOwnershipTracker.HasFallenCommandCenters
+                && GameBridge.TryGetBDataLastEnemyPosition(__0, out PointF lastEnemy)
+                && FactionOwnershipTracker.IsPointOnFallenCommandCenter(lastEnemy))
+            {
+                GameBridge.SetBDataLastEnemyPosition(__0, null);
+            }
+
             DXEntity targetCc = FactionOwnershipTracker.PickTargetCommandCenterForZombie(owner, splitDistantById: true);
             if (targetCc != null)
             {
                 GameBridge.SetBDataTargetPosition(__0, (PointF)targetCc.Cell);
+            }
+        }
+    }
+
+    [HarmonyPatch]
+    public static class Patch_ZXBehaviour_AttackCommandCenterCheckMultiBase
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tBeh = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXBehaviour);
+            if (tBeh == null) return null;
+
+            var fCheck = tBeh.GetField(ObfuscatedSymbols.Field_ZXBehaviour_AttackCCCheck, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            object nCheck = fCheck?.GetValue(null);
+            var dExec = nCheck != null ? AccessTools.Property(nCheck.GetType(), "OnExecute")?.GetValue(nCheck) as Delegate : null;
+            return dExec?.Method;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(object __0, ref IARes __result)
+        {
+            if (__result != IARes.Success
+                || !FactionOwnershipTracker.HasFallenCommandCenters
+                || __0 == null
+                || !CoopSessionManager.IsMultiFactionActive)
+                return;
+
+            if (!GameBridge.TryGetBDataTargetPosition(__0, out PointF curTarget)
+                || !FactionOwnershipTracker.IsPointOnFallenCommandCenter(curTarget))
+                return;
+
+            DXEntity owner = GameBridge.GetBDataOwner(__0);
+            DXEntity nextCc = FactionOwnershipTracker.PickTargetCommandCenterForZombie(owner, splitDistantById: true);
+            if (nextCc != null)
+            {
+                object movable = GameBridge.GetMovableObject(owner);
+                GameBridge.RedirectZombieToDestination(owner, __0, movable, (PointF)nextCc.Cell);
             }
         }
     }

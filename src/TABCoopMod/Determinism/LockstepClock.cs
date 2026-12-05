@@ -493,6 +493,7 @@ namespace TABCoopMod.Determinism
             ActiveUpdateEntityManager.Invalidate();
             ZombieSimulationLodManager.Invalidate();
             PrecomputedPerceptionManager.Invalidate();
+            DeterministicPathfindingPatch.InvalidateAllCachedData();
             AdaptivePhysicsStepPatch.Reset();
             ZombieMidpointCanceller.Reset();
             SyncedDynamicBodyCount = 0;
@@ -3087,6 +3088,7 @@ namespace TABCoopMod.Determinism
                                 DiagPhysStepWindowCount++;
                             }
                         }
+                        UI.AllyOverlayRenderer.PublishUnitFactionRingCandidates(game);
                         Volatile.Write(ref _lastAsyncWorkerWorkTicks, System.Diagnostics.Stopwatch.GetTimestamp() - workerStartTs);
                     }
                 }
@@ -3176,6 +3178,7 @@ namespace TABCoopMod.Determinism
         internal static double DiagAvgFrameMs { get; private set; }
         internal static double DiagAvgTickLogicMs { get; private set; }
         internal static double DiagAvgPhysicsMs { get; private set; }
+        internal static double DiagAsyncWaitMs => _diagAsyncWaitMs;
         internal static int DiagLastWantedTicks { get; private set; }
         internal static int DiagLastRanTicks { get; private set; }
         private static double _diagLastEntryMs;
@@ -3737,6 +3740,10 @@ namespace TABCoopMod.Determinism
                         DiagTickHashTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tHashStart;
                 }
 
+                if (Testing.RingBench.IsActive)
+                    Testing.RingBench.OnSimulationTick(__instance.IAIterationInt);
+                UI.AllyOverlayRenderer.PublishUnitFactionRingCandidates(__instance);
+
                 RecordCompletedTickPerf((System.Diagnostics.Stopwatch.GetTimestamp() - tSyncTickStart) * swFreqMs);
 
                 DiagTickWindowCount++;
@@ -3922,6 +3929,7 @@ namespace TABCoopMod.Determinism
             {
                 bool didChainedPhysics = _asyncPhysicsChained;
                 bool didAsyncPhysStep = _asyncPhysicsStepped;
+                bool wasDedicatedWorker = _dedicatedAsyncActive;
                 _asyncTickInFlight = false;
                 _dedicatedAsyncActive = false;
                 _asyncPhysicsChained = false;
@@ -4047,6 +4055,10 @@ namespace TABCoopMod.Determinism
                     Sync.CoopSessionManager.OnSimulationTickCompleted(__instance.IAIterationInt);
                     DiagTickHashTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tHashStart;
                 }
+                if (Testing.RingBench.IsActive)
+                    Testing.RingBench.OnSimulationTick(__instance.IAIterationInt);
+                if (!wasDedicatedWorker)
+                    UI.AllyOverlayRenderer.PublishUnitFactionRingCandidates(__instance);
                 long workerTicks = Volatile.Read(ref _lastAsyncWorkerWorkTicks);
                 Volatile.Write(ref _lastAsyncWorkerWorkTicks, 0L);
                 long mainFinalizeTicks = System.Diagnostics.Stopwatch.GetTimestamp() - mainFinalizeStartTs;
@@ -4313,6 +4325,8 @@ namespace TABCoopMod.Determinism
             {
                 _lastRealStartFrameWallTs = System.Diagnostics.Stopwatch.GetTimestamp();
                 EnsureBackgroundSessionPumpInstalled();
+                if (Testing.RingBench.IsActive)
+                    Testing.RingBench.RecordFrameWallTick();
             }
 
             int minFrameMs = Testing.TestHarnessConfig.SimMinFrameMs;
@@ -4518,6 +4532,10 @@ namespace TABCoopMod.Determinism
                         DiagTickHashTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tHashStart;
                 }
 
+                if (Testing.RingBench.IsActive)
+                    Testing.RingBench.OnSimulationTick(game.IAIterationInt);
+                UI.AllyOverlayRenderer.PublishUnitFactionRingCandidates(game);
+
                 RecordCompletedTickPerf((System.Diagnostics.Stopwatch.GetTimestamp() - tSyncTickStart) * swFreqMs);
 
                 DiagTickWindowCount++;
@@ -4620,17 +4638,36 @@ namespace TABCoopMod.Determinism
 
         private static volatile bool _inSetCamera;
         private static volatile bool _inVisualSceneUpdate;
+        private static bool _ringsUpdatedThisCameraPass;
+        private static long _setCameraStartTs;
         private static double _savedAuthGameTime;
         private static bool _hasSavedVisualGameTime;
         private static readonly List<RestoreState> _projectedRestoreList = new List<RestoreState>(2048);
 
         internal static bool InSetCamera => _inSetCamera;
 
-        internal static void BeginSetCamera() => _inSetCamera = true;
+        internal static void BeginSetCamera()
+        {
+            _inSetCamera = true;
+            _ringsUpdatedThisCameraPass = false;
+            if (Testing.RingBench.IsActive)
+                _setCameraStartTs = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+
         internal static void EndSetCamera(DXGame game)
         {
             _inSetCamera = false;
             ExitVisualSceneUpdate(game);
+            if (!_ringsUpdatedThisCameraPass && UI.AllyOverlayRenderer.RingMode == UI.UnitRingUpdateMode.Option1)
+            {
+                _ringsUpdatedThisCameraPass = true;
+                UI.AllyOverlayRenderer.OnSetCameraVisualWindow();
+            }
+            if (Testing.RingBench.IsActive && _setCameraStartTs > 0L)
+            {
+                Testing.RingBench.RecordSetCameraDuration((System.Diagnostics.Stopwatch.GetTimestamp() - _setCameraStartTs) * _swToMs);
+                _setCameraStartTs = 0L;
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -5036,6 +5073,11 @@ namespace TABCoopMod.Determinism
         internal static void ExitVisualSceneUpdate(DXGame game)
         {
             if (!_inVisualSceneUpdate) return;
+            if (!_ringsUpdatedThisCameraPass && UI.AllyOverlayRenderer.RingMode == UI.UnitRingUpdateMode.Option1)
+            {
+                _ringsUpdatedThisCameraPass = true;
+                UI.AllyOverlayRenderer.OnSetCameraVisualWindow();
+            }
             _inVisualSceneUpdate = false;
 
             if (_fastSetRawPos != null && _projectedRestoreList.Count > 0)
@@ -5075,6 +5117,32 @@ namespace TABCoopMod.Determinism
         {
             if (RenderVisualInterpolationPatch.InSetCamera)
                 RenderVisualInterpolationPatch.EnterVisualSceneUpdate(DXGame.Current);
+        }
+    }
+
+    [HarmonyPatch(typeof(DXScene), "RenderScene")]
+    public static class RingBenchSceneRenderTimingPatch
+    {
+        private static FieldInfo _fTimeScene;
+        private static FieldInfo _fTimeRenderer;
+        private static bool _fieldsResolved;
+
+        [HarmonyPostfix]
+        public static void Postfix(DXScene __instance)
+        {
+            if (!Testing.RingBench.IsActive || __instance == null) return;
+            if (!object.ReferenceEquals(__instance, DXScene.Current)) return;
+
+            if (!_fieldsResolved)
+            {
+                _fieldsResolved = true;
+                _fTimeScene = typeof(DXScene).GetField("_TimeProcessingScene", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                _fTimeRenderer = typeof(DXScene).GetField("_TimeProcessingRenderer", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            }
+
+            double sceneMs = _fTimeScene != null ? (double)_fTimeScene.GetValue(__instance) : 0.0;
+            double drawMs = _fTimeRenderer != null ? (double)_fTimeRenderer.GetValue(__instance) : 0.0;
+            Testing.RingBench.RecordSceneRenderSample(sceneMs, drawMs);
         }
     }
 
@@ -5258,23 +5326,320 @@ namespace TABCoopMod.Determinism
             public int? MaxNodes;
         }
 
-        private delegate List<Point> FindPath8Delegate(
-            int cellSize,
-            Algorithms.PathFinderFast pf,
-            Point p1,
-            Point p2,
-            uint mask,
-            bool nearPath,
-            int? maxNodes,
-            bool useCache);
+        /// <summary>
+        /// History-independent octile A* solver matching DXVision PathFinderFast geometry, costs
+        /// (100 cardinal / 141 diagonal, HeuristicFormula.Fast, non-corner-cutting), SearchLimit,
+        /// and nearPath fallback, but using a 32-bit monotonic generation counter (uint, +2 per pass)
+        /// and an immutable heap key ((F &lt;&lt; 24) | idx) so prior query count/order/residual grid
+        /// state can never wrap or affect any subsequent query.
+        /// </summary>
+        private sealed class DeterministicAStarSolver
+        {
+            private struct NodeState
+            {
+                public int F;
+                public int G;
+                public ushort PX;
+                public ushort PY;
+                public uint Gen;
+            }
+
+            private uint[,] _boundGrid;
+            private NodeState[] _nodes;
+            private ulong[] _heap;
+            private int _heapCount;
+            private uint _genCounter;
+            private readonly List<Point> _traceScratch = new List<Point>(128);
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private void PushHeap(ulong val)
+            {
+                if (_heapCount == _heap.Length)
+                    Array.Resize(ref _heap, _heap.Length * 2);
+                int i = _heapCount++;
+                while (i > 0)
+                {
+                    int p = (i - 1) >> 1;
+                    if (_heap[p] <= val) break;
+                    _heap[i] = _heap[p];
+                    i = p;
+                }
+                _heap[i] = val;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private ulong PopHeap()
+            {
+                ulong top = _heap[0];
+                int n = --_heapCount;
+                if (n > 0)
+                {
+                    ulong last = _heap[n];
+                    int i = 0;
+                    int half = n >> 1;
+                    while (i < half)
+                    {
+                        int child = (i << 1) + 1;
+                        int right = child + 1;
+                        if (right < n && _heap[right] < _heap[child])
+                            child = right;
+                        if (last <= _heap[child]) break;
+                        _heap[i] = _heap[child];
+                        i = child;
+                    }
+                    _heap[i] = last;
+                }
+                return top;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private void EnsureBuffers(uint[,] grid, int gw, int total)
+            {
+                if (_nodes == null || _nodes.Length < total)
+                {
+                    _nodes = new NodeState[total];
+                    _boundGrid = grid;
+                    _genCounter = 0u;
+                }
+                else if (!ReferenceEquals(_boundGrid, grid))
+                {
+                    Array.Clear(_nodes, 0, total);
+                    _boundGrid = grid;
+                    _genCounter = 0u;
+                }
+                else if (_genCounter >= 0xFFFFFFFCu)
+                {
+                    Array.Clear(_nodes, 0, total);
+                    _genCounter = 0u;
+                }
+
+                if (_heap == null)
+                    _heap = new ulong[Math.Max(1024, gw * 4)];
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private void RelaxNeighbor(
+                int nx, int ny, int nIdx,
+                int lx, int ly,
+                int newG, int endX, int endY,
+                uint openGen, uint closeGen,
+                ref int hBestDestiny, ref Point bestDestiny, ref bool bestUpdated)
+            {
+                NodeState st = _nodes[nIdx];
+                if ((st.Gen == openGen || st.Gen == closeGen) && st.G <= newG)
+                    return;
+
+                int dx = nx >= endX ? (nx - endX) : (endX - nx);
+                int dy = ny >= endY ? (ny - endY) : (endY - ny);
+                int h = dx > dy ? (dx + (dy >> 1)) : (dy + (dx >> 1));
+                int f = newG + h;
+
+                _nodes[nIdx].PX = (ushort)lx;
+                _nodes[nIdx].PY = (ushort)ly;
+                _nodes[nIdx].G = newG;
+                _nodes[nIdx].F = f;
+                _nodes[nIdx].Gen = openGen;
+
+                if (h < hBestDestiny)
+                {
+                    hBestDestiny = h;
+                    bestDestiny = new Point(lx, ly);
+                    bestUpdated = true;
+                }
+
+                PushHeap(((ulong)(uint)f << 24) | (uint)nIdx);
+            }
+
+            private bool RunSinglePass(
+                uint[,] grid,
+                int gw,
+                int gh,
+                int total,
+                Point start,
+                Point end,
+                uint mask,
+                int searchLimit,
+                out Point bestDestiny,
+                out bool bestUpdated)
+            {
+                if (_genCounter >= 0xFFFFFFFCu)
+                {
+                    Array.Clear(_nodes, 0, total);
+                    _genCounter = 0u;
+                }
+                _genCounter += 2u;
+                uint openGen = _genCounter - 1u;
+                uint closeGen = _genCounter;
+
+                bestDestiny = end;
+                int hBestDestiny = int.MaxValue;
+                bestUpdated = false;
+
+                int startIdx = start.Y * gw + start.X;
+                int endIdx = end.Y * gw + end.X;
+                _nodes[startIdx] = new NodeState
+                {
+                    F = 0,
+                    G = 0,
+                    PX = (ushort)start.X,
+                    PY = (ushort)start.Y,
+                    Gen = openGen
+                };
+                _heapCount = 0;
+                PushHeap((uint)startIdx);
+
+                int closedCount = 0;
+                int endX = end.X;
+                int endY = end.Y;
+
+                while (_heapCount > 0)
+                {
+                    ulong top = PopHeap();
+                    int loc = (int)(top & 0xFFFFFFUL);
+                    if (_nodes[loc].Gen == closeGen)
+                        continue;
+
+                    if (loc == endIdx)
+                    {
+                        _nodes[loc].Gen = closeGen;
+                        return true;
+                    }
+
+                    if (closedCount > searchLimit)
+                        return false;
+
+                    int ly = loc / gw;
+                    int lx = loc - ly * gw;
+                    int curG = _nodes[loc].G;
+                    int orthoG = curG + 100;
+                    int diagG = curG + 141;
+
+                    bool openNegY = ly > 0 && (grid[lx, ly - 1] & mask) == 0u;
+                    bool openPosX = lx + 1 < gw && (grid[lx + 1, ly] & mask) == 0u;
+                    bool openPosY = ly + 1 < gh && (grid[lx, ly + 1] & mask) == 0u;
+                    bool openNegX = lx > 0 && (grid[lx - 1, ly] & mask) == 0u;
+
+                    if (openNegY)
+                        RelaxNeighbor(lx, ly - 1, loc - gw, lx, ly, orthoG, endX, endY, openGen, closeGen, ref hBestDestiny, ref bestDestiny, ref bestUpdated);
+                    if (openPosX)
+                        RelaxNeighbor(lx + 1, ly, loc + 1, lx, ly, orthoG, endX, endY, openGen, closeGen, ref hBestDestiny, ref bestDestiny, ref bestUpdated);
+                    if (openPosY)
+                        RelaxNeighbor(lx, ly + 1, loc + gw, lx, ly, orthoG, endX, endY, openGen, closeGen, ref hBestDestiny, ref bestDestiny, ref bestUpdated);
+                    if (openNegX)
+                        RelaxNeighbor(lx - 1, ly, loc - 1, lx, ly, orthoG, endX, endY, openGen, closeGen, ref hBestDestiny, ref bestDestiny, ref bestUpdated);
+
+                    if (openPosX && openNegY && (grid[lx + 1, ly - 1] & mask) == 0u)
+                        RelaxNeighbor(lx + 1, ly - 1, loc - gw + 1, lx, ly, diagG, endX, endY, openGen, closeGen, ref hBestDestiny, ref bestDestiny, ref bestUpdated);
+                    if (openPosX && openPosY && (grid[lx + 1, ly + 1] & mask) == 0u)
+                        RelaxNeighbor(lx + 1, ly + 1, loc + gw + 1, lx, ly, diagG, endX, endY, openGen, closeGen, ref hBestDestiny, ref bestDestiny, ref bestUpdated);
+                    if (openNegX && openPosY && (grid[lx - 1, ly + 1] & mask) == 0u)
+                        RelaxNeighbor(lx - 1, ly + 1, loc + gw - 1, lx, ly, diagG, endX, endY, openGen, closeGen, ref hBestDestiny, ref bestDestiny, ref bestUpdated);
+                    if (openNegX && openNegY && (grid[lx - 1, ly - 1] & mask) == 0u)
+                        RelaxNeighbor(lx - 1, ly - 1, loc - gw - 1, lx, ly, diagG, endX, endY, openGen, closeGen, ref hBestDestiny, ref bestDestiny, ref bestUpdated);
+
+                    closedCount++;
+                    _nodes[loc].Gen = closeGen;
+                }
+
+                return false;
+            }
+
+            public List<Point> SolveSimplified(
+                uint[,] grid,
+                Point start,
+                Point end,
+                uint mask,
+                bool nearPath,
+                int? maxNodes)
+            {
+                if (grid == null) return null;
+                int gw = grid.GetLength(0);
+                int gh = grid.GetLength(1);
+                if (gw <= 0 || gh <= 0 || gw > 65535 || gh > 65535) return null;
+                if ((uint)start.X >= (uint)gw || (uint)start.Y >= (uint)gh ||
+                    (uint)end.X >= (uint)gw || (uint)end.Y >= (uint)gh)
+                    return null;
+
+                int total = gw * gh;
+                if (total <= 0 || total > 0xFFFFFF) return null;
+
+                if (start.X == end.X && start.Y == end.Y)
+                    return new List<Point>(1) { end };
+
+                if (!nearPath && (grid[end.X, end.Y] & mask) != 0u)
+                    return null;
+
+                EnsureBuffers(grid, gw, total);
+                int searchLimit = maxNodes ?? DXWorldGrid.DefaultSearchLimit;
+
+                Point resolvedEnd = end;
+                bool found = RunSinglePass(grid, gw, gh, total, start, end, mask, searchLimit, out Point bestDestiny, out bool bestUpdated);
+                if (!found)
+                {
+                    if (!nearPath || !bestUpdated)
+                        return null;
+                    resolvedEnd = bestDestiny;
+                    if (start.X == resolvedEnd.X && start.Y == resolvedEnd.Y)
+                        return new List<Point>(1) { resolvedEnd };
+                    found = RunSinglePass(grid, gw, gh, total, start, resolvedEnd, mask, searchLimit, out _, out _);
+                    if (!found)
+                        return null;
+                }
+
+                _traceScratch.Clear();
+                int cx = resolvedEnd.X;
+                int cy = resolvedEnd.Y;
+                int curIdx = cy * gw + cx;
+                int guard = total + 1;
+                while (guard-- > 0)
+                {
+                    NodeState st = _nodes[curIdx];
+                    _traceScratch.Add(new Point(cx, cy));
+                    if (cx == st.PX && cy == st.PY)
+                        break;
+                    cx = st.PX;
+                    cy = st.PY;
+                    curIdx = cy * gw + cx;
+                }
+
+                int count = _traceScratch.Count;
+                if (count == 0)
+                    return null;
+
+                var path = new List<Point>(count);
+                if (count == 1)
+                {
+                    path.Add(_traceScratch[0]);
+                }
+                else
+                {
+                    Point prev = _traceScratch[count - 1];
+                    Point cur = _traceScratch[count - 2];
+                    for (int i = count - 2; i >= 0; i--)
+                    {
+                        if (i == 0)
+                        {
+                            path.Add(_traceScratch[0]);
+                            break;
+                        }
+                        Point next = cur;
+                        cur = _traceScratch[i - 1];
+                        if (cur.X - next.X != next.X - prev.X || cur.Y - next.Y != next.Y - prev.Y)
+                            path.Add(_traceScratch[i]);
+                        prev = next;
+                    }
+                }
+
+                if (path.Count > 0 && path[path.Count - 1] != resolvedEnd)
+                    path.Add(resolvedEnd);
+
+                return path;
+            }
+        }
 
         private static FieldInfo _movableRequestField;
-        private static Func<Dictionary<int, Algorithms.PathFinderFast[]>> _fastGetPathFinders;
         private static Func<Dictionary<int, uint[,]>> _fastGetGrids;
-        private static FindPath8Delegate _fastFindPath8;
-        private static bool _findPath8Resolved;
-        private static readonly bool _pathFreshPf =
-            !string.Equals(Environment.GetEnvironmentVariable("TABCOOP_PATH_FRESH_PF"), "0", StringComparison.Ordinal);
+        private static bool _gridsAccessorResolved;
         private static bool _pathFinInit;
         private static System.IO.StreamWriter _pathFinWriter;
         private static readonly object _pathFinLock = new object();
@@ -5284,9 +5649,24 @@ namespace TABCoopMod.Determinism
             new Dictionary<PathCacheKey, List<Point>>(512);
         private const int MaxExactPathCacheEntries = 32768;
 
+        private static int _cachedCosmeticGridVersion = -1;
+        private static readonly Dictionary<PathCacheKey, List<Point>> _localCosmeticPathCache =
+            new Dictionary<PathCacheKey, List<Point>>(128);
+        private const int MaxLocalCosmeticCacheEntries = 2048;
+
+        private static int _globalSolverEpoch;
+        [ThreadStatic]
+        private static DeterministicAStarSolver[] _tsSyncSolvers;
+        [ThreadStatic]
+        private static int _tsSyncSolverEpoch;
+        [ThreadStatic]
+        private static DeterministicAStarSolver _tsCosmeticSolver;
+        [ThreadStatic]
+        private static int _tsCosmeticSolverEpoch;
+
         private static readonly object _prewarmPfLock = new object();
         private static readonly Dictionary<int, uint[,]> _cachedGridRefs = new Dictionary<int, uint[,]>(4);
-        private static readonly Dictionary<int, Algorithms.PathFinderFast[]> _parallelPfs = new Dictionary<int, Algorithms.PathFinderFast[]>(4);
+        private static readonly Dictionary<int, DeterministicAStarSolver[]> _parallelSolvers = new Dictionary<int, DeterministicAStarSolver[]>(4);
 
         private struct CompCacheKey : IEquatable<CompCacheKey>
         {
@@ -5955,46 +6335,13 @@ namespace TABCoopMod.Determinism
             return false;
         }
 
-        private static void EnsureFindPath8Bound()
+        private static void EnsureGridAccessorBound()
         {
-            if (_findPath8Resolved) return;
-            _findPath8Resolved = true;
+            if (_gridsAccessorResolved) return;
+            _gridsAccessorResolved = true;
             try
             {
-                var fPathFinders = AccessTools.Field(typeof(DXWorldGrid), "PathFinders");
                 var fGrids = AccessTools.Field(typeof(DXWorldGrid), "Grids");
-                var mFindPath8 = AccessTools.Method(
-                    typeof(DXWorldGrid),
-                    "FindPath",
-                    new[]
-                    {
-                        typeof(int),
-                        typeof(Algorithms.PathFinderFast),
-                        typeof(Point),
-                        typeof(Point),
-                        typeof(uint),
-                        typeof(bool),
-                        typeof(int?),
-                        typeof(bool)
-                    });
-
-                if (fPathFinders != null && mFindPath8 != null)
-                {
-                    var dmDict = new System.Reflection.Emit.DynamicMethod(
-                        "TABCoop_GetDXWorldGridPathFinders",
-                        typeof(Dictionary<int, Algorithms.PathFinderFast[]>),
-                        Type.EmptyTypes,
-                        typeof(DeterministicPathfindingPatch).Module,
-                        skipVisibility: true);
-                    var il = dmDict.GetILGenerator();
-                    il.Emit(System.Reflection.Emit.OpCodes.Ldsfld, fPathFinders);
-                    il.Emit(System.Reflection.Emit.OpCodes.Ret);
-                    _fastGetPathFinders = (Func<Dictionary<int, Algorithms.PathFinderFast[]>>)dmDict.CreateDelegate(
-                        typeof(Func<Dictionary<int, Algorithms.PathFinderFast[]>>));
-
-                    _fastFindPath8 = (FindPath8Delegate)Delegate.CreateDelegate(typeof(FindPath8Delegate), mFindPath8);
-                }
-
                 if (fGrids != null)
                 {
                     var dmGrids = new System.Reflection.Emit.DynamicMethod(
@@ -6012,65 +6359,78 @@ namespace TABCoopMod.Determinism
             }
             catch (Exception ex)
             {
-                _fastGetPathFinders = null;
                 _fastGetGrids = null;
-                _fastFindPath8 = null;
-                ModLogger.Warn($"[Pathfinding] Failed to bind 8-arg FindPath (falling back to 6-arg): {ex.Message}");
+                ModLogger.Warn($"[Pathfinding] Failed to bind DXWorldGrid.Grids accessor: {ex.Message}");
             }
         }
 
-        private static List<Point> SolveSimplifiedPathPure(
-            Algorithms.PathFinderFast pf,
+        private static List<Point> SolveSyncAStar(
+            int cellSize,
+            uint[,] grid,
             Point p1,
             Point p2,
             uint mask,
             bool nearPath,
             int? maxNodes)
         {
-            int searchLimit = pf.SearchLimit;
-            if (maxNodes.HasValue)
-                pf.SearchLimit = maxNodes.Value;
-            List<Algorithms.PathFinderNode> nodes = pf.FindPath(p1, p2, mask, nearPath);
-            pf.SearchLimit = searchLimit;
+            int curEpoch = System.Threading.Volatile.Read(ref _globalSolverEpoch);
+            if (_tsSyncSolvers == null || _tsSyncSolverEpoch != curEpoch)
+            {
+                _tsSyncSolvers = new DeterministicAStarSolver[4];
+                _tsSyncSolverEpoch = curEpoch;
+            }
+            int idx = (cellSize >= 1 && cellSize <= 3) ? cellSize : 0;
+            var solver = _tsSyncSolvers[idx];
+            if (solver == null)
+            {
+                solver = new DeterministicAStarSolver();
+                _tsSyncSolvers[idx] = solver;
+            }
+            return solver.SolveSimplified(grid, p1, p2, mask, nearPath, maxNodes);
+        }
 
-            if (nodes == null || nodes.Count == 0)
+        private static List<Point> SolveCosmeticLocalPath(
+            int safeCellSize,
+            Point p1,
+            Point p2,
+            uint mask,
+            bool nearPath,
+            int maxNodes,
+            Dictionary<int, uint[,]> grids,
+            int curVer)
+        {
+            if (_cachedCosmeticGridVersion != curVer || _localCosmeticPathCache.Count >= MaxLocalCosmeticCacheEntries)
+            {
+                _localCosmeticPathCache.Clear();
+                _cachedCosmeticGridVersion = curVer;
+            }
+
+            var localKey = new PathCacheKey
+            {
+                CellSize = safeCellSize,
+                X1 = p1.X, Y1 = p1.Y,
+                X2 = p2.X, Y2 = p2.Y,
+                Mask = mask,
+                NearPath = nearPath,
+                MaxNodes = maxNodes
+            };
+
+            if (_localCosmeticPathCache.TryGetValue(localKey, out List<Point> cached))
+                return cached != null ? new List<Point>(cached) : null;
+
+            if (grids == null || !grids.TryGetValue(safeCellSize, out uint[,] localGrid) || localGrid == null)
                 return null;
 
-            if (nodes[0].X != p2.X || nodes[0].Y != p2.Y)
+            int curEpoch = System.Threading.Volatile.Read(ref _globalSolverEpoch);
+            if (_tsCosmeticSolver == null || _tsCosmeticSolverEpoch != curEpoch)
             {
-                p2.X = nodes[0].X;
-                p2.Y = nodes[0].Y;
+                _tsCosmeticSolver = new DeterministicAStarSolver();
+                _tsCosmeticSolverEpoch = curEpoch;
             }
 
-            var path = new List<Point>(nodes.Count);
-            if (nodes.Count == 1)
-            {
-                path.Add(new Point(nodes[0].X, nodes[0].Y));
-            }
-            else
-            {
-                Point prev = new Point(nodes[nodes.Count - 1].X, nodes[nodes.Count - 1].Y);
-                Point cur = new Point(nodes[nodes.Count - 2].X, nodes[nodes.Count - 2].Y);
-                for (int i = nodes.Count - 2; i >= 0; i--)
-                {
-                    if (i == 0)
-                    {
-                        path.Add(new Point(nodes[i].X, nodes[i].Y));
-                        break;
-                    }
-                    Point next = cur;
-                    cur.X = nodes[i - 1].X;
-                    cur.Y = nodes[i - 1].Y;
-                    if (cur.X - next.X != next.X - prev.X || cur.Y - next.Y != next.Y - prev.Y)
-                        path.Add(new Point(nodes[i].X, nodes[i].Y));
-                    prev = next;
-                }
-            }
-
-            if (path.Count > 0 && path[path.Count - 1] != p2)
-                path.Add(p2);
-
-            return path;
+            List<Point> solved = _tsCosmeticSolver.SolveSimplified(localGrid, p1, p2, mask, nearPath, maxNodes);
+            _localCosmeticPathCache[localKey] = solved != null ? new List<Point>(solved) : null;
+            return solved;
         }
 
         private static Point TryClusterOrigin(int safeCellSize, Point p1, Point p2, uint mask, Dictionary<int, uint[,]> grids)
@@ -6132,7 +6492,7 @@ namespace TABCoopMod.Determinism
             int workers = Testing.TestHarnessConfig.ParallelWorkers;
             if (workers < 1) workers = 1;
 
-            EnsureFindPath8Bound();
+            EnsureGridAccessorBound();
             var grids = _fastGetGrids?.Invoke();
             if (grids == null) return;
 
@@ -6175,29 +6535,29 @@ namespace TABCoopMod.Determinism
                 return;
 
             int activeWorkers = Math.Min(workers, toCompute.Count);
-            var pfByCellSize = new Dictionary<int, Algorithms.PathFinderFast[]>(3);
+            var solversByCellSize = new Dictionary<int, DeterministicAStarSolver[]>(3);
 
             lock (_prewarmPfLock)
             {
                 for (int i = 0; i < toCompute.Count; i++)
                 {
                     int cs = toCompute[i].CellSize;
-                    if (pfByCellSize.ContainsKey(cs)) continue;
+                    if (solversByCellSize.ContainsKey(cs)) continue;
                     if (!grids.TryGetValue(cs, out uint[,] grid) || grid == null) continue;
 
                     if (!_cachedGridRefs.TryGetValue(cs, out var cachedGrid)
                         || !ReferenceEquals(cachedGrid, grid)
-                        || !_parallelPfs.TryGetValue(cs, out var pfArr)
-                        || pfArr == null
-                        || pfArr.Length < activeWorkers)
+                        || !_parallelSolvers.TryGetValue(cs, out var solverArr)
+                        || solverArr == null
+                        || solverArr.Length < activeWorkers)
                     {
-                        pfArr = new Algorithms.PathFinderFast[activeWorkers];
+                        solverArr = new DeterministicAStarSolver[activeWorkers];
                         for (int w = 0; w < activeWorkers; w++)
-                            pfArr[w] = DXWorldGrid.CreatePathFinder(grid);
+                            solverArr[w] = new DeterministicAStarSolver();
                         _cachedGridRefs[cs] = grid;
-                        _parallelPfs[cs] = pfArr;
+                        _parallelSolvers[cs] = solverArr;
                     }
-                    pfByCellSize[cs] = pfArr;
+                    solversByCellSize[cs] = solverArr;
                 }
             }
 
@@ -6252,7 +6612,6 @@ namespace TABCoopMod.Determinism
             }
             long flowMs = flowSw.ElapsedMilliseconds;
 
-            var compByKey = new Dictionary<CompCacheKey, CompMapEntry>(4);
             int flowHits = 0;
             int fallbackCount = 0;
 
@@ -6279,17 +6638,15 @@ namespace TABCoopMod.Determinism
                         continue;
                     }
 
-                    if (!pfByCellSize.TryGetValue(k.CellSize, out var pfArr)) continue;
-                    var pf = pfArr[w];
+                    if (g == null || !solversByCellSize.TryGetValue(k.CellSize, out var solverArr)) continue;
+                    var solver = solverArr[w];
                     int? maxNodesOpt = k.MaxNodes >= 0 ? k.MaxNodes : (int?)null;
-                    CompMapEntry comp = null;
-                    if (g != null)
-                        comp = GetOrBuildComponentMap(k.CellSize, k.Mask, g, curVer);
+                    CompMapEntry comp = GetOrBuildComponentMap(k.CellSize, k.Mask, g, curVer);
 
                     if (TryResolveTargetWithComp(comp, g, k.Mask, p1, p2, true, out Point resEnd, out bool resNear))
                         results[i] = null;
                     else
-                        results[i] = SolveSimplifiedPathPure(pf, p1, resEnd, k.Mask, resNear, maxNodesOpt);
+                        results[i] = solver.SolveSimplified(g, p1, resEnd, k.Mask, resNear, maxNodesOpt);
                     localFallback++;
                 }
                 System.Threading.Interlocked.Add(ref flowHits, localFlowHits);
@@ -6315,12 +6672,88 @@ namespace TABCoopMod.Determinism
             System.Threading.Interlocked.Increment(ref _gridMutationVersion);
         }
 
+        internal static void InvalidateAllCachedData()
+        {
+            System.Threading.Interlocked.Increment(ref _gridMutationVersion);
+            System.Threading.Interlocked.Increment(ref _globalSolverEpoch);
+            _exactPathCache.Clear();
+            _localCosmeticPathCache.Clear();
+            _cachedGridVersion = -1;
+            _cachedCosmeticGridVersion = -1;
+            lock (_flowCacheLock)
+            {
+                _flowCache.Clear();
+                _targetQueryCounts.Clear();
+                _cachedFlowVersion = -1;
+            }
+            lock (_compCacheLock)
+            {
+                _compCache.Clear();
+                _cachedCompVersion = -1;
+            }
+            lock (_prewarmPfLock)
+            {
+                _cachedGridRefs.Clear();
+                _parallelSolvers.Clear();
+            }
+        }
+
         [HarmonyPatch(nameof(DXWorldGrid.SetCell), new[] { typeof(int), typeof(int), typeof(uint), typeof(bool) })]
         [HarmonyPostfix]
         public static void SetCell_Postfix()
         {
             if (LockstepClock.IsDeterministicModeActive)
                 System.Threading.Interlocked.Increment(ref _gridMutationVersion);
+        }
+
+        [HarmonyPatch(nameof(DXWorldGrid.FindPath), new[] { typeof(int), typeof(Point), typeof(Point), typeof(uint), typeof(bool), typeof(int?) })]
+        [HarmonyPrefix]
+        public static bool FindPath6_Prefix(
+            int cellSize,
+            Point p1,
+            Point p2,
+            uint mask,
+            bool nearPath,
+            int? maxNodes,
+            ref List<Point> __result)
+        {
+            if (!LockstepClock.IsDeterministicModeActive)
+                return true;
+
+            EnsureGridAccessorBound();
+            var grids = _fastGetGrids?.Invoke();
+            if (grids == null || !grids.TryGetValue(cellSize, out uint[,] grid) || grid == null)
+                return true;
+
+            __result = SolveSyncAStar(cellSize, grid, p1, p2, mask, nearPath, maxNodes);
+            DXWorldGrid.NPathsComputed++;
+            return false;
+        }
+
+        [HarmonyPatch(nameof(DXWorldGrid.FindPath), new[] { typeof(int), typeof(Algorithms.PathFinderFast), typeof(Point), typeof(Point), typeof(uint), typeof(bool), typeof(int?), typeof(bool) })]
+        [HarmonyPrefix]
+        public static bool FindPath8_Prefix(
+            int cellSize,
+            Algorithms.PathFinderFast pf,
+            Point p1,
+            Point p2,
+            uint mask,
+            bool nearPath,
+            int? maxNodes,
+            bool useCache,
+            ref List<Point> __result)
+        {
+            if (!LockstepClock.IsDeterministicModeActive)
+                return true;
+
+            EnsureGridAccessorBound();
+            var grids = _fastGetGrids?.Invoke();
+            if (grids == null || !grids.TryGetValue(cellSize, out uint[,] grid) || grid == null)
+                return true;
+
+            __result = SolveSyncAStar(cellSize, grid, p1, p2, mask, nearPath, maxNodes);
+            DXWorldGrid.NPathsComputed++;
+            return false;
         }
 
         [HarmonyPatch(nameof(DXWorldGrid.FindPathConcurrent))]
@@ -6465,8 +6898,19 @@ namespace TABCoopMod.Determinism
                     pfr = null;
                     return;
                 }
-                if (!maxNodes.HasValue || maxNodes.Value > 256)
-                    maxNodes = 256;
+
+                int cosmeticMax = (!maxNodes.HasValue || maxNodes.Value > 256) ? 256 : maxNodes.Value;
+                req.Status = DXWorldGrid.PathFindingRequest.TStatus.Computing;
+                EnsureGridAccessorBound();
+                var cosmeticGrids = _fastGetGrids?.Invoke();
+                int cosmeticVer = System.Threading.Volatile.Read(ref _gridMutationVersion);
+                req.Path = SolveCosmeticLocalPath(safeCellSize, p1, p2, mask, nearPath, cosmeticMax, cosmeticGrids, cosmeticVer);
+                req.Status = DXWorldGrid.PathFindingRequest.TStatus.Computed;
+                onPathFound?.Invoke(req);
+                req.Status = DXWorldGrid.PathFindingRequest.TStatus.Finished;
+                if (req.Path == null)
+                    pfr = null;
+                return;
             }
 
             req.Status = DXWorldGrid.PathFindingRequest.TStatus.Computing;
@@ -6477,7 +6921,7 @@ namespace TABCoopMod.Determinism
                 _cachedGridVersion = curVer;
             }
 
-            EnsureFindPath8Bound();
+            EnsureGridAccessorBound();
             var grids = _fastGetGrids?.Invoke();
             Point clusteredP1 = TryClusterOrigin(safeCellSize, p1, p2, mask, grids);
 
@@ -6504,7 +6948,7 @@ namespace TABCoopMod.Determinism
             {
                 List<Point> solved = null;
                 uint[,] grid = null;
-                bool hasGrid = !isCosmeticLocal && grids != null && grids.TryGetValue(safeCellSize, out grid) && grid != null;
+                bool hasGrid = grids != null && grids.TryGetValue(safeCellSize, out grid) && grid != null;
                 if (hasGrid && (uint)p2.X < (uint)grid.GetLength(0) && (uint)p2.Y < (uint)grid.GetLength(1))
                 {
                     bool p2Blocked = (grid[p2.X, p2.Y] & mask) != 0u;
@@ -6567,29 +7011,13 @@ namespace TABCoopMod.Determinism
                     {
                         solved = null;
                     }
+                    else if (grid != null)
+                    {
+                        solved = SolveSyncAStar(safeCellSize, grid, clusteredP1, queryEnd, mask, queryNear, maxNodes);
+                    }
                     else
                     {
-                        var pfDict = _fastGetPathFinders?.Invoke();
-                        Algorithms.PathFinderFast pfUse = null;
-                        if (_pathFreshPf && grids != null && grids.TryGetValue(safeCellSize, out var pfGrid) && pfGrid != null)
-                        {
-                            // Fresh pathfinder instance per query => result depends only on grid+query,
-                            // not on the byte-vs-int search-id state left by prior queries (which differs
-                            // between peers whenever their per-tick query count/order differs under LOD/frame).
-                            try { pfUse = DXWorldGrid.CreatePathFinder(pfGrid); } catch { pfUse = null; }
-                        }
-                        if (pfUse == null && pfDict != null && pfDict.TryGetValue(safeCellSize, out var pfArr) && pfArr != null && pfArr.Length > 0)
-                            pfUse = pfArr[0];
-                        if (_fastFindPath8 != null && pfUse != null)
-                        {
-                            // Use the 8-arg internal DXWorldGrid.FindPath overload so maxNodes (pf.SearchLimit)
-                            // is honored instead of silently dropped by the 6-arg overload.
-                            solved = _fastFindPath8(safeCellSize, pfUse, clusteredP1, queryEnd, mask, queryNear, maxNodes, false);
-                        }
-                        else
-                        {
-                            solved = DXWorldGrid.FindPath(safeCellSize, clusteredP1, queryEnd, mask, queryNear, maxNodes);
-                        }
+                        solved = DXWorldGrid.FindPath(safeCellSize, clusteredP1, queryEnd, mask, queryNear, maxNodes);
                     }
                 }
                 _exactPathCache[key] = solved != null ? new List<Point>(solved) : null;
@@ -9281,6 +9709,28 @@ namespace TABCoopMod.Determinism
         [HarmonyPostfix]
         public static void Postfix(DXEntity __instance)
         {
+            if (__instance != null && !__instance.Disposed
+                && GameBridge.IsCommandCenter(__instance) && GameBridge.IsBuildingInfected(__instance))
+            {
+                // Keep infected CommandCenters selectable/repairable while removing HasPeople (0x8000u)
+                // so ZombieWatcherCoarseGrid, PrecomputedPerceptionManager, and CEntityWatcher stop attracting zombies.
+                const uint HasPeopleMask = 0x8000u;
+                __instance._BodyCategoryMask &= ~HasPeopleMask;
+                var body = __instance.Body;
+                if (body != null && body.Handle != IntPtr.Zero)
+                {
+                    DXEntity targetEnt = __instance;
+                    DXPhysicWorld.Invoke(() =>
+                    {
+                        if (targetEnt != null && !targetEnt.Disposed
+                            && GameBridge.IsBuildingInfected(targetEnt)
+                            && targetEnt.Body != null && targetEnt.Body.Handle != IntPtr.Zero)
+                        {
+                            targetEnt.Body.CategoryMask &= ~HasPeopleMask;
+                        }
+                    });
+                }
+            }
             if (LockstepClock.IsDeterministicModeActive)
             {
                 ZombieWatcherCoarseGrid.OnEntityBodyMaskRefreshed(__instance);
