@@ -965,7 +965,9 @@ namespace TABCoopMod.Sync
             bool lateJoinCompleted = _lateJoinInProgress;
             byte lateJoinPeerId = _lateJoinPeerId;
             bool isSwarmDeploy = GameBridge.IsCampaignSwarmDeploymentMode();
-            bool startPaused = forcedStartPaused ?? ((lateJoinCompleted && _lateJoinWasAlreadyPaused) || isSwarmDeploy);
+            bool armedStartPaused = _armStartPausedForNewGame;
+            _armStartPausedForNewGame = false;
+            bool startPaused = forcedStartPaused ?? (armedStartPaused || (lateJoinCompleted && _lateJoinWasAlreadyPaused) || isSwarmDeploy);
             _lateJoinInProgress = false;
             _lateJoinPeerId = 0;
             _lateJoinForcedPause = false;
@@ -1094,6 +1096,8 @@ namespace TABCoopMod.Sync
                     _localCmdSentTs[cmd.TraceId] = Stopwatch.GetTimestamp();
                 }
             }
+            if (cmd != null)
+                TABCoopMod.Testing.CommandReplayService.Record(cmd);
 
             if (Transport.IsHost)
             {
@@ -1210,6 +1214,13 @@ namespace TABCoopMod.Sync
         /// Call once both peers are inside the same synced level. Installs the turn-input gate and
         /// lets the simulation run the first InputDelayTicks immediately while broadcasts catch up.
         /// </summary>
+        public static void ArmStartPausedForNewGame()
+        {
+            _armStartPausedForNewGame = true;
+            LockstepClock.SetSessionPause(true);
+            ModLogger.Info("[CoopSessionManager] Armed start-paused: simulation frozen before first tick.");
+        }
+
         public static void EnterSyncedLevel(bool startPaused = false)
         {
             if (!IsSessionActive) return;
@@ -1272,6 +1283,29 @@ namespace TABCoopMod.Sync
             LockstepClock.SetSessionPause(startPaused);
             LockstepClock.ResetHostTickPacing();
             AdaptivePhysicsStepPatch.Reset();
+            try
+            {
+                if (Transport != null && Transport.IsHost)
+                {
+                    string explicitPath = TABCoopMod.Testing.TestHarnessConfig.AutoRecordPath;
+                    bool want = !string.IsNullOrWhiteSpace(explicitPath)
+                        || TABCoopMod.Testing.TestHarnessConfig.RecordByDefault;
+                    if (want && !TABCoopMod.Testing.CommandReplayService.IsRecording)
+                    {
+                        string path = !string.IsNullOrWhiteSpace(explicitPath)
+                            ? explicitPath
+                            : TABCoopMod.Testing.CommandReplayService.BuildDefaultRecordPath("host");
+                        TABCoopMod.Testing.CommandReplayService.StartRecording(path);
+                        string fn = System.IO.Path.GetFileName(path);
+                        GameBridge.ShowTopBanner($"● REC 录制已开始 [HOST，含客机操作]：{fn}  (tick {cur})", Color.Lime, 9000);
+                        ModLogger.Info($"[Replay] auto-record started at tick {cur} (role=host, path={path}).");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[Replay] auto-record start failed: {ex.Message}");
+            }
             if (DXGame.Current != null)
             {
                 DXGame.Current.Paused = startPaused;

@@ -1336,6 +1336,7 @@ namespace TABCoopMod.Sync
         private const byte SessionStartProtoFlag_Phys1Bypass = 1 << 5;
         private const byte SessionStartProtoFlag_DisableResumeCountdown = 1 << 6;
         private static bool _useCompactWireProtocol;
+        private static bool _armStartPausedForNewGame;
         public static bool SyncedAdaptivePhysicsIterations { get; private set; }
         public static bool SyncedZombieDormancy { get; private set; } = true;
         public static bool SyncedBehaviourLod { get; private set; } = true;

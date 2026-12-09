@@ -427,6 +427,27 @@ namespace TABCoopMod.Testing
                     return RunWorldCursorInteraction(args, performRightClick: false);
                 case "ui_right_click_entity":
                     return RunWorldCursorInteraction(args, performRightClick: true);
+                case "reload_generation":
+                    return new Dictionary<string, object>
+                    {
+                        ["reloadGeneration"] = Determinism.LockstepClock.ReloadGeneration,
+                        ["recording"] = CommandReplayService.IsRecording,
+                        ["tick"] = DXGame.Current?.IAIterationInt ?? 0
+                    };
+                case "record_start":
+                    return CommandReplayService.StartRecording(GetStr(args, "path"));
+                case "record_stop":
+                    return CommandReplayService.StopRecording();
+                case "replay_start":
+                    return CommandReplayService.StartReplay(GetStr(args, "path"), GetBool(args, "stopOnReload", true), (long)GetInt(args, "entityIdOffset", 0));
+                case "replay_stop":
+                    return CommandReplayService.StopReplay();
+                case "replay_status":
+                    return CommandReplayService.Status();
+                case "replay_client_mode":
+                    CommandReplayService.SessionReplayActive = GetBool(args, "active", true);
+                    TABCoopMod.Core.ModLogger.Info($"[Replay] replay_client_mode -> SessionReplayActive={CommandReplayService.SessionReplayActive}");
+                    return new Dictionary<string, object> { ["ok"] = true, ["active"] = CommandReplayService.SessionReplayActive };
                 default: throw new InvalidOperationException($"unknown tool '{tool}'");
             }
         }
@@ -494,6 +515,7 @@ namespace TABCoopMod.Testing
             return new Dictionary<string, object>
             {
                 ["tick"] = game?.IAIterationInt ?? 0,
+                ["reloadGeneration"] = Determinism.LockstepClock.ReloadGeneration,
                 ["gameTimeMs"] = gameMs,
                 ["colonyDay"] = gameMs / 60000,
                 ["colonyHour"] = (gameMs % 60000) * 24 / 60000,

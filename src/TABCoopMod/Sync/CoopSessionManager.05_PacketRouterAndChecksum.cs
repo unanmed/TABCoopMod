@@ -526,6 +526,7 @@ namespace TABCoopMod.Sync
                         {
                             var cmd = NetCommand.ReadFrom(r);
                             cmd.PlayerId = GetFactionSlotForTransportId(senderId);
+                            TABCoopMod.Testing.CommandReplayService.Record(cmd);
                             _hostTurnBuffer.Add(cmd);
                         }
                     }

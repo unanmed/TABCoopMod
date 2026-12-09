@@ -23,6 +23,13 @@ namespace TABCoopMod.Testing
         public static bool Intercept { get; private set; }
         public static string Scenario { get; private set; }     // "default" or path to a script file
         public static string Role { get; private set; }         // "host" | "client" | ""
+        public static string JoinAddress { get; private set; }  // optional host:port for client auto-join
+        public static string AutoRecordPath { get; private set; } // optional TABCOOP_RECORD_PATH auto-recording
+        public static bool DisableBackgroundPump { get; private set; } // TABCOOP_DISABLE_BG_PUMP=1
+        public static bool RecordByDefault { get; private set; } // TABCOOP_RECORD=1 or RECORD.flag
+        public static bool StartPaused { get; private set; } // TABCOOP_START_PAUSED=1
+        public static bool WaitForClient { get; private set; } // TABCOOP_WAIT_CLIENT=1
+        public static int AutoLoadDelayMs { get; private set; } // TABCOOP_AUTOLOAD_DELAY_MS
         public static string ChaosSpec { get; private set; }
         public static bool PosDump { get; private set; }
 
@@ -213,6 +220,20 @@ namespace TABCoopMod.Testing
             Intercept = Env("TABCOOP_INTERCEPT") == "1";
             Scenario = Env("TABCOOP_SCENARIO") ?? "default";
             Role = Env("TABCOOP_ROLE") ?? string.Empty;
+            JoinAddress = Env("TABCOOP_JOIN_ADDR");
+            AutoRecordPath = Env("TABCOOP_RECORD_PATH");
+            DisableBackgroundPump = Env("TABCOOP_DISABLE_BG_PUMP") == "1";
+            try
+            {
+                bool envRecord = Env("TABCOOP_RECORD") == "1";
+                bool flagRecord = System.IO.File.Exists(System.IO.Path.Combine(
+                    TABCoopMod.Core.ModLogger.LogDirectory, "RECORD.flag"));
+                RecordByDefault = envRecord || flagRecord;
+            }
+            catch { RecordByDefault = Env("TABCOOP_RECORD") == "1"; }
+            StartPaused = Env("TABCOOP_START_PAUSED") == "1";
+            WaitForClient = Env("TABCOOP_WAIT_CLIENT") == "1";
+            AutoLoadDelayMs = Math.Max(0, ParseInt(Env("TABCOOP_AUTOLOAD_DELAY_MS"), 0));
             ChaosSpec = Env("TABCOOP_CHAOS");
             PosDump = Env("TABCOOP_POS_DUMP") == "1";
             ControlPort = ParseInt(Env("TABCOOP_CONTROL_PORT"), 0);

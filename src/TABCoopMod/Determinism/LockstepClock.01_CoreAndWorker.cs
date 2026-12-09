@@ -280,6 +280,12 @@ namespace TABCoopMod.Determinism
         /// </summary>
         public static bool PausedBySession { get; private set; }
 
+        /// <summary>
+        /// Incremented every time a deterministic level baseline is applied (initial load AND every
+        /// snapshot reload). CommandReplayService uses a change here to detect a reload and stop injecting.
+        /// </summary>
+        public static int ReloadGeneration { get; private set; }
+
         public static void SetSessionPause(bool paused)
         {
             PausedBySession = paused;
@@ -1353,6 +1359,8 @@ namespace TABCoopMod.Determinism
         /// </summary>
         public static void ApplyDeterministicLevelBaseline(int seed, long snapshotCounter = 0)
         {
+            ReloadGeneration++;
+            ModLogger.Info($"[LockstepClock] ReloadGeneration -> {ReloadGeneration} (level baseline applied).");
             // Restore exact Stage-C simulation tick BEFORE CalibrateEntityIdCounterFromLoadedLevel
             // so birth tick bookkeeping matches the true saved IAIterationInt (no +11.1% SetGameTime jump).
             TryRestoreClocksOnlyFromScriptVariables();

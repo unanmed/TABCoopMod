@@ -25,6 +25,7 @@ namespace TABCoopMod.Testing
         private static bool _autoLoadIssued;
         private static bool _autoLoadKickFade;
         private static double _autoLoadStartTicks = -1.0;
+        private static readonly DateTime _harnessFirstSeenUtc = DateTime.UtcNow;
         private static bool _f8Latch;
         private static bool _armIssued;
         private static bool _roleApplied;
@@ -137,6 +138,10 @@ namespace TABCoopMod.Testing
         [HarmonyPrefix]
         public static void UpdateGameLogic_Prefix_Verifier(DXGame __instance)
         {
+            // Tick-exact NetCommand replay (runs even when the test harness is not enabled; the
+            // service no-ops unless a replay is active).
+            CommandReplayService.OnBeforeLogicTick(__instance?.IAIterationInt ?? 0);
+
             if (!TestHarnessConfig.Enabled) return;
             DeterministicReplayVerifier.OnBeforeLogicTick(__instance?.IAIterationInt ?? 0);
         }
@@ -197,8 +202,11 @@ namespace TABCoopMod.Testing
                 // Host may not be listening yet; retry each frame until the blocking connect succeeds.
                 try
                 {
-                    ModLogger.Info("[TestHarness] Auto-joining loopback session as CLIENT.");
-                    CoopSessionManager.JoinSession(useLoopback: true, targetAddressOrSteamId: "127.0.0.1:27099");
+                    string joinAddr = string.IsNullOrWhiteSpace(TestHarnessConfig.JoinAddress)
+                        ? "127.0.0.1:27099"
+                        : TestHarnessConfig.JoinAddress.Trim();
+                    ModLogger.Info($"[TestHarness] Auto-joining session as CLIENT: {joinAddr}");
+                    CoopSessionManager.JoinSession(useLoopback: true, targetAddressOrSteamId: joinAddr);
                     _roleApplied = true;
                 }
                 catch (Exception ex)
@@ -227,9 +235,22 @@ namespace TABCoopMod.Testing
             if (GameBridge.CurrentLevelState != null) return;
             if (DXGame.Current == null) return;
 
+            if (TestHarnessConfig.WaitForClient
+                && CoopSessionManager.IsSessionActive && CoopSessionManager.Transport != null
+                && CoopSessionManager.Transport.IsHost)
+            {
+                var peers = CoopSessionManager.Transport.ConnectedPeers;
+                if (peers == null || peers.Count < 2) return;
+            }
+            if (TestHarnessConfig.AutoLoadDelayMs > 0
+                && (DateTime.UtcNow - _harnessFirstSeenUtc).TotalMilliseconds < TestHarnessConfig.AutoLoadDelayMs)
+                return;
+
             _autoLoadIssued = true;
             _autoLoadKickFade = true;
             _autoLoadStartTicks = DXHelper_Environment.Ticks;
+            if (TestHarnessConfig.StartPaused)
+                CoopSessionManager.ArmStartPausedForNewGame();
             string save = TestHarnessConfig.AutoLoadSave;
             ModLogger.Info($"[TestHarness] Auto-loading save: {save}");
             DXGame.Current.InvokeOnStartFrame(() =>
