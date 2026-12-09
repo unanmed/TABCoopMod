@@ -1283,32 +1283,9 @@ namespace TABCoopMod.Sync
             LockstepClock.SetSessionPause(startPaused);
             LockstepClock.ResetHostTickPacing();
             AdaptivePhysicsStepPatch.Reset();
-            try
-            {
-                if (Transport != null && Transport.IsHost)
-                {
-                    string explicitPath = TABCoopMod.Testing.TestHarnessConfig.AutoRecordPath;
-                    bool want = !string.IsNullOrWhiteSpace(explicitPath)
-                        || TABCoopMod.Testing.TestHarnessConfig.RecordByDefault;
-                    if (want && !TABCoopMod.Testing.CommandReplayService.IsRecording)
-                    {
-                        string path = !string.IsNullOrWhiteSpace(explicitPath)
-                            ? explicitPath
-                            : TABCoopMod.Testing.CommandReplayService.BuildDefaultRecordPath("host");
-                        TABCoopMod.Testing.CommandReplayService.StartRecording(path);
-                        string fn = System.IO.Path.GetFileName(path);
-                        GameBridge.ShowTopBanner($"● REC 录制已开始 [HOST，含客机操作]：{fn}  (tick {cur})", Color.Lime, 9000);
-                        ModLogger.Info($"[Replay] auto-record started at tick {cur} (role=host, path={path}).");
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                ModLogger.Warn($"[Replay] auto-record start failed: {ex.Message}");
-            }
-
             // Write a clean starting .zxsav+.zxcheck on the first synced entry (before tick 0 advances)
             // whenever recording/test harness is active, using local timestamp naming so campaign maps never collide.
+            string cleanStartSavePath = null;
             try
             {
                 bool wantClean = TABCoopMod.Testing.TestHarnessConfig.Enabled
@@ -1325,6 +1302,7 @@ namespace TABCoopMod.Sync
                         Directory.CreateDirectory(dir);
                         string dst = Path.Combine(dir, $"coop_start_{stamp}_tick{cur}.zxsav");
                         GameBridge.WriteSaveFile(dst);
+                        cleanStartSavePath = dst;
                         ModLogger.Info($"[Snapshot] Wrote clean start save (tick={cur}) -> {dst} (+ .zxcheck)");
                     }
                 }
@@ -1332,6 +1310,33 @@ namespace TABCoopMod.Sync
             catch (Exception ex)
             {
                 ModLogger.Warn($"[Snapshot] clean start save failed: {ex.Message}");
+            }
+            try
+            {
+                if (Transport != null && Transport.IsHost)
+                {
+                    string explicitPath = TABCoopMod.Testing.TestHarnessConfig.AutoRecordPath;
+                    bool want = !string.IsNullOrWhiteSpace(explicitPath)
+                        || TABCoopMod.Testing.TestHarnessConfig.RecordByDefault;
+                    if (want && !TABCoopMod.Testing.CommandReplayService.IsRecording)
+                    {
+                        string path = !string.IsNullOrWhiteSpace(explicitPath)
+                            ? explicitPath
+                            : TABCoopMod.Testing.CommandReplayService.BuildDefaultRecordPath("host");
+                        TABCoopMod.Testing.CommandReplayService.StartRecording(path, cleanStartSavePath);
+                        string fn = System.IO.Path.GetFileName(path);
+                        GameBridge.ShowTopBanner($"● REC 录制已开始 [HOST，含客机操作]：{fn}  (tick {cur})", Color.Lime, 9000);
+                        ModLogger.Info($"[Replay] auto-record started at tick {cur} (role=host, path={path}).");
+                    }
+                    else if (want && !string.IsNullOrWhiteSpace(cleanStartSavePath))
+                    {
+                        TABCoopMod.Testing.CommandReplayService.RecordComment($"# startSave={cleanStartSavePath} tick={cur}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[Replay] auto-record start failed: {ex.Message}");
             }
             if (DXGame.Current != null)
             {

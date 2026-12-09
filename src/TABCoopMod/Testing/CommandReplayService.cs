@@ -88,7 +88,7 @@ namespace TABCoopMod.Testing
         // Recording
         // ------------------------------------------------------------------
 
-        public static Dictionary<string, object> StartRecording(string path)
+        public static Dictionary<string, object> StartRecording(string path, string startSavePath = null)
         {
             lock (_recLock)
             {
@@ -111,10 +111,26 @@ namespace TABCoopMod.Testing
                     int startTick = DXGame.Current?.IAIterationInt ?? 0;
                     int seed = CoopSessionManager.CurrentSessionSeed;
                     _recWriter.WriteLine($"# record start tick={startTick} seed={seed} utc={DateTime.UtcNow:O}");
+                    if (!string.IsNullOrWhiteSpace(startSavePath))
+                        _recWriter.WriteLine($"# startSave={startSavePath}");
                 }
                 catch { }
                 ModLogger.Info($"[Replay] recording started -> {full}");
                 return new Dictionary<string, object> { ["recording"] = true, ["path"] = full };
+            }
+        }
+
+        internal static void RecordComment(string commentLine)
+        {
+            if (string.IsNullOrWhiteSpace(commentLine)) return;
+            lock (_recLock)
+            {
+                if (!_recording || _recWriter == null) return;
+                try
+                {
+                    _recWriter.WriteLine(commentLine.StartsWith("#", StringComparison.Ordinal) ? commentLine : ("# " + commentLine));
+                }
+                catch { }
             }
         }
 
