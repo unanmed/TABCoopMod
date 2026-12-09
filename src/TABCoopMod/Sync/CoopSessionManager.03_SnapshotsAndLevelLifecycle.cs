@@ -1306,6 +1306,33 @@ namespace TABCoopMod.Sync
             {
                 ModLogger.Warn($"[Replay] auto-record start failed: {ex.Message}");
             }
+
+            // Write a clean starting .zxsav+.zxcheck on the first synced entry (before tick 0 advances)
+            // whenever recording/test harness is active, using local timestamp naming so campaign maps never collide.
+            try
+            {
+                bool wantClean = TABCoopMod.Testing.TestHarnessConfig.Enabled
+                    || TABCoopMod.Testing.TestHarnessConfig.RecordByDefault
+                    || !string.IsNullOrWhiteSpace(TABCoopMod.Testing.TestHarnessConfig.AutoRecordPath);
+                if (wantClean && Transport != null && Transport.IsHost && isFirstEntry && !_cleanTickZeroSaveWritten)
+                {
+                    _cleanTickZeroSaveWritten = true;
+                    string saves = GameBridge.GetSavesDirectory();
+                    if (!string.IsNullOrEmpty(saves))
+                    {
+                        string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                        string dir = Path.Combine(saves, "coop_session_starts", $"{stamp}_tick{cur}_clean");
+                        Directory.CreateDirectory(dir);
+                        string dst = Path.Combine(dir, $"coop_start_{stamp}_tick{cur}.zxsav");
+                        GameBridge.WriteSaveFile(dst);
+                        ModLogger.Info($"[Snapshot] Wrote clean start save (tick={cur}) -> {dst} (+ .zxcheck)");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[Snapshot] clean start save failed: {ex.Message}");
+            }
             if (DXGame.Current != null)
             {
                 DXGame.Current.Paused = startPaused;
@@ -2189,6 +2216,7 @@ namespace TABCoopMod.Sync
             _peerLastSimTick.Clear();
             _peerLastSimTickWallMs.Clear();
             _hasEnteredSyncedLevelInMatch = false;
+            _cleanTickZeroSaveWritten = false;
             _hasSentSessionStartInLevel = false;
             _deferredSessionStartPending = false;
             _clientWaitingSessionStartAfterAck = false;

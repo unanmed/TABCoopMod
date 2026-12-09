@@ -1274,6 +1274,7 @@ namespace TABCoopMod.Sync
             _clientSnapshotAckPeers.Clear();
             _deferredSessionStartPending = false;
             _hasEnteredSyncedLevelInMatch = false;
+            _cleanTickZeroSaveWritten = false;
             _pendingResyncSelectionGroups = null;
             _lastAutoResyncTicks = -100000.0;
             _peerLastPosSyncSentTicks.Clear();
@@ -1411,6 +1412,7 @@ namespace TABCoopMod.Sync
             _clientSnapshotAckPeers.Clear();
             _deferredSessionStartPending = false;
             _hasEnteredSyncedLevelInMatch = false;
+            _cleanTickZeroSaveWritten = false;
             _pendingResyncSelectionGroups = null;
             LockstepClock.ClearLoadingFlag();
             FactionOwnershipTracker.Reset();

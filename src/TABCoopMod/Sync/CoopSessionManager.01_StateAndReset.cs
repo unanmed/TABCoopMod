@@ -688,6 +688,7 @@ namespace TABCoopMod.Sync
         private static byte _deferredSessionStartSlotMask;
         private static ulong _deferredSessionStartConfigDigest;
         private static bool _hasEnteredSyncedLevelInMatch;
+        private static bool _cleanTickZeroSaveWritten;
         private static ulong[][] _pendingResyncSelectionGroups;
         private static bool _lateJoinInProgress;
         private static byte _lateJoinPeerId;
