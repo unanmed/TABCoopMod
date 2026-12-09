@@ -1,10 +1,11 @@
 # 10 — Steam P2P 跨机实测分析与优化方案（2026-11-15）
 
-> **后续落实状态（截至 `v0.1.7`）**：本文档提出的 4 个阶段优化已**全部核心落地**——
+> **后续落实与演进状态（截至 `v0.3.0+`）**：本文档提出的 4 个阶段优化已**全部落地并在后续版本全面演进**——
 > - **Phase 1（✅ 已完成，`v0.1.1` / `v0.1.2`）**：重载屏障期锁定 `InputEnabled=false` 阻断开局漏拦截；`EmitHostTurns` 与 `HostPauseKeepalive` 覆盖模态弹窗/本地暂停；`auto-close peer mayor` 防止干等。
-> - **Phase 2（✅ 已完成，`v0.1.1` / `v0.1.5` / `v0.1.6`）**：已实装双栈 IPv4/IPv6 `DirectFastPathManager`（含 3s 假死无损回落、20s STUN 保活与 3s 未验证重推）、Steam `nChannel` 三通道隔离以及 `PosDriftSync` 仅发动态/受伤实体瘦身。
-> - **Phase 3（✅ 已完成，`v0.1.1` / `v0.1.5` / `v0.1.6`）**：已上线 `[LatencyStats]`（含 `clientLag` / `tickLag` / `directRtt` / `cmdAvg/P95/Max`）、大厅链路与 RTT 实时展示、0ms 本地建造/指令音效确认、主机平滑反压与客机追帧解禁。
-> - **Phase 4（✅ 已完成，`v0.1.0` ~ `v0.1.6`）**：已补充 `TABCOOP_DISABLE_ASYNC_TICK`、`UpdatePhysics_Exit` `1/256` 量化、`VisualVfxIsolationPatch`（消除视口 `ZXMapEvent` 导致的 ID 偏移）以及按控制权租约的双向差分对齐（详见 [`11`](11_SYNC_OWNERSHIP_AND_VISUAL_SMOOTHING.md)）。
+> - **Phase 2（✅ 已完成，`v0.1.1` ~ `v0.2.23`）**：已实装双栈 IPv4/IPv6 `DirectFastPathManager`（含 3s 假死无损回落、指数退避熔断、20s STUN 保活与 SACK 重传）、`v0.2.21` **局域网/直连 TCP 升级通道（`LanTcpUpgradeManager`）**、`v0.2.23` **`MultipathCmdSequencer`**、Steam `nChannel` 三通道隔离以及 `PosDriftSync` 仅发动态/受伤实体瘦身。
+> - **Phase 3（✅ 已完成，`v0.1.1` ~ `v0.3.0`）**：已上线 `[LatencyStats]`（含 `clientLag` / `tickLag` / `directRtt` / `cmdAvg/P95/Max`）、大厅链路与 RTT 实时展示、0ms 本地建造/指令音效确认、主机平滑反压与客机追帧解禁。
+> - **Phase 4（✅ 已完成，`v0.1.0` ~ `v0.3.0+`）**：已补充 `TABCOOP_DISABLE_ASYNC_TICK`、DedicatedSimWorker 副核隔离、`UpdatePhysics` `1/1024` 仅位置量化 + `ZombieMidpointCanceller`、`VisualVfxIsolationPatch`（消除视口 `ZXMapEvent` 导致的 ID 偏移）、`ScopedSpawnerGuidIsolationPatch`（`0x6000...` 因果 GUID），并将 `v0.1.6` 按控制权租约的双向差分对齐进一步演进为 `FactionUnitPosSync (0x38)` + `ClientZombieKill (0x39)`（见 [`11`](11_SYNC_OWNERSHIP_AND_VISUAL_SMOOTHING.md) 与 [`24`](24_HETEROGENEOUS_CPU_AUDIT_AND_SWARM_BOTTLENECK_NOTES.md)）。
+> - **历史源码引用说明**：后续重构已将原单文件 `CoopSessionManager.cs` 与 `LockstepClock.cs` 拆分为 `CoopSessionManager.01..07_*.cs` 与 `LockstepClock.01..06_*.cs` partial 分片；下文保留的原始行号对应当时的历史代码结构，文件链接已重定向至对应分片。
 
 本文档保留 2026-11-15 进行的真实双机 Steam P2P 合作联机实测（约 14 分钟生存新局）的完整现象复盘、日志数据量化、代码级根因定位与原始行动计划供溯源参考。
 
@@ -19,7 +20,7 @@
 - **同步模式**：`async_align`（默认）
 
 ### 1.2 归档日志文件与双机时钟偏移
-双端实测日志均已归档至工作区 `logs/` 目录：
+双端实测日志曾归档于工作区本地 `logs/` 目录（该目录不随版本库提交）：
 
 | 角色 | 玩家标识 | 归档路径 | 原始来源 | 行数 / 大小 |
 |---|---|---|---|---|
@@ -32,15 +33,15 @@
 
 ## 2. 核心现象一：操作延迟极高与周期性卡顿
 
-用户反馈实测中**“体感上操作延迟极为明显”**。先说明观测边界：当前代码在 [`CommandInterceptorPatch.cs`](../src/TABCoopMod/Patches/CommandInterceptorPatch.cs) 与 [`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs) 中仅对“被拒绝/异常”的操作打日志，尚未对每一条正常指令记录“点击拦截时间 vs 回合执行时间”差值，因此无法直接读出单次点击的精确毫秒数；但**双端日志里的 RTT 探针、自适应缓冲档位、快照传输吞吐以及 `Tick gate waiting` 告警已足以精确定量出本次实际延迟结构**。
+用户反馈实测中**“体感上操作延迟极为明显”**。先说明观测边界：当前代码在 [`CommandInterceptorPatch.cs`](../src/TABCoopMod/Patches/CommandInterceptorPatch.cs) 与 [`CoopSessionManager.04_TurnLoopAndFastSync.cs`](../src/TABCoopMod/Sync/CoopSessionManager.04_TurnLoopAndFastSync.cs) 中仅对“被拒绝/异常”的操作打日志，尚未对每一条正常指令记录“点击拦截时间 vs 回合执行时间”差值，因此无法直接读出单次点击的精确毫秒数；但**双端日志里的 RTT 探针、自适应缓冲档位、快照传输吞吐以及 `Tick gate waiting` 告警已足以精确定量出本次实际延迟结构**。
 
 ### 2.1 基础稳态操作延迟：`405 ~ 440 ms`（Client 端）
 1. **实测链路 RTT 高达 `272.1 ms`**：
    - 开局进入同步后仅 `0.275s`，Host 日志就触发自适应降档上限：
      `[16:48:10.610] [INFO] [T1] [AdaptiveDelay] InputDelayTicks 1 -> 4 (smoothedRtt=272.1ms)`（`TABCoopMod_host.log:266`）
-   - 随后整场 5 次重载的 `SessionStart` 均维持在上限 **`InputDelayTicks = 4`**（`4 × 33.33ms = 133.3ms`，受 [`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L115-L117) 中 `MaxInputDelayTicks = 4` 与 `130ms` 阈值控制）。
+   - 随后整场 5 次重载的 `SessionStart` 均维持在上限 **`InputDelayTicks = 4`**（`4 × 33.33ms = 133.3ms`，受 [`CoopSessionManager.01_StateAndReset.cs`](../src/TABCoopMod/Sync/CoopSessionManager.01_StateAndReset.cs) 中历史 `MaxInputDelayTicks = 4` 与 `130ms` 阈值控制）。
 2. **双端指令生效链路拆解**：
-   - **Host 端**：本地捕获命令并在 `OnSimulationTickStarting(cur)` 盖章到 `cur + 4 ticks`（[`CoopSessionManager.cs:1367-1386`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L1367-L1386)），基础逻辑延迟 **`133.3 ms`**（叠加渲染帧对齐约 **`133 ~ 167 ms`**）。
+   - **Host 端**：本地捕获命令并在 `OnSimulationTickStarting(cur)` 盖章到 `cur + 4 ticks`（[`CoopSessionManager.04_TurnLoopAndFastSync.cs`](../src/TABCoopMod/Sync/CoopSessionManager.04_TurnLoopAndFastSync.cs)），基础逻辑延迟 **`133.3 ms`**（叠加渲染帧对齐约 **`133 ~ 167 ms`**）。
    - **Client 端（最重灾区）**：每条本地操作必须完成 `Client 发送 ClientInputReport (~136ms 单程) -> Host 打包盖章 cur+4 -> Host 回传 TurnInputBroadcast (~136ms 单程) + InputDelayTicks (133.3ms)`：
      $$\text{Client 稳态生效延迟} \approx \text{RTT}\,(272\,\text{ms}) + \text{InputDelay}\,(133.3\,\text{ms}) + \text{Tick/帧对齐}\,(0\text{\textasciitilde}33\,\text{ms}) \approx 405\text{\textasciitilde}440\,\text{ms}$$
    - 在 RTS 高频微操下，近半秒的稳态响应延迟已会带来明显发粘感。
@@ -61,7 +62,7 @@
   这表明双机之间大概率走的是受限带宽的 Steam SDR 中继链路。
 - **单通道队头阻塞（HOL Blocking）设计缺陷**：
   - [`SteamP2PTransport.cs:281-289`](../src/TABCoopMod/Networking/SteamP2PTransport.cs#L281-L289) 将 `SendChannel.ReliableOrdered` 全部映射到 **同一个 Steam P2P 虚拟通道 `Channel 0` (`EP2PSend.k_EP2PSendReliable`)**。
-  - 与此同时，当 `lifeDiff || entityDiff` 时，[`CoopSessionManager.cs:2155`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L2155) 会将 `bucketMask` 置 `0`（全量发送所有 **12,000+ 个实体**的坐标与生命，经 [`TrySendPosDriftSync`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L2382-L2482) 压缩为多片 `32KB` Chunk，并在 `L2243` 通过同一个 `SendChannel.ReliableOrdered` 发送）。
+  - 与此同时，当 `lifeDiff || entityDiff` 时，[`CoopSessionManager.05_PacketRouterAndChecksum.cs`](../src/TABCoopMod/Sync/CoopSessionManager.05_PacketRouterAndChecksum.cs) 会将 `bucketMask` 置 `0`（全量发送所有 **12,000+ 个实体**的坐标与生命，经 [`TrySendPosDriftSync`](../src/TABCoopMod/Sync/CoopSessionManager.07_PosDriftCaptureAndClientSnapshot.cs) 压缩为多片 `32KB` Chunk，并通过同一个 `SendChannel.ReliableOrdered` 发送）。
   - 在 `~58 KB/s` 的可靠流上，一次全量 `PosDriftSyncChunk` 会直接把几十字节的 `TurnInputBroadcast` / `ClientInputReport` 堵在后面数秒。
 - **日志 100% 实锤复现**：三次“入口即有差异 -> Host 立刻触发全量 `PosDriftSync`”的场次，Client 无一例外都在进入后仅仅 **9 ~ 11 个 tick（`0.3s`）** 就被队头阻塞冻结 3~4 秒；而入口 `MATCH`（未发全量 `PosDriftSync`）的 3 个场次均未发生开局冻结：
   - Load 0（`tick=2` 启动 `16:48:29.968`）-> Client 在 `tick=12` 报 `Tick gate waiting 3.0s..4.0s`（`TABCoopMod_client.log:273-274`），直到 `16:48:34.727` `Tick=2` 的 `PosDriftSync` 与被堵的 Turn 包同时到达；
@@ -72,7 +73,7 @@
 - **日志实锤**：Client 日志在 `tick=2405` 连续出现 `Tick gate waiting 3.0s` -> `7.0s`（`16:50:17.296` ~ `16:50:21.304`，`TABCoopMod_client.log:365-369`），紧接着一行（`L370`）打印：
   `[MayorSync] Closed peer's open mayor selection modal after selection.`
   对应 Host 日志在 `16:49:53` ~ `16:50:04` 出现长达 11 秒的 tick 停滞，并在 `16:50:02.338`（`TABCoopMod_host.log:440`）打印 `[GameBridge] Ignored duplicate mayor selection 'Williamamwermer'`。
-- **代码根因**：《亿万僵尸》弹出市长选择等模态窗口时会置 `DXGame.Current.Paused = true` 并停止 `UpdateGameLogic`，但不会触发 Mod 的 `LockstepClock.PausedBySession`。而 [`CoopSessionManager.OnFrameTick`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L1236) 仅在 `LockstepClock.PausedBySession` 为真时调用 `EmitHostTurns`，导致 Host 弹窗选市长的 7 秒内完全停发心跳，Client 被 `TurnInputTickGate` 饥饿卡死。同样的现象也发生在对局末段 Host 切出菜单返回大厅前（Client `L815-818` 在 `tick 17199` 卡 `3.0s..6.0s`）。
+- **代码根因**：《亿万僵尸》弹出市长选择等模态窗口时会置 `DXGame.Current.Paused = true` 并停止 `UpdateGameLogic`，但不会触发 Mod 的 `LockstepClock.PausedBySession`。而 [`CoopSessionManager.OnFrameTick`](../src/TABCoopMod/Sync/CoopSessionManager.04_TurnLoopAndFastSync.cs)（原 `CoopSessionManager.cs:1236`）仅在 `LockstepClock.PausedBySession` 为真时调用 `EmitHostTurns`，导致 Host 弹窗选市长的 7 秒内完全停发心跳，Client 被 `TurnInputTickGate` 饥饿卡死。同样的现象也发生在对局末段 Host 切出菜单返回大厅前（Client `L815-818` 在 `tick 17199` 卡 `3.0s..6.0s`）。
 
 #### 成因 3：全量快照自动重载中断 + 缺乏非编队指令的 0ms 本地反馈
 - 5 次 Auto-resync 每次需要 Host 导出 + 重载（~7.5s）+ Steam 传输与 Client 加载（~15.5s），单次游戏中断超过 **20 秒**，极大恶化了整局操作连贯性。
@@ -103,22 +104,22 @@
    - **`16:47:54.972` -> `16:48:10.333`（长达 15.36 秒）**：Host 在等 Client 下载快照与 `InitLevel`，收到 `SnapshotLoadedAck` 后才于 `16:48:10.335` 发 `SessionStart`；
    - 紧接着在 `Tick 2` 第一次校验，Host 已比 Client **多 3 座建筑、少 90 金**（且 Tick 2 其余 12,032 个比对实体位置偏差为 `0.0000`）。
 2. **代码缺陷点**：
-   - 在 [`CoopSessionManager.cs:807-810`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L807-L810) 中，Host 进入对称重载前执行了 `IsInSyncedLevel = false; CommandInterceptor.IsInterceptionEnabled = false; LockstepClock.SetSessionPause(true);`。
-   - 然而，当 Host 自己先加载完成（仅需 ~6s）、进入 `15.4s` 等队友期时，[`LockstepClock.cs:828-839`](../src/TABCoopMod/Determinism/LockstepClock.cs#L828-L839) 的 `OnLevelLoadComplete()` 却执行了 `hostGame.InputEnabled = true`、`ClearWaitCursor()` 和 `ClearLoadingFadeOverlay()`。
+   - 在 [`CoopSessionManager.03_SnapshotsAndLevelLifecycle.cs`](../src/TABCoopMod/Sync/CoopSessionManager.03_SnapshotsAndLevelLifecycle.cs) 中，Host 进入对称重载前执行了 `IsInSyncedLevel = false; CommandInterceptor.IsInterceptionEnabled = false; LockstepClock.SetSessionPause(true);`。
+   - 然而，当 Host 自己先加载完成（仅需 ~6s）、进入 `15.4s` 等队友期时，[`LockstepClock.01_CoreAndWorker.cs`](../src/TABCoopMod/Determinism/LockstepClock.01_CoreAndWorker.cs#L1564) 的 `OnLevelLoadComplete()` 却执行了 `hostGame.InputEnabled = true`、`ClearWaitCursor()` 和 `ClearLoadingFadeOverlay()`。
    - 由于《亿万僵尸》允许**游戏暂停期间造建筑和下指令**，Host 玩家在屏幕完全亮起后等待队友加载的 15 秒内顺手拍下的任何建筑，因 `CommandInterceptor.IsInterceptionEnabled == false` 而**全部 `return true` 直接写入 Host 内存**，既不进 `_hostTurnBuffer` 也不发给 Client，一开局就注定不同步！
    - 反向验证：**凡是 Host 在这 15.4 秒内没有操作的 #2（Tick 276）、#5（Tick 12039）及第 5 次重载后（Tick 16104），入口全部 100% `MATCH`！**
-3. **冷却放大副作用**：[`CoopSessionManager.cs:105-106`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L105-L106) 在 `async_align` 下配置了 `AutoResyncCooldownMs = 120000.0`（2 分钟）。虽然能防止高频循环重载，但也导致 #3、#4 这种“第 1 帧就注定分叉”的局硬生生顶着报错多打 2 分钟（`econ x49`、`econ x50`），越积越大。
+3. **冷却放大副作用**：[`CoopSessionManager.01_StateAndReset.cs`](../src/TABCoopMod/Sync/CoopSessionManager.01_StateAndReset.cs#L493) 在 `async_align` 下配置了 `AutoResyncCooldownMs = 120000.0`（2 分钟，后在多阵营与长局版按情况细分）。虽然能防止高频循环重载，但也导致 #3、#4 这种“第 1 帧就注定分叉”的局硬生生顶着报错多打 2 分钟（`econ x49`、`econ x50`），越积越大。
 
 ### 3.3 根因 B（运行期位置漂移）：#2 与 #5 从 `MATCH` 逐渐漂移的线索分析
 为什么本地双进程确定性回放（Gate A1/A2）和 `900survival` 基准均能 `MATCH`，而真实双机在入口 `MATCH` 后仍会从个别单位逐渐扩散漂移？对照代码与日志，聚焦到两个主要怀疑点与一个可排除项：
 
 1. **主要怀疑点 1：异步重叠帧 `canOverlapAsync`（回放验证与真实联机行为不一致）**
-   - 在 [`LockstepClock.cs:1187-1213`](../src/TABCoopMod/Determinism/LockstepClock.cs#L1187-L1213) 中，`canOverlapAsync` 显式排除了 `!Testing.DeterministicReplayVerifier.IsRunning`——也就是说 **Gate A1/A2 跑的全是同步单线程帧，只有真实联机才开启了异步重叠帧**。
+   - 在 [`LockstepClock.02_SandboxAndVisualPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs)（原 `LockstepClock.cs:1187-1213`）中，`canOverlapAsync` 当时显式排除了 `!Testing.DeterministicReplayVerifier.IsRunning`——也就是说 **Gate A1/A2 跑的全是同步单线程帧，只有真实联机才开启了异步重叠帧**。
    - 开启 `canOverlapAsync` 后：
-     - 工作线程执行 `_TaskLogic`（与 [`UpdateGameLogic_Postfix:1367-1381`](../src/TABCoopMod/Determinism/LockstepClock.cs#L1367-L1381) 链式的 `UpdatePhysics`，且其中在调用物理前先置了 `LogicTickActive = false`）的同时，主线程**并发运行 `RenderFrame/Present`**（含 `SetCamera` 中的 `RenderVisualInterpolationPatch` 读写实体坐标，以及渲染层事件）。双机 FPS 与主/副线程调度时序不同，极可能诱发微小的实体/视觉/物理时序扰动或局部 `0.1` 格漂移（正如 #5 在 141 个 `MATCH` tick 后突然冒出单个 `ZombieWorkerA` `0.1166` 格漂移）。
+     - 工作线程执行 `_TaskLogic`（与 [`UpdateGameLogic_Postfix`](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs)（原 `:1367-1381`）链式的 `UpdatePhysics`，且其中在调用物理前先置了 `LogicTickActive = false`）的同时，主线程**并发运行 `RenderFrame/Present`**（含 `SetCamera` 中的 `RenderVisualInterpolationPatch` 读写实体坐标，以及渲染层事件）。双机 FPS 与主/副线程调度时序不同，极可能诱发微小的实体/视觉/物理时序扰动或局部 `0.1` 格漂移（正如 #5 在 141 个 `MATCH` tick 后突然冒出单个 `ZombieWorkerA` `0.1166` 格漂移）。
 2. **主要怀疑点 2：`AsyncPosAlign` 仅纠偏坐标而不对齐移动上下文**
    - #2 在 `Tick 276 MATCH` 后仅 84 ticks 就先出现 `4` 个 `Ranger` 偏差 `2.1` 格，随后才蔓延到全图僵尸；#5 则在 `Tick 15300` 出现巡逻/采集单位 `Worker_A` 漂移 `11.0` 格导致采矿/建筑/死亡分歧。
-   - 在 [`CoopSessionManager.cs:2625-2626`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L2625-L2626) 中，`AsyncPosAlign` 仅修补当前坐标差与生命差，并未重置/同步已出现偏离单位的速度向量、当前寻路缓存或目标引用；当 Client 上被拉回的单位继续按原有本地偏移方向行进或碰壁时，会在后续碰撞体里把差异传播给周围更多单位（雪崩效应）。
+   - 在 [`CoopSessionManager.06_AsyncAlignDrain.cs`](../src/TABCoopMod/Sync/CoopSessionManager.06_AsyncAlignDrain.cs)（原 `CoopSessionManager.cs:2625-2626`）中，`AsyncPosAlign` 当时仅修补当前坐标差与生命差，并未重置/同步已出现偏离单位的速度向量、当前寻路缓存或目标引用；当 Client 上被拉回的单位继续按原有本地偏移方向行进或碰壁时，会在后续碰撞体里把差异传播给周围更多单位（雪崩效应）。
 3. **可明确排除的假象：`SortEntitiesById` 数量差异（48,996 vs 78,601）**
    - 日志中 Host `Re-ordered 48996 entities` 与 Client `Re-ordered 78601 entities` 存在约 `29,605` 的固定差值，但该差值在 **`Tick 276`、`Tick 12039`、`Tick 16104` 三次全匹配 `MATCH` 时同样存在**，且两端 `DXPhysicWorld` 物理体数量（如 `13,196` / `13,199` / `13,172`）与 `StateHasher` 统计的仿真实体数（`12,074`）完全一致。该 `29k` 差值属于两机各自的本地 UI/视效/地图渲染级非仿真 `DXEntity`，**不是分叉原因**。
 
@@ -130,10 +131,10 @@
 
 ### Phase 1：修复屏障期漏拦截与弹窗停心跳（最高优先级）
 1. **锁定重载屏障期输入（彻底消灭 #1 / #3 / #4 类开局/重连分叉）**：
-   - 在 [`LockstepClock.OnLevelLoadComplete`](../src/TABCoopMod/Determinism/LockstepClock.cs#L825-L840) 与 [`CoopSessionManager`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L807-L850) 中：当 Host 处于 `_hostSnapshotReloadPending` 或 `_awaitingClientSnapshotAck` 时，**保持 `DXGame.Current.InputEnabled = false`**（并在 `CommandInterceptor` 与 `PauseAndSpeedInputPatch` 中双保险拒绝所有玩家指令，屏幕显示顶部横幅 `"Waiting for teammate to finish loading snapshot..."`），直到 `EnterSyncedLevel()` 双方握手完毕发送 `SessionStart` 时再统一开放输入。
+   - 在 [`LockstepClock.OnLevelLoadComplete`](../src/TABCoopMod/Determinism/LockstepClock.01_CoreAndWorker.cs#L1564) 与 [`CoopSessionManager.03_SnapshotsAndLevelLifecycle.cs`](../src/TABCoopMod/Sync/CoopSessionManager.03_SnapshotsAndLevelLifecycle.cs) 中：当 Host 处于 `_hostSnapshotReloadPending` 或 `_awaitingClientSnapshotAck` 时，**保持 `DXGame.Current.InputEnabled = false`**（并在 `CommandInterceptor` 与 `PauseAndSpeedInputPatch` 中双保险拒绝所有玩家指令，屏幕显示顶部横幅 `"Waiting for teammate to finish loading snapshot..."`），直到 `EnterSyncedLevel()` 双方握手完毕发送 `SessionStart` 时再统一开放输入。
    - **可选补充**：在 `CoopSessionManager` 启动屏障前，将等待期间（`15.4s`）或重连冷却（`AutoResyncCooldownMs`）的逻辑细化——若**刚进入/重载的前 3 个校验周期内**即发生 `Econ` 永久不一致（非正常战斗消耗），可绕过 120s 冷却更快触发恢复（避免像 #3/#4 一样带着错账继续玩 2 分钟）。
 2. **修复模态弹窗 / 引擎局部暂停时停发心跳（消灭 #2 中 `Tick 2405` 的 `7s` 冻结）**：
-   - 在 [`CoopSessionManager.OnFrameTick`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L1236) 与 [`EmitHostTurns`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L1352) 中，当 Host 检测到 `DXGame.Current.Paused || DXModalScreen.IsInModal`（如弹出市长窗口、打开 Esc 菜单）时，同步广播暂停状态或维持当前 `cur` 的保活心跳包，防止 Client 在未收到心跳时干等。
+   - 在 [`CoopSessionManager.OnFrameTick`](../src/TABCoopMod/Sync/CoopSessionManager.04_TurnLoopAndFastSync.cs) 与 `EmitHostTurns`（同分片）中，当 Host 检测到 `DXGame.Current.Paused || DXModalScreen.IsInModal`（如弹出市长窗口、打开 Esc 菜单）时，同步广播暂停状态或维持当前 `cur` 的保活心跳包，防止 Client 在未收到心跳时干等。
 
 ### Phase 2：混合传输升级（Steam 信令接头 + 双栈原生直连旁路 + 多通道保底）
 
@@ -158,7 +159,7 @@
      - `PollEvents()` 循环遍历通道 `0..2` 收包。
      **预期收益**：即便只能走 `~58 KB/s` 的 Steam 中继，`TurnInputBroadcast` 也不会被数百 KB 的 `PosDriftSync` 或 `Snapshot` 堵出 `3~4s` 卡顿。
    - **大幅削减 `PosDriftSync` 数据体积**：
-     - 修改 [`CoopSessionManager.cs:2155`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L2155) 与 `TrySendPosDriftSync`：剔除静止建筑（坐标恒定且仅少部分受伤），只按需打包动态单位或生命值变化实体，将单次载荷从 `12,000+` 实体压缩 80% 以上。
+     - 修改 [`TrySendPosDriftSync`](../src/TABCoopMod/Sync/CoopSessionManager.07_PosDriftCaptureAndClientSnapshot.cs#L25)：剔除静止建筑（坐标恒定且仅少部分受伤），只按需打包动态单位或生命值变化实体，将单次载荷从 `12,000+` 实体压缩 80% 以上。
 
 ### Phase 3：操作延迟可观测性与本地交互体验优化
 1. **补全指令全链路耗时与链路类型埋点**：
@@ -170,7 +171,7 @@
 
 ### Phase 4：运行期位置漂移（#2 / #5）专项排查
 1. **A/B 验证 `canOverlapAsync` 的确定性影响**：
-   - 给 [`LockstepClock.cs:1187`](../src/TABCoopMod/Determinism/LockstepClock.cs#L1187) 的 `canOverlapAsync` 增加可配置开关（如 `TABCOOP_DISABLE_ASYNC_TICK=1` 或在联机排查版本中临时关闭），实测关闭异步逻辑/渲染重叠并修复 [`UpdateGameLogic_Postfix:1367`](../src/TABCoopMod/Determinism/LockstepClock.cs#L1367) 的 `LogicTickActive` 时序后，观察是否能消除 `Tick 276 -> 360`（4 Rangers）与 `Tick 12180 -> 12240`（`ZombieWorkerA`）的原发位置漂移。
+   - 给 [`LockstepClock.02_SandboxAndVisualPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs)（原 `LockstepClock.cs:1187`）的 `canOverlapAsync` 增加可配置开关（如 `TABCOOP_DISABLE_ASYNC_TICK=1` 或在联机排查版本中临时关闭），实测关闭异步逻辑/渲染重叠并修复 [`UpdateGameLogic_Postfix`](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs)（原 `:1367`）的 `LogicTickActive` 时序后，观察是否能消除 `Tick 276 -> 360`（4 Rangers）与 `Tick 12180 -> 12240`（`ZombieWorkerA`）的原发位置漂移。
 2. **定位首例漂移实体**：
    - 收集并对比 `Tick 276 -> 360` 中首次出现漂移的 4 个 `Ranger` 行为来源（如是否因初始移动/巡逻命令、建筑碰撞挤压或 `ZXBehaviourRunRngScopePatch` 触发），做针对性修补。
 

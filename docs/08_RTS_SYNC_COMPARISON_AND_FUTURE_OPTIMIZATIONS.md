@@ -1,7 +1,8 @@
 # 08 — 经典 RTS 联机同步机制对比与后续可复用优化评估
 
 > **整理日期**: 2026-11-14
-> **定位**: 本文档归档关于“传统多人 RTS 同步方案、低延迟体感原理、与《亿万僵尸》(TAB) 底层引擎差异对比及后续可复用改造工程量评估”的讨论结论，作为后续演进排期的参考备忘。
+> **定位**: 本文档归档关于“传统多人 RTS 同步方案、低延迟体感原理、与《亿万僵尸》(TAB) 底层引擎差异对比及后续可复用改造工程量评估”的讨论结论。
+> **时效状态（截至 `v0.3.0+`）**: **✅ 历史技术评估归档（规划项已全部落地或演进）** —— 梯度一全部 4 项已于 `v0.1.0~v0.1.7` 完成；梯度二第 5 项在 `v0.2.15` 升级为 `1/1024` 仅位置量化（[`docs/21`](21_BASE_TELEPORT_FIX_AND_DETERMINISM_AUDIT_20261129.md)）并在 `v0.3.0` 接入无锁并行桥接（[`docs/26`](26_SWARM_ALGORITHMIC_OPT_AB_BENCHMARK.md)）；梯度二第 6 项战斗目标锁定已先后演进为 `PosDriftSync` 目标对齐（`v0.1.9`）、`FactionUnitPosSync`（`v0.2.26`）、`HostBossFastSync`（`v0.2.30`）与 `WorldSpawnScheduler.ScheduledBossIntent`（`v0.3.0+`）。另：Harmony 补丁类已由早期 54 类扩展至 220 类，原有 `GameBridge.cs` / `LockstepClock.cs` / `CoopSessionManager.cs` 已拆分为 `01..07_*.cs` 分片。
 
 ---
 
@@ -57,24 +58,24 @@
 1. ~~**非测试模式新建游戏动态种子握手**~~（✅ **已完成**）：
    - 已接入 `CoopSessionManager.RollNewGameSeed()`：非 `TABCOOP_TEST=1` 会话下每次建房/开新图动态滚动 `CurrentSessionSeed`，已在双开测试实测相邻两次新开得到不同种子并正确同步。
 2. ~~**本地待建幽灵虚影与窗口期资源预扣累计**~~（✅ **已完成**）：
-   - 在 [GameBridge.cs](../src/TABCoopMod/Core/GameBridge.cs) 新增 `TryGetCommandResourceCost` 与 `CanAffordWithPending`（覆盖 `Gold/Wood/Stone/Iron/Oil` 及 `ZXLevelState` 剩余可用 `Energy/Food/Workers`）；
+   - 在 [GameBridge.03_CommandsAndAsyncPatching.cs](../src/TABCoopMod/Core/GameBridge.03_CommandsAndAsyncPatching.cs) 新增 `TryGetCommandResourceCost` 与 `CanAffordWithPending`（覆盖 `Gold/Wood/Stone/Iron/Oil` 及 `ZXLevelState` 剩余可用 `Energy/Food/Workers`）；
    - 在 [CommandInterceptorPatch.cs](../src/TABCoopMod/Patches/CommandInterceptorPatch.cs) 对 `_recentLocalBuilds` 窗口内未确认本地建造累计预扣资源并拦截超支连建，同时在 [AllyOverlayRenderer.cs](../src/TABCoopMod/UI/AllyOverlayRenderer.cs) 通过 `DXIsometricGridObject.Current.IsometricMiddle` 即时绘制玩家色半透明占位边框，并在 [NetCommand.cs](../src/TABCoopMod/Commands/NetCommand.cs) `ExecutePlaceBuilding` 落地或超时（`1500ms / 45 ticks`）/切图时自动清理。
 3. ~~**0ms 本地单位语音即时确认**~~（✅ **已完成**）：
-   - 在 [GameBridge.cs](../src/TABCoopMod/Core/GameBridge.cs) 接入 `PlayUnitCommandVoice`（通过 `LockstepClock.EnterAudioContext/ExitAudioContext` 隔离 RNG，复用原生 `ZXSystemAudio` 的 `SoundsOnCommandGeneric` / `SoundsOnCommandAttack`）；
-   - 在 `Patch_LevelSys_GroupMoveSelected`、`Patch_ZXCommand_Execute` 与 `Patch_LevelSys_OnSceneRightClick` 捕获当下 0ms 发声，并在 [CommandInterceptorPatch.cs](../src/TABCoopMod/Patches/CommandInterceptorPatch.cs) 新增 `Patch_Audio_SuppressReplayUnitVoice`（配合 [LockstepClock.cs](../src/TABCoopMod/Determinism/LockstepClock.cs) `AudioRngIsolationPatch` 优先级）在 `CommandExecutor.IsReplayingCommand` 期间屏蔽 `UnitVoices` 重复播报（已通过 `GameBridge 0 missing` 与 `Harmony Classes OK=57, failed-tolerant=0` 启动验证；实机听感待人工桌面交互验收）。
+   - 在 [GameBridge.03_CommandsAndAsyncPatching.cs](../src/TABCoopMod/Core/GameBridge.03_CommandsAndAsyncPatching.cs) 接入 `PlayUnitCommandVoice`（通过 `LockstepClock.EnterAudioContext/ExitAudioContext` 隔离 RNG，复用原生 `ZXSystemAudio` 的 `SoundsOnCommandGeneric` / `SoundsOnCommandAttack`）；
+   - 在 `Patch_LevelSys_GroupMoveSelected`、`Patch_ZXCommand_Execute` 与 `Patch_LevelSys_OnSceneRightClick` 捕获当下 0ms 发声，并在 [CommandInterceptorPatch.cs](../src/TABCoopMod/Patches/CommandInterceptorPatch.cs) 新增 `Patch_Audio_SuppressReplayUnitVoice`（配合 [LockstepClock.02_SandboxAndVisualPatches.cs](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs) `AudioRngIsolationPatch` 优先级）在 `CommandExecutor.IsReplayingCommand` 期间屏蔽 `UnitVoices` 重复播报（已通过 `GameBridge 0 missing` 与 `Harmony Classes OK=57, failed-tolerant=0` 启动验证；实机听感待人工桌面交互验收）。
 4. ~~**自适应 `InputDelayTicks`（`1~4 ticks`）**~~（✅ **已完成**）：
    - 在 [INetworkTransport.cs](../src/TABCoopMod/Networking/INetworkTransport.cs) 新增 `RttPing (0x42)` / `RttPong (0x43)`；
-   - 在 [CoopSessionManager.cs](../src/TABCoopMod/Sync/CoopSessionManager.cs) 将 `InputDelayTicks` 改为 `1..4` 动态调节：局内同步状态下 Host 每 `500ms` 探测 RTT（EMA 平滑并做毛刺截断 + 迟滞阈值 + `1.5s` 冷却），`EmitHostTurns` 在升档时自动补齐中间空心跳包、在降档时保持 `targetTick` 单调递进不回退。实机测试验证：`latency=90;jitter=15` 下自动升档 `1 -> 4 (smoothedRtt=262.3ms)`、`latency=0` 下于首帧波动（`109.1ms`）后自动降档 `3 -> 2 (smoothedRtt=53.2ms)`，期间 `wait=0.0ms` 且全部 `StateChecksum MATCH`。
+   - 在 [CoopSessionManager.04_TurnLoopAndFastSync.cs](../src/TABCoopMod/Sync/CoopSessionManager.04_TurnLoopAndFastSync.cs) 将 `InputDelayTicks` 改为 `1..4` 动态调节：局内同步状态下 Host 每 `500ms` 探测 RTT（EMA 平滑并做毛刺截断 + 迟滞阈值 + `1.5s` 冷却），`EmitHostTurns` 在升档时自动补齐中间空心跳包、在降档时保持 `targetTick` 单调递进不回退。实机测试验证：`latency=90;jitter=15` 下自动升档 `1 -> 4 (smoothedRtt=262.3ms)`、`latency=0` 下于首帧波动（`109.1ms`）后自动降档 `3 -> 2 (smoothedRtt=53.2ms)`，期间 `wait=0.0ms` 且全部 `StateChecksum MATCH`。
 
 ### 梯度二：中等深度确定性强化（约 400 ~ 1,000 行，2 ~ 5 天）
 用于进一步压低大规模尸潮混战时的软修正频率：
-5. ~~**物理步末浮点坐标/速度量化截断**~~（✅ **已完成**）：
-   - 在 [LockstepClock.cs](../src/TABCoopMod/Determinism/LockstepClock.cs) `UpdatePhysics_Exit` 中新增 `LockstepClock.QuantizePhysicsBodiesPostStep()`（可通过 [TestHarnessConfig.cs](../src/TABCoopMod/Testing/TestHarnessConfig.cs) `TABCOOP_PHYSICS_QUANT` 配置倍率，默认 `256` 即 `1/256 = 0.00390625` 格，`0` 可关闭用于 A/B 对照）：
+5. ~~**物理步末浮点坐标/速度量化截断**~~（✅ **已完成**；*注：`v0.2.15` 起默认升级为 `1/1024` 仅位置量化，关闭粗糙速度量化，详见 [`docs/21`](21_BASE_TELEPORT_FIX_AND_DETERMINISM_AUDIT_20261129.md)*）：
+   - 在 [LockstepClock.01_CoreAndWorker.cs](../src/TABCoopMod/Determinism/LockstepClock.01_CoreAndWorker.cs) `UpdatePhysics_Exit` 中新增 `LockstepClock.QuantizePhysicsBodiesPostStep()`（可通过 [TestHarnessConfig.cs](../src/TABCoopMod/Testing/TestHarnessConfig.cs) `TABCOOP_PHYSICS_QUANT` 配置倍率，原默认 `256` 即 `1/256 = 0.00390625` 格，`0` 可关闭用于 A/B 对照）：
      - 在每次有效物理步进（`DXPhysicWorld.NUpdates != __state`）结束后遍历活跃 `DXBodyType.Dynamic` 刚体，对有限的 `PhysicPosition`（并按 `DXWorldGrid.NCells` 做安全边界防越界夹紧）与 `PhysicVelocity` 使用 `MidpointRounding.ToEven` 量化到二进制精确浮点格点；
      - 仅在数值实际变化时写回 `PhysicPosition` / `PositionComputed` / `DXEntity.Position`（同步更新 `DXWorldGrid` 格缓存）以及 `PhysicVelocity` / `Velocity`，并在移动体上保留 `LastPositionComputed` / `LastPosition` 以确保 `RenderVisualInterpolationPatch` 帧间插值平滑（仅静止体首次吸附网格时同步 `Last*`）；
      - 实测：`1_Backup.zxsav` 120 tick 双进程回放 `identical`（`maxDx=0, maxDy=0`）；`1_Backup.zxsav` 60s `Chaos-1`（`latency=120;jitter=30;loss=0.02;disconnect=4000-5000;seed=42`）从原本 Tick `32940` 触发 `Pos` 漂移收敛为 **Tick `31904..33720` 连续 31/31 `MATCH`、`0 Auto-resync`、`0 ERROR`**（`quant≈0.25ms/p`）；`900survival.zxsav`（18,074 实体）密集群体汇聚与反向行军双端暂停同 tick 对照 `maxPeerDiff=0.0000`、`minPairDist=0.4617 / 0.1105`（未破坏碰撞分离）、10/10 `MATCH`、`wait=0.0ms`。
-6. **战斗索敌目标 ID 同步锁定**（约 `400~600 行`）：
-   - 绑定 `BData` 仇恨目标字段，在 `2s` 轻量状态同步包中附带处于接战态单位的 `TargetEntityId`，避免临界距离差异引发双方僵尸追向不同目标后越走越远。
+6. ~~**战斗索敌目标 ID 同步锁定**~~（✅ **已演进落地**）：
+   - 后续已分阶段实现：`v0.1.9` 在 `PosDriftSync` 附带 `BData.TargetRef`/`CMovable.TargetPosition` 对齐（[`docs/13`](13_ASYNC_ALIGNMENT_AND_RESYNC_OPTIMIZATION_PLAN.md)）；`v0.2.26` 新增 `FactionUnitPosSync (0x38)`；`v0.2.30` 新增 `HostBossFastSync (0x3B)`；`v0.3.0+` 新增 `WorldSpawnScheduler.ScheduledBossIntent` 锁步同步 Boss 唤醒与转火意图。
 
 ### 梯度三：重度底层重构（10,000+ 行，不建议/不可行）
 - **全引擎定点数化**：游戏主程序反篡改与 `DXVision.dll` / 非托管 `DXPhysicsNative` 的全套 `PointF`（32 位浮点）API 决定了无法在不改二进制的前提下全局替换定点数。

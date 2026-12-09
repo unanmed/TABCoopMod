@@ -1,0 +1,1982 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.IO.Compression;
+using System.Threading;
+using System.Threading.Tasks;
+using DXVision;
+using HarmonyLib;
+using TABCoopMod.Commands;
+using TABCoopMod.Core;
+using TABCoopMod.Determinism;
+using TABCoopMod.Networking;
+using TABCoopMod.Patches;
+using TABCoopMod.Testing;
+using TABCoopMod.UI;
+using ZX.GUI;
+
+namespace TABCoopMod.Sync
+{
+    public static partial class CoopSessionManager
+    {
+        public static bool HasJoinedClient
+        {
+            get
+            {
+                if (Transport == null) return false;
+                foreach (var p in GetEffectivePeers())
+                {
+                    if (p.PlayerId != 1) return true;
+                }
+                return false;
+            }
+        }
+
+        public static bool AreAllClientsReady
+        {
+            get
+            {
+                bool hasClient = false;
+                foreach (var p in GetEffectivePeers())
+                {
+                    if (p.PlayerId == 1) continue;
+                    hasClient = true;
+                    if (!p.IsReady) return false;
+                }
+                return hasClient;
+            }
+        }
+
+        public static bool AreLobbySettingsLocked =>
+            IsSessionActive && (IsInSyncedLevel || RoomPhase != LobbyRoomPhase.InLobby);
+
+        public static bool CanHostStartGame =>
+            IsSessionActive
+            && Transport.IsHost
+            && RoomPhase == LobbyRoomPhase.InLobby
+            && AreAllClientsReady
+            && !HasVersionMismatch
+            && !HasLocalExternalModsConflict;
+
+        public static void RefreshLocalExternalModsConflictIfDue()
+        {
+            if (!ModLoaderCompat.IsModLoaderRuntime)
+            {
+                RefreshLocalExternalModsConflict();
+                return;
+            }
+            double now = DXHelper_Environment.Ticks;
+            if (now >= _lastExternalModsAuditTicks && (now - _lastExternalModsAuditTicks) < 2000.0)
+                return;
+            RefreshLocalExternalModsConflict();
+        }
+
+        /// <summary>
+        /// Re-evaluates active third-party TABModLoader sub-mods via two-stage static sync auditing:
+        /// pure ClientSafe QoL sub-mods are allowed automatically, while SyncAffecting sub-mods lock ready/start.
+        /// </summary>
+        public static void RefreshLocalExternalModsConflict()
+        {
+            _lastExternalModsAuditTicks = DXHelper_Environment.Ticks;
+            if (!ModLoaderCompat.IsModLoaderRuntime)
+            {
+                HasLocalExternalModsConflict = false;
+                LocalExternalModsSummary = string.Empty;
+                LocalClientSafeModsSummary = string.Empty;
+                return;
+            }
+
+            var audits = ModLoaderCompat.GetActiveExternalModAudits();
+            var syncMods = new List<SubModAuditRecord>();
+            var safeNames = new List<string>();
+            for (int i = 0; i < audits.Count; i++)
+            {
+                if (audits[i].Safety == SubModSyncSafety.SyncAffecting)
+                    syncMods.Add(audits[i]);
+                else
+                    safeNames.Add(audits[i].Name);
+            }
+
+            bool hasConflict = syncMods.Count > 0;
+            string nextSummary = string.Empty;
+            if (hasConflict)
+            {
+                if (syncMods.Count == 1)
+                {
+                    nextSummary = $"⚠ 检测到影响同步的子模组：{syncMods[0].Name}（{syncMods[0].Reason}）";
+                }
+                else if (syncMods.Count <= 3)
+                {
+                    var names = new List<string>(syncMods.Count);
+                    for (int i = 0; i < syncMods.Count; i++) names.Add(syncMods[i].Name);
+                    nextSummary = $"⚠ 检测到影响同步的子模组：{string.Join("、", names)}";
+                }
+                else
+                {
+                    nextSummary = $"⚠ 检测到影响同步的子模组：{syncMods[0].Name}、{syncMods[1].Name} 等 {syncMods.Count} 个";
+                }
+            }
+
+            string nextSafeSummary = string.Empty;
+            if (safeNames.Count > 0)
+            {
+                string safePreview = safeNames.Count <= 3
+                    ? string.Join("、", safeNames)
+                    : $"{safeNames[0]}、{safeNames[1]} 等 {safeNames.Count} 个";
+                nextSafeSummary = $"✓ 已自动放行客户端辅助模组：{safePreview}";
+            }
+
+            bool changed = HasLocalExternalModsConflict != hasConflict
+                || !string.Equals(LocalExternalModsSummary, nextSummary, StringComparison.Ordinal)
+                || !string.Equals(LocalClientSafeModsSummary, nextSafeSummary, StringComparison.Ordinal);
+            HasLocalExternalModsConflict = hasConflict;
+            LocalExternalModsSummary = nextSummary;
+            LocalClientSafeModsSummary = nextSafeSummary;
+
+            if (hasConflict && !_externalModsBannerLogged)
+            {
+                _externalModsBannerLogged = true;
+                var detailList = new List<string>(syncMods.Count);
+                for (int i = 0; i < syncMods.Count; i++)
+                    detailList.Add($"{syncMods[i].Name} [{syncMods[i].Reason}]");
+                ModLogger.Warn($"[CoopSessionManager] Blocking multiplayer ready/start due to sync-affecting sub-mods: {string.Join("; ", detailList)}");
+            }
+            else if (!hasConflict && _externalModsBannerLogged)
+            {
+                _externalModsBannerLogged = false;
+                ModLogger.Info("[CoopSessionManager] No sync-affecting ModLoader sub-mods active; multiplayer gate unlocked.");
+            }
+
+            if (changed && IsSessionActive && Transport != null)
+            {
+                if (Transport.IsHost)
+                {
+                    if (UnwrapTransport(Transport) is SteamP2PTransport steam)
+                        steam.RefreshLobbyVersionMetadata();
+                }
+                else if (hasConflict && LocalPeer != null && LocalPeer.IsReady)
+                {
+                    SetLocalReady(false);
+                }
+                LobbyStateChanged?.Invoke();
+            }
+        }
+
+        public static PeerInfo LocalPeer
+        {
+            get
+            {
+                if (Transport == null) return null;
+                foreach (var p in GetEffectivePeers())
+                {
+                    if (p.PlayerId == Transport.LocalPlayerId) return p;
+                }
+                return null;
+            }
+        }
+
+        public static IReadOnlyList<PeerInfo> GetEffectivePeers()
+        {
+            if (_lobbyRoster.Count > 0) return _lobbyRoster;
+            if (Transport?.ConnectedPeers != null) return Transport.ConnectedPeers;
+            return Array.Empty<PeerInfo>();
+        }
+
+        public static void SetLocalReady(bool ready)
+        {
+            if (!IsSessionActive || Transport.IsHost) return;
+            if (!ready && (IsInSyncedLevel || RoomPhase == LobbyRoomPhase.HostLoadingLevel))
+            {
+                ModLogger.Info("[CoopSessionManager] Ignored SetLocalReady(false) while Host is loading synced level.");
+                return;
+            }
+            byte localId = Transport.LocalPlayerId;
+            if (localId == 0) return;
+
+            RefreshLocalExternalModsConflict();
+            if (ready && (HasVersionMismatch || HasLocalExternalModsConflict))
+            {
+                ModLogger.Warn("[CoopSessionManager] Refusing SetLocalReady(true) due to version/environment mismatch or active external sub-mods.");
+                LobbyStateChanged?.Invoke();
+                return;
+            }
+
+            foreach (var p in _lobbyRoster)
+            {
+                if (p.PlayerId == localId)
+                {
+                    p.IsReady = ready;
+                    break;
+                }
+            }
+            Transport.SyncPeers(_lobbyRoster);
+            Transport.SendToPeer(1, SendChannel.ReliableCommand, PacketType.ClientReadyState, w =>
+            {
+                w.Write(ready);
+            });
+            LobbyStateChanged?.Invoke();
+        }
+
+        public static void SetHostLaunchIntent(HostLaunchKind kind)
+        {
+            HostLaunchIntent = kind;
+        }
+
+        public static void SetHostRoomPhase(LobbyRoomPhase phase, string hint = "")
+        {
+            if (!IsSessionActive || !Transport.IsHost) return;
+            if (phase == LobbyRoomPhase.Idle || phase == LobbyRoomPhase.InLobby)
+                HostLaunchIntent = HostLaunchKind.None;
+            RoomPhase = phase;
+            HostActionHint = hint ?? string.Empty;
+            BroadcastLobbyRoster();
+            LobbyStateChanged?.Invoke();
+        }
+
+        public static void SetBalancePreset(CoopBalancePreset preset)
+        {
+            if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked) return;
+            if (BalancePreset == preset) return;
+            BalancePreset = preset;
+            ModLogger.Info($"[CoopSessionManager] BalancePreset changed to {preset}.");
+            BroadcastLobbyRoster();
+            LobbyStateChanged?.Invoke();
+        }
+
+        public static void ToggleBalancePreset()
+        {
+            if (!IsSessionActive || !Transport.IsHost) return;
+            CoopBalancePreset next;
+            switch (BalancePreset)
+            {
+                case CoopBalancePreset.Balanced:
+                    next = CoopBalancePreset.BalancedPlus;
+                    break;
+                case CoopBalancePreset.BalancedPlus:
+                    next = CoopBalancePreset.Vanilla;
+                    break;
+                default:
+                    next = CoopBalancePreset.Balanced;
+                    break;
+            }
+            SetBalancePreset(next);
+        }
+
+        internal static void ApplySyncedBalancePreset(CoopBalancePreset preset)
+        {
+            BalancePreset = preset;
+        }
+
+        public static void SetBalanceEnhancementPlayers(int value)
+        {
+            if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked) return;
+            int clamped = Math.Max(0, Math.Min(CoopLimits.MaxBalanceEnhancementPlayers, value));
+            if (clamped == 1) clamped = 2; // 1P enhancement is not a supported tier.
+            if (BalanceEnhancementPlayers == clamped) return;
+            BalanceEnhancementPlayers = clamped;
+            ModLogger.Info($"[CoopSessionManager] BalanceEnhancementPlayers changed to {clamped} (0=auto).");
+            BroadcastLobbyRoster();
+            LobbyStateChanged?.Invoke();
+        }
+
+        public static int GetEffectiveBalanceEnhancementPlayers()
+        {
+            int actual = GetEffectivePeers().Count;
+            if (actual < 2) return 0;
+            int effective = BalanceEnhancementPlayers > 0
+                ? BalanceEnhancementPlayers
+                : Math.Min(actual, CoopLimits.MaxBalanceEnhancementPlayers);
+            return Math.Max(2, Math.Min(CoopLimits.MaxBalanceEnhancementPlayers, effective));
+        }
+
+        /// <summary>
+        /// Requests a deterministic ShowFullMap transition. In co-op this is a lockstep command
+        /// (target tick), so every peer changes fog/watch state on the same simulation tick.
+        /// Single-player/no-session applies immediately.
+        /// </summary>
+        public static void RequestShowFullMap(bool show)
+        {
+            bool localBefore = GameBridge.GetLevelStateShowFullMap();
+            if (!IsSessionActive || !IsInSyncedLevel || Transport == null)
+            {
+                ApplyShowFullMap(show, CommandInterceptor.LocalPlayerId);
+                return;
+            }
+
+            int currentTick = DXGame.Current?.IAIterationInt ?? 0;
+            int targetTick = currentTick + Math.Max(1, InputDelayTicks);
+            ModLogger.Info($"[FogSync] RequestShowFullMap({show}) role={(Transport.IsHost ? "Host" : "Client")} currentTick={currentTick} targetTick={targetTick} localBefore={localBefore}.");
+            CommandInterceptor.Dispatch(new NetCommand
+            {
+                Type = NetCommandType.SetShowFullMap,
+                PlayerId = CommandInterceptor.LocalPlayerId,
+                TargetSimTick = targetTick,
+                TargetPausedState = show
+            });
+        }
+
+        public static void ApplyShowFullMap(bool show, byte sourcePlayerId)
+        {
+            bool before = GameBridge.GetLevelStateShowFullMap();
+            GameBridge.SetLevelStateShowFullMap(show);
+            if (show)
+            {
+                // Keep the deterministic zombie-watch path and the local visual fog in agreement.
+                GameBridge.SetFogEnabled(false);
+                GameBridge.SetShadowEnabled(false);
+            }
+            ModLogger.Info($"[FogSync] ApplyShowFullMap({show}) role={(Transport != null && Transport.IsHost ? "Host" : "Client")} tick={DXGame.Current?.IAIterationInt ?? 0} source=P{sourcePlayerId} before={before} after={GameBridge.GetLevelStateShowFullMap()}.");
+        }
+
+        public static void SetGameMode(CoopGameMode mode)
+        {
+            if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked) return;
+            if (GameMode == mode) return;
+            GameMode = mode;
+            if (mode == CoopGameMode.MultiFaction)
+                NormalizeRosterFactionsForMultiFaction();
+            ModLogger.Info($"[CoopSessionManager] GameMode changed to {mode}.");
+            BroadcastLobbyRoster();
+            LobbyStateChanged?.Invoke();
+        }
+
+        private static void NormalizeRosterFactionsForMultiFaction()
+        {
+            int maxF = CoopLimits.MaxFactions;
+            if (maxF < 1) return;
+            var counts = new int[maxF + 1];
+            for (int i = 0; i < _lobbyRoster.Count; i++)
+            {
+                var p = _lobbyRoster[i];
+                if (p == null) continue;
+                byte s = p.EffectiveFactionSlot;
+                if (s >= 1 && s <= maxF)
+                {
+                    p.FactionSlot = s;
+                    counts[s]++;
+                }
+            }
+            for (int i = 0; i < _lobbyRoster.Count; i++)
+            {
+                var p = _lobbyRoster[i];
+                if (p == null) continue;
+                if (p.FactionSlot >= 1 && p.FactionSlot <= maxF) continue;
+                byte best = 1;
+                for (byte f = 2; f <= maxF; f++)
+                {
+                    if (counts[f] < counts[best])
+                        best = f;
+                }
+                p.FactionSlot = best;
+                counts[best]++;
+            }
+            SyncLocalFactionSlotFromRoster();
+        }
+
+        public static bool CanLaunchCurrentMode(out string blockReason)
+        {
+            blockReason = null;
+            if (GameMode != CoopGameMode.MultiFaction)
+                return true;
+            var peers = GetEffectivePeers();
+            if (peers.Count < 2)
+                return true;
+            byte[] occupied = GetOccupiedFactionSlotsSorted();
+            if (occupied.Length < 2)
+            {
+                blockReason = $"多基地模式至少需要 2 个不同阵营有玩家（当前所有玩家都在阵营{(occupied.Length > 0 ? occupied[0] : 1)}），请切换阵营或点击【随机均匀分配】";
+                return false;
+            }
+            return true;
+        }
+
+        public static void ToggleGameMode()
+        {
+            if (!IsSessionActive || !Transport.IsHost) return;
+            SetGameMode(GameMode == CoopGameMode.Archon ? CoopGameMode.MultiFaction : CoopGameMode.Archon);
+        }
+
+        public static void SetDefeatRule(MultiFactionDefeatRule rule)
+        {
+            if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked) return;
+            if (DefeatRule == rule) return;
+            DefeatRule = rule;
+            ModLogger.Info($"[CoopSessionManager] DefeatRule changed to {rule}.");
+            BroadcastLobbyRoster();
+            LobbyStateChanged?.Invoke();
+        }
+
+        public static void ToggleDefeatRule()
+        {
+            if (!IsSessionActive || !Transport.IsHost) return;
+            SetDefeatRule(DefeatRule == MultiFactionDefeatRule.AllBasesLost
+                ? MultiFactionDefeatRule.AnyBaseLost
+                : MultiFactionDefeatRule.AllBasesLost);
+        }
+
+        internal static void ApplySyncedMultiFactionSettings(CoopGameMode mode, MultiFactionDefeatRule defeatRule)
+        {
+            GameMode = mode;
+            DefeatRule = defeatRule;
+        }
+
+        public static void SetSpawnMode(MultiFactionSpawnMode mode)
+        {
+            if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked) return;
+            if (SpawnMode == mode) return;
+            SpawnMode = mode;
+            ModLogger.Info($"[CoopSessionManager] SpawnMode changed to {mode}.");
+            BroadcastLobbyRoster();
+            LobbyStateChanged?.Invoke();
+        }
+
+        public static void ToggleSpawnMode()
+        {
+            if (!IsSessionActive || !Transport.IsHost) return;
+            SetSpawnMode(SpawnMode == MultiFactionSpawnMode.Separated
+                ? MultiFactionSpawnMode.Clustered
+                : MultiFactionSpawnMode.Separated);
+        }
+
+        internal static void ApplySyncedSpawnMode(MultiFactionSpawnMode mode)
+        {
+            SpawnMode = mode;
+        }
+
+        public static bool ToggleResumeCountdown()
+        {
+            return SetResumeCountdownEnabled(!ResumeCountdownEnabled);
+        }
+
+        public static bool SetResumeCountdownEnabled(bool enabled)
+        {
+            if (LockstepClock.LoadingLevel || GameBridge.IsGameLoading() || GameBridge.IsLevelEnded() || IsGameplayInputLocked)
+                return ResumeCountdownEnabled;
+
+            if (!IsSessionActive || Transport == null)
+            {
+                bool changed = ResumeCountdownEnabled != enabled;
+                ResumeCountdownEnabled = enabled;
+                if (!enabled)
+                    PauseSyncController.CancelCountdown();
+                if (changed && GameBridge.CurrentLevelState != null)
+                    ShowPauseCountdownSettingBanner(enabled, CommandInterceptor.LocalPlayerId);
+                return ResumeCountdownEnabled;
+            }
+
+            if (Transport.IsHost)
+            {
+                byte hostSlot = GetFactionSlotForTransportId(1);
+                ApplyHostResumeCountdownSetting(enabled, hostSlot);
+                return ResumeCountdownEnabled;
+            }
+
+            Transport.SendToPeer(1, SendChannel.ReliableCommand, PacketType.PauseSyncControl, w =>
+            {
+                w.Write((byte)PauseSyncControlOp.SetCountdownEnabledRequest);
+                w.Write(enabled);
+            });
+            return ResumeCountdownEnabled;
+        }
+
+        private static void ApplyHostResumeCountdownSetting(bool enabled, byte initiatorSlot)
+        {
+            bool changed = ResumeCountdownEnabled != enabled;
+            ResumeCountdownEnabled = enabled;
+            if (!enabled && PauseSyncController.CountdownActive)
+                PauseSyncController.CancelCountdown(broadcastToPeers: true);
+
+            if (changed)
+            {
+                ModLogger.Info($"[CoopSessionManager] ResumeCountdownEnabled changed to {enabled} by P{initiatorSlot}.");
+                Transport.Broadcast(SendChannel.ReliableCommand, PacketType.PauseSyncControl, w =>
+                {
+                    w.Write((byte)PauseSyncControlOp.CountdownEnabledSync);
+                    w.Write(enabled);
+                    w.Write(initiatorSlot);
+                });
+                if (!IsInSyncedLevel)
+                {
+                    BroadcastLobbyRoster();
+                    LobbyStateChanged?.Invoke();
+                }
+                else if (GameBridge.CurrentLevelState != null)
+                {
+                    ShowPauseCountdownSettingBanner(enabled, initiatorSlot);
+                }
+            }
+        }
+
+        private static void ApplySyncedResumeCountdownEnabled(bool enabled, bool showBanner, byte initiatorSlot)
+        {
+            bool changed = ResumeCountdownEnabled != enabled;
+            ResumeCountdownEnabled = enabled;
+            if (!enabled)
+                PauseSyncController.CancelCountdown(broadcastToPeers: false);
+            if (changed)
+            {
+                ModLogger.Info($"[CoopSessionManager] Synced ResumeCountdownEnabled={enabled} (by P{initiatorSlot}).");
+                if (showBanner && IsInSyncedLevel && GameBridge.CurrentLevelState != null)
+                    ShowPauseCountdownSettingBanner(enabled, initiatorSlot);
+            }
+        }
+
+        private static void ShowPauseCountdownSettingBanner(bool enabled, byte initiatorSlot)
+        {
+            bool paused = LockstepClock.PausedBySession || (DXGame.Current != null && DXGame.Current.Paused);
+            int durationMs = paused ? 0 : 2200;
+            string who = initiatorSlot >= 1 && initiatorSlot <= 3 ? $"P{initiatorSlot}" : "Player";
+            string msg = enabled
+                ? $"{who} 已开启解除暂停倒计时 (3s)"
+                : $"{who} 已关闭解除暂停倒计时 (瞬时恢复)";
+            GameBridge.ShowTopBanner(msg, enabled ? Color.LightGreen : Color.Gold, durationMs);
+        }
+
+        internal static void SendClientResumeRequest()
+        {
+            if (!IsSessionActive || !IsInSyncedLevel || Transport == null || Transport.IsHost)
+                return;
+            Transport.SendToPeer(1, SendChannel.ReliableCommand, PacketType.PauseSyncControl, w =>
+            {
+                w.Write((byte)PauseSyncControlOp.ResumeCountdownRequest);
+            });
+        }
+
+        internal static void BroadcastPauseCountdownState(bool active, byte secondsRemaining, byte initiatorSlot)
+        {
+            if (!IsSessionActive || Transport == null || !Transport.IsHost)
+                return;
+            Transport.Broadcast(SendChannel.ReliableCommand, PacketType.PauseSyncControl, w =>
+            {
+                w.Write((byte)PauseSyncControlOp.CountdownStateSync);
+                w.Write(active);
+                w.Write(secondsRemaining);
+                w.Write(initiatorSlot);
+            });
+        }
+
+        private static ChaosConfig BuildLocalChaosConfig()
+        {
+            return new ChaosConfig
+            {
+                Enabled = LocalChaosEnabled,
+                LatencyMs = LocalChaosLatencyMs,
+                JitterMs = LocalChaosJitterMs,
+                LossRate = LocalChaosLossRate,
+                Seed = 12345
+            };
+        }
+
+        public static void SetLocalChaosSettings(bool enabled, int latencyMs, int jitterMs, double lossRate)
+        {
+            if (TestHarnessConfig.HasChaos) return;
+            if (IsSessionActive && (!Transport.IsHost || !IsLocalLoopbackSession)) return;
+
+            LocalChaosEnabled = enabled;
+            LocalChaosLatencyMs = Math.Max(0, Math.Min(500, latencyMs));
+            LocalChaosJitterMs = Math.Max(0, Math.Min(300, jitterMs));
+            LocalChaosLossRate = Math.Round(Math.Max(0.0, Math.Min(0.30, lossRate)), 3);
+
+            if (IsLocalLoopbackSession && Transport is ChaosTransport chaos)
+            {
+                chaos.UpdateConfig(BuildLocalChaosConfig());
+            }
+
+            if (IsSessionActive && Transport.IsHost && IsLocalLoopbackSession)
+            {
+                BroadcastLobbyRoster();
+            }
+            LobbyStateChanged?.Invoke();
+        }
+
+        public static void ToggleLocalChaosEnabled()
+        {
+            SetLocalChaosSettings(!LocalChaosEnabled, LocalChaosLatencyMs, LocalChaosJitterMs, LocalChaosLossRate);
+        }
+
+        public static void BroadcastLobbyRoster()
+        {
+            if (!IsSessionActive || !Transport.IsHost) return;
+
+            if (_lobbyRoster.Count == 0 && Transport.ConnectedPeers != null)
+            {
+                foreach (var p in Transport.ConnectedPeers)
+                {
+                    _lobbyRoster.Add(new PeerInfo
+                    {
+                        PlayerId = p.PlayerId,
+                        PlayerName = p.PlayerName,
+                        SteamId64 = p.SteamId64,
+                        IsReady = p.PlayerId == 1 || p.IsReady,
+                        IsLocalOrPrivateLan = p.IsLocalOrPrivateLan
+                    });
+                }
+            }
+
+            Transport.SyncPeers(_lobbyRoster);
+            Transport.Broadcast(SendChannel.ReliableCommand, PacketType.LobbyRosterSync, w =>
+            {
+                w.Write((byte)RoomPhase);
+                w.Write(HostActionHint ?? string.Empty);
+                w.Write((byte)_lobbyRoster.Count);
+                foreach (var p in _lobbyRoster)
+                {
+                    w.Write(p.PlayerId);
+                    w.Write(p.PlayerName ?? string.Empty);
+                    w.Write(p.SteamId64);
+                    w.Write(p.IsReady);
+                }
+                w.Write((byte)BalancePreset);
+                w.Write((byte)BalanceEnhancementPlayers);
+                bool hasChaos = IsLocalLoopbackSession && !TestHarnessConfig.HasChaos;
+                w.Write(hasChaos);
+                if (hasChaos)
+                {
+                    w.Write(LocalChaosEnabled);
+                    w.Write(LocalChaosLatencyMs);
+                    w.Write(LocalChaosJitterMs);
+                    w.Write((float)LocalChaosLossRate);
+                }
+                w.Write((byte)GameMode);
+                w.Write((byte)DefeatRule);
+                w.Write((byte)SpawnMode);
+                w.Write((byte)_lobbyRoster.Count);
+                foreach (var p in _lobbyRoster)
+                    w.Write(p.EffectiveFactionSlot);
+                w.Write(ResumeCountdownEnabled);
+            });
+            SyncLocalFactionSlotFromRoster();
+        }
+
+        public static byte GetFactionSlotForTransportId(byte transportPlayerId)
+        {
+            if (transportPlayerId == 0) return 1;
+            for (int i = 0; i < _lobbyRoster.Count; i++)
+            {
+                var p = _lobbyRoster[i];
+                if (p != null && p.PlayerId == transportPlayerId)
+                    return p.EffectiveFactionSlot;
+            }
+            var peers = Transport?.ConnectedPeers;
+            if (peers != null)
+            {
+                for (int i = 0; i < peers.Count; i++)
+                {
+                    var p = peers[i];
+                    if (p != null && p.PlayerId == transportPlayerId)
+                        return p.EffectiveFactionSlot;
+                }
+            }
+            return transportPlayerId;
+        }
+
+        public static byte GetOccupiedFactionSlotsMask()
+        {
+            byte mask = 0;
+            foreach (byte s in GetOccupiedFactionSlotsSorted())
+            {
+                if (s >= 1 && s <= CoopLimits.MaxFactions)
+                    mask |= (byte)(1 << (s - 1));
+            }
+            return mask;
+        }
+
+        public static byte[] GetOccupiedFactionSlotsSorted()
+        {
+            var set = new SortedSet<byte>();
+            if (IsSessionActive)
+            {
+                foreach (var p in GetEffectivePeers())
+                {
+                    if (p == null) continue;
+                    byte s = p.EffectiveFactionSlot;
+                    if (s >= 1 && s <= CoopLimits.MaxFactions) set.Add(s);
+                }
+            }
+            if (set.Count == 0)
+            {
+                byte fallback = (byte)(CommandInterceptor.LocalPlayerId >= 1 && CommandInterceptor.LocalPlayerId <= CoopLimits.MaxFactions ? CommandInterceptor.LocalPlayerId : 1);
+                set.Add(fallback);
+            }
+            var arr = new byte[set.Count];
+            set.CopyTo(arr);
+            return arr;
+        }
+
+        public static int[] GetFactionMemberCounts()
+        {
+            var counts = new int[CoopLimits.MaxFactions + 1];
+            foreach (var p in GetEffectivePeers())
+            {
+                if (p == null) continue;
+                byte s = p.EffectiveFactionSlot;
+                if (s >= 1 && s <= CoopLimits.MaxFactions)
+                    counts[s]++;
+            }
+            return counts;
+        }
+
+        private static void SyncLocalFactionSlotFromRoster()
+        {
+            if (Transport == null || Transport.LocalPlayerId == 0)
+            {
+                CommandInterceptor.LocalPlayerId = 1;
+                return;
+            }
+            int maxSlot = MaxFactionSlots;
+            byte slot = GetFactionSlotForTransportId(Transport.LocalPlayerId);
+            if (slot < 1 || slot > maxSlot)
+            {
+                slot = (byte)(GameMode == CoopGameMode.MultiFaction
+                    ? ((Transport.LocalPlayerId - 1) % CoopLimits.MaxFactions) + 1
+                    : Transport.LocalPlayerId);
+            }
+            if (CommandInterceptor.LocalPlayerId != slot)
+            {
+                CommandInterceptor.LocalPlayerId = slot;
+                ModLogger.Info($"[CoopSessionManager] Local FactionSlot bound to {(GameMode == CoopGameMode.MultiFaction ? $"Faction {slot}" : $"P{slot}")} (TransportPlayerId={Transport.LocalPlayerId}).");
+            }
+            if (IsMultiFactionActive && FactionContextManager.IsInitialized)
+            {
+                FactionContextManager.SyncRestingOwnerIfIdle();
+            }
+        }
+
+        private static byte AllocateFreeFactionSlotForJoiningPeer(PeerInfo peer, byte? preferredSlot = null)
+        {
+            var used = new HashSet<byte>();
+            for (int i = 0; i < _lobbyRoster.Count; i++)
+            {
+                var p = _lobbyRoster[i];
+                if (p == null || (peer != null && p.PlayerId == peer.PlayerId)) continue;
+                used.Add(p.EffectiveFactionSlot);
+            }
+
+            if (preferredSlot.HasValue && preferredSlot.Value >= 1 && preferredSlot.Value <= 3 && !used.Contains(preferredSlot.Value))
+                return preferredSlot.Value;
+            if (peer != null
+                && FactionOwnershipTracker.IsInitialized
+                && FactionOwnershipTracker.TryResolveSavedSlotForPeer(peer.SteamId64, peer.PlayerName, used, out byte savedSlot))
+            {
+                return savedSlot;
+            }
+            if (peer != null && peer.FactionSlot >= 1 && peer.FactionSlot <= 3 && !used.Contains(peer.FactionSlot))
+                return peer.FactionSlot;
+            if (peer != null && peer.PlayerId >= 1 && peer.PlayerId <= 3 && !used.Contains(peer.PlayerId))
+                return peer.PlayerId;
+
+            for (byte s = 1; s <= 3; s++)
+            {
+                if (!used.Contains(s)) return s;
+            }
+            return peer != null && peer.PlayerId >= 1 ? peer.PlayerId : (byte)1;
+        }
+
+        private static void RestoreRosterSlotsFromSavedBindings()
+        {
+            if (_lobbyRoster.Count == 0 || !FactionOwnershipTracker.HasSavedSlotBindings)
+                return;
+
+            var assignedSlots = new HashSet<byte>();
+            var assignedByPeerId = new Dictionary<byte, byte>();
+
+            // Pass 1: exact SteamId64 matches
+            for (int i = 0; i < _lobbyRoster.Count; i++)
+            {
+                var p = _lobbyRoster[i];
+                if (p == null || p.SteamId64 == 0UL) continue;
+                if (FactionOwnershipTracker.TryResolveSavedSlotForPeer(p.SteamId64, null, assignedSlots, out byte slot))
+                {
+                    assignedSlots.Add(slot);
+                    assignedByPeerId[p.PlayerId] = slot;
+                }
+            }
+
+            // Pass 2: unique PlayerName fallback (LAN / Loopback / renamed or offline SteamId=0)
+            for (int i = 0; i < _lobbyRoster.Count; i++)
+            {
+                var p = _lobbyRoster[i];
+                if (p == null || assignedByPeerId.ContainsKey(p.PlayerId)) continue;
+                if (FactionOwnershipTracker.TryResolveSavedSlotForPeer(p.SteamId64, p.PlayerName, assignedSlots, out byte slot))
+                {
+                    assignedSlots.Add(slot);
+                    assignedByPeerId[p.PlayerId] = slot;
+                }
+            }
+
+            if (assignedByPeerId.Count == 0)
+                return;
+
+            byte[] participating = FactionOwnershipTracker.GetParticipatingSlotsSorted();
+            for (int i = 0; i < _lobbyRoster.Count; i++)
+            {
+                var p = _lobbyRoster[i];
+                if (p == null) continue;
+                if (assignedByPeerId.TryGetValue(p.PlayerId, out byte matchedSlot))
+                {
+                    p.FactionSlot = matchedSlot;
+                    continue;
+                }
+
+                byte fallback = 0;
+                if (p.EffectiveFactionSlot >= 1 && p.EffectiveFactionSlot <= 3
+                    && !assignedSlots.Contains(p.EffectiveFactionSlot)
+                    && FactionOwnershipTracker.IsSlotParticipating(p.EffectiveFactionSlot))
+                {
+                    fallback = p.EffectiveFactionSlot;
+                }
+                if (fallback == 0 && participating != null)
+                {
+                    for (int k = 0; k < participating.Length; k++)
+                    {
+                        byte cand = participating[k];
+                        if (!assignedSlots.Contains(cand) && !FactionOwnershipTracker.IsExiled(cand))
+                        {
+                            fallback = cand;
+                            break;
+                        }
+                    }
+                    if (fallback == 0)
+                    {
+                        for (int k = 0; k < participating.Length; k++)
+                        {
+                            byte cand = participating[k];
+                            if (!assignedSlots.Contains(cand))
+                            {
+                                fallback = cand;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (fallback == 0)
+                {
+                    for (byte s = 1; s <= 3; s++)
+                    {
+                        if (!assignedSlots.Contains(s))
+                        {
+                            fallback = s;
+                            break;
+                        }
+                    }
+                }
+                if (fallback != 0)
+                {
+                    assignedSlots.Add(fallback);
+                    p.FactionSlot = fallback;
+                }
+            }
+
+            SyncLocalFactionSlotFromRoster();
+            FactionOwnershipTracker.CaptureCurrentLobbySlotBindings(clearExisting: false);
+            ModLogger.Info($"[CoopSessionManager] Restored {assignedByPeerId.Count} player seat binding(s) from Multi-Faction save.");
+        }
+
+        public static void RequestSeatSwap(byte targetSlot)
+        {
+            int maxSlot = MaxFactionSlots;
+            if (targetSlot < 1 || targetSlot > maxSlot) return;
+            if (!IsSessionActive || Transport == null || AreLobbySettingsLocked)
+                return;
+            if (Transport.LocalPlayerId == 0) return;
+
+            if (Transport.IsHost)
+            {
+                ApplyHostSeatSwap(Transport.LocalPlayerId, targetSlot);
+                return;
+            }
+
+            Transport.SendToPeer(1, SendChannel.ReliableCommand, PacketType.LobbySeatSwapRequest, w =>
+            {
+                w.Write(targetSlot);
+            });
+        }
+
+        public static void RequestHostAssignFaction(byte targetTransportPlayerId, byte targetFaction)
+        {
+            if (!IsSessionActive || Transport == null || !Transport.IsHost) return;
+            if (AreLobbySettingsLocked || GameMode != CoopGameMode.MultiFaction) return;
+            if (targetFaction < 1 || targetFaction > CoopLimits.MaxFactions) return;
+            ApplyHostSeatSwap(targetTransportPlayerId, targetFaction);
+        }
+
+        public static void RandomizeFactionsEvenly()
+        {
+            if (!IsSessionActive || Transport == null || !Transport.IsHost) return;
+            if (AreLobbySettingsLocked || GameMode != CoopGameMode.MultiFaction) return;
+            if (_lobbyRoster.Count == 0) return;
+
+            int n = _lobbyRoster.Count;
+            int maxF = CoopLimits.MaxFactions;
+            int k = Math.Min(n, maxF);
+            if (k < 1) return;
+
+            var rng = new Random(unchecked(Environment.TickCount ^ Guid.NewGuid().GetHashCode()));
+
+            var shuffledPeers = new List<PeerInfo>(_lobbyRoster);
+            for (int i = shuffledPeers.Count - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                var tmp = shuffledPeers[i];
+                shuffledPeers[i] = shuffledPeers[j];
+                shuffledPeers[j] = tmp;
+            }
+
+            var factions = new List<byte>(maxF);
+            for (byte f = 1; f <= maxF; f++) factions.Add(f);
+            for (int i = factions.Count - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                byte tmp = factions[i];
+                factions[i] = factions[j];
+                factions[j] = tmp;
+            }
+
+            for (int i = 0; i < shuffledPeers.Count; i++)
+            {
+                shuffledPeers[i].FactionSlot = factions[i % k];
+            }
+
+            var assignLog = new System.Text.StringBuilder();
+            for (int i = 0; i < _lobbyRoster.Count; i++)
+            {
+                var p = _lobbyRoster[i];
+                if (p == null) continue;
+                if (assignLog.Length > 0) assignLog.Append(", ");
+                assignLog.Append('P').Append(p.PlayerId).Append('(').Append(p.PlayerName).Append(")->F").Append(p.EffectiveFactionSlot);
+            }
+            ModLogger.Info($"[CoopSessionManager] Randomized {n} player(s) evenly across {k} faction(s): {assignLog}");
+            SyncLocalFactionSlotFromRoster();
+            BroadcastLobbyRoster();
+            LobbyStateChanged?.Invoke();
+        }
+
+        internal static void ReassignExiledFactionMembers(byte deadFaction, byte recipientFaction)
+        {
+            if (!IsMultiFactionActive || deadFaction < 1 || recipientFaction < 1
+                || deadFaction > CoopLimits.MaxFactions || recipientFaction > CoopLimits.MaxFactions
+                || deadFaction == recipientFaction)
+            {
+                return;
+            }
+
+            bool changed = false;
+            for (int i = 0; i < _lobbyRoster.Count; i++)
+            {
+                var p = _lobbyRoster[i];
+                if (p != null && p.EffectiveFactionSlot == deadFaction)
+                {
+                    p.FactionSlot = recipientFaction;
+                    changed = true;
+                }
+            }
+            var peers = Transport?.ConnectedPeers;
+            if (peers != null)
+            {
+                for (int i = 0; i < peers.Count; i++)
+                {
+                    var p = peers[i];
+                    if (p != null && p.EffectiveFactionSlot == deadFaction)
+                    {
+                        p.FactionSlot = recipientFaction;
+                        changed = true;
+                    }
+                }
+            }
+            for (int i = 0; i < DisconnectedMatchPeers.Count; i++)
+            {
+                if (DisconnectedMatchPeers[i].FactionSlot == deadFaction)
+                    DisconnectedMatchPeers[i].FactionSlot = recipientFaction;
+            }
+
+            SyncLocalFactionSlotFromRoster();
+            if (changed)
+            {
+                FactionOwnershipTracker.CaptureCurrentLobbySlotBindings(clearExisting: false);
+                ModLogger.Info($"[CoopSessionManager] Reassigned exiled Faction {deadFaction} members -> Faction {recipientFaction}.");
+            }
+        }
+
+        private static void ApplyHostSeatSwap(byte requesterTransportId, byte targetSlot)
+        {
+            if (!IsSessionActive || Transport == null || !Transport.IsHost) return;
+            int maxSlot = MaxFactionSlots;
+            if (AreLobbySettingsLocked || targetSlot < 1 || targetSlot > maxSlot) return;
+
+            var requester = _lobbyRoster.Find(p => p.PlayerId == requesterTransportId);
+            if (requester == null) return;
+            byte oldSlot = requester.EffectiveFactionSlot;
+            if (oldSlot == targetSlot) return;
+
+            if (GameMode == CoopGameMode.MultiFaction)
+            {
+                // Multi-Faction allows unlimited players per faction (cooperative team Archon):
+                // never displace existing members of targetSlot.
+                requester.FactionSlot = targetSlot;
+                ModLogger.Info($"[CoopSessionManager] Lobby faction select: Transport P{requesterTransportId} ({requester.PlayerName}) Faction {oldSlot} -> Faction {targetSlot}.");
+            }
+            else
+            {
+                var occupant = _lobbyRoster.Find(p => p.PlayerId != requesterTransportId && p.EffectiveFactionSlot == targetSlot);
+                if (occupant != null)
+                    occupant.FactionSlot = oldSlot;
+                requester.FactionSlot = targetSlot;
+
+                ModLogger.Info($"[CoopSessionManager] Lobby seat swap: Transport P{requesterTransportId} ({requester.PlayerName}) P{oldSlot} -> P{targetSlot}" +
+                    (occupant != null ? $" (swapped with Transport P{occupant.PlayerId})" : " (empty slot)"));
+            }
+
+            SyncLocalFactionSlotFromRoster();
+            BroadcastLobbyRoster();
+            LobbyStateChanged?.Invoke();
+        }
+
+        public static void DismissDisconnectAlert()
+        {
+            DisconnectAlertDismissed = true;
+        }
+
+        public static void ClearDisconnectAlertAndReservations()
+        {
+            DisconnectedMatchPeers.Clear();
+            HasDisconnectAlert = false;
+            DisconnectAlertSlot = 0;
+            DisconnectAlertPlayerName = string.Empty;
+            DisconnectAlertDismissed = false;
+            UI.DisconnectNoticeOverlay.Reset();
+        }
+
+        private static void EnsureDisconnectAlertUpdated(bool broadcastToClients = false)
+        {
+            if (DisconnectedMatchPeers.Count == 0)
+            {
+                bool wasActive = HasDisconnectAlert;
+                HasDisconnectAlert = false;
+                DisconnectAlertSlot = 0;
+                DisconnectAlertPlayerName = string.Empty;
+                DisconnectAlertDismissed = false;
+                if (wasActive && broadcastToClients)
+                    BroadcastDisconnectNotice(false, 0, string.Empty);
+                return;
+            }
+
+            var latest = DisconnectedMatchPeers[DisconnectedMatchPeers.Count - 1];
+            HasDisconnectAlert = true;
+            DisconnectAlertSlot = latest.FactionSlot;
+            DisconnectAlertPlayerName = latest.PlayerName ?? $"Player {latest.FactionSlot}";
+            DisconnectAlertDismissed = false;
+            if (broadcastToClients)
+                BroadcastDisconnectNotice(true, DisconnectAlertSlot, DisconnectAlertPlayerName);
+        }
+
+        private static void BroadcastDisconnectNotice(bool active, byte slot, string playerName)
+        {
+            if (Transport == null || !Transport.IsHost || !IsSessionActive) return;
+            Transport.Broadcast(SendChannel.ReliableCommand, PacketType.PeerDisconnectNotice, w =>
+            {
+                w.Write(active);
+                w.Write(slot);
+                w.Write(playerName ?? string.Empty);
+            });
+        }
+
+        public static void TogglePauseForDisconnectWait()
+        {
+            if (!IsSessionActive || !IsInSyncedLevel) return;
+            bool curPaused = LockstepClock.PausedBySession || (DXGame.Current != null && DXGame.Current.Paused);
+            bool nextPaused = !curPaused;
+
+            if (Transport == null || Transport.ConnectedPeers == null || Transport.ConnectedPeers.Count <= 1)
+            {
+                // Host is alone waiting for disconnect reconnect; toggle session pause immediately.
+                LockstepClock.SetSessionPause(nextPaused);
+                if (DXGame.Current != null)
+                    DXGame.Current.Paused = nextPaused;
+                GameBridge.ShowTopBanner(
+                    nextPaused ? "已暂停游戏，等待断线玩家通过 Steam 加入重连" : "已恢复游戏",
+                    nextPaused ? Color.Gold : Color.SpringGreen,
+                    3000);
+                return;
+            }
+
+            PauseSyncController.RequestPause(nextPaused);
+        }
+
+        public static bool HostSaveAndExitFromAlert(string overrideSaveName = null)
+        {
+            if (!IsSessionActive || Transport == null || !Transport.IsHost)
+                return false;
+            return GameBridge.SaveCurrentLevelAndExit(overrideSaveName);
+        }
+
+        public static void StartHostSession(bool useLoopback, int lanPort = 0, int lanUdpPort = 0, string publicUdpEndpoint = null)
+        {
+            StopSession();
+            int seed = RollNewGameSeed();
+            LockstepClock.EnableDeterministicSandbox(seed);
+            LockstepClock.RequestPostLoadCalibration(seed, markLoading: false);
+            LockstepClock.ResetBehaviourRandom(seed);
+
+            LocalTcpLoopbackTransport.HostRoomPhaseProvider = () => (byte)RoomPhase;
+            Transport = lanPort > 0
+                ? (INetworkTransport)CreateLanTransport(host: true, port: lanPort, udpPort: lanUdpPort, publicUdpEndpoint: publicUdpEndpoint)
+                : CreateTransport(useLoopback);
+            BindTransportEvents();
+            Transport.StartHost(CoopLimits.MaxPlayers);
+
+            _lobbyRoster.Clear();
+            if (Transport.ConnectedPeers != null)
+            {
+                foreach (var p in Transport.ConnectedPeers)
+                {
+                    _lobbyRoster.Add(new PeerInfo
+                    {
+                        PlayerId = p.PlayerId,
+                        PlayerName = p.PlayerName,
+                        SteamId64 = p.SteamId64,
+                        IsReady = true,
+                        IsLocalOrPrivateLan = p.IsLocalOrPrivateLan
+                    });
+                }
+            }
+            RoomPhase = LobbyRoomPhase.InLobby;
+            HostLaunchIntent = HostLaunchKind.None;
+            BalancePreset = CoopBalancePreset.Balanced;
+            GameMode = CoopGameMode.Archon;
+            DefeatRule = MultiFactionDefeatRule.AllBasesLost;
+            SpawnMode = MultiFactionSpawnMode.Separated;
+            ResumeCountdownEnabled = true;
+            FactionOwnershipTracker.Reset();
+            HostActionHint = string.Empty;
+
+            CommandInterceptor.LocalPlayerId = 1;
+            CommandInterceptor.OnLocalCommandCaptured = OnLocalCommandCaptured;
+            RefreshLocalExternalModsConflict();
+            string hostMode = lanPort > 0 ? "LanTcp" : (useLoopback ? "LocalLoopback" : "SteamP2P");
+            ModLogger.Info($"[CoopSessionManager] Started Host Session (Mode={hostMode}, seed={seed}, verTag={ModInfo.HandshakeVersionTag}).");
+            LobbyStateChanged?.Invoke();
+        }
+
+        public static void JoinSession(bool useLoopback, string targetAddressOrSteamId, bool lanMode = false)
+        {
+            StopSession();
+            RefreshLocalExternalModsConflict();
+            CurrentSessionSeed = SyncSeed;
+            LockstepClock.EnableDeterministicSandbox(CurrentSessionSeed);
+            LockstepClock.RequestPostLoadCalibration(CurrentSessionSeed, markLoading: false);
+            LockstepClock.ResetBehaviourRandom(CurrentSessionSeed);
+
+            Transport = lanMode
+                ? (INetworkTransport)CreateLanTransport(host: false, port: 0)
+                : CreateTransport(useLoopback);
+            BindTransportEvents();
+            Transport.ConnectToHost(targetAddressOrSteamId);
+
+            RoomPhase = LobbyRoomPhase.InLobby;
+            HostLaunchIntent = HostLaunchKind.None;
+            BalancePreset = CoopBalancePreset.Balanced;
+            GameMode = CoopGameMode.Archon;
+            DefeatRule = MultiFactionDefeatRule.AllBasesLost;
+            SpawnMode = MultiFactionSpawnMode.Separated;
+            ResumeCountdownEnabled = true;
+            FactionOwnershipTracker.Reset();
+            HostActionHint = string.Empty;
+            CommandInterceptor.OnLocalCommandCaptured = OnLocalCommandCaptured;
+            string joinMode = lanMode ? "LanTcp" : (useLoopback ? "LocalLoopback" : "SteamP2P");
+            ModLogger.Info($"[CoopSessionManager] Joining Session at '{targetAddressOrSteamId}' (Mode={joinMode}).");
+            LobbyStateChanged?.Invoke();
+        }
+
+        public static void StopSession(bool preserveRejectReason = false)
+        {
+            CommandInterceptor.IsInterceptionEnabled = false;
+            CommandInterceptor.OnLocalCommandCaptured = null;
+            CommandInterceptor.SuppressIndividualMoveExecution = false;
+            CommandInterceptor.InQueueAutoAdvance = false;
+            CommandExecutor.IsReplayingCommand = false;
+            IsInSyncedLevel = false;
+            RoomPhase = LobbyRoomPhase.Idle;
+            HostLaunchIntent = HostLaunchKind.None;
+            BalancePreset = CoopBalancePreset.Balanced;
+            GameMode = CoopGameMode.Archon;
+            DefeatRule = MultiFactionDefeatRule.AllBasesLost;
+            SpawnMode = MultiFactionSpawnMode.Separated;
+            ResumeCountdownEnabled = true;
+            FactionOwnershipTracker.Reset();
+            HostActionHint = string.Empty;
+            HasVersionMismatch = false;
+            VersionMismatchSummary = string.Empty;
+            _versionMismatchAlertedKeys.Clear();
+            _pendingVersionMismatchAlert = null;
+            _externalModsBannerLogged = false;
+            _lastExternalModsAuditTicks = -100000.0;
+            RefreshLocalExternalModsConflict();
+            SteamLobbyError = string.Empty;
+            _pendingSteamLobbyErrorAlert = null;
+            ShouldOpenLobbyOnMainMenu = false;
+            _pendingClientReturnToMainMenu = false;
+            _suppressReturnNotice = false;
+            _lobbyRoster.Clear();
+            LocalTcpLoopbackTransport.HostRoomPhaseProvider = null;
+            ResetSyncTrackingState();
+            Patches.CustomMapSyncManager.ResetForLevelBoundary(resetDefaultParams: true);
+            LockstepClock.DisableDeterministicSandbox();
+            AllyStates.Clear();
+            _localOutgoingQueue.Clear();
+            _hostTurnBuffer.Clear();
+            _hostSymmetricQueue.Clear();
+            _pendingTurnCommands.Clear();
+            CommandInterceptor.ClearPendingLocalBuilds();
+            UI.MultiFactionPanel.Reset();
+            UI.ManualSyncButton.Reset();
+            UI.ResumeCountdownToggleButton.Reset();
+            UI.AllyAlertToggleButton.Reset();
+            UI.PerfOverlayRenderer.Reset();
+            UI.SnapshotProgressOverlay.Reset();
+            ClearDisconnectAlertAndReservations();
+            _pendingOpenGameMenuAfterPause = false;
+            _pendingOpenGameMenuRequestedAtTicks = -1.0;
+            _allowDirectGameMenuOpenOnce = false;
+            _coopGameMenuModalOpened = false;
+            CampaignHubSyncManager.Reset();
+            CleanupActiveLevelTempSnapshotPaths();
+            _lastManualResyncRequestTicks = -100000.0;
+            _peerLastManualResyncRequestTicks.Clear();
+            UI.AllyOverlayRenderer.ClearUnitFactionRings();
+            _hostLastBroadcastSimTick = -1;
+            _hostLastBroadcastTargetTick = -1;
+            _hostSealedPauseAtTick = -1;
+            InputDelayTicks = MinInputDelayTicks;
+            CurrentSmoothedRttMs = 0.0;
+            LocalRttToHostMs = -1.0;
+            _syncedRoomPeerLinks.Clear();
+            _lastRttProbeTicks = -100000.0;
+            _lastDelayAdjustTicks = -100000.0;
+            _peerSmoothedRttMs.Clear();
+            _peerRttSampleTicks.Clear();
+            _peerLastSimTick.Clear();
+            _peerLastSimTickWallMs.Clear();
+            _peerSmoothedMsptMs.Clear();
+            _peerSmoothedFrameMs.Clear();
+            _syncedRoomBottleneckPid = 0;
+            _syncedRoomBottleneckKind = BottleneckKind_None;
+            _gateLastObservedTick = -1;
+            _gateWaitStartTicks = -1.0;
+            _awaitingSnapshotLoad = false;
+            _awaitingClientSnapshotAck = false;
+            _awaitingClientAckStartTicks = -1.0;
+            _hostSnapshotReloadPending = false;
+            _hostWaitingOwnReload = false;
+            _clientSnapshotAckReceived = false;
+            _clientSnapshotAckPeers.Clear();
+            _deferredSessionStartPending = false;
+            _hasEnteredSyncedLevelInMatch = false;
+            _pendingResyncSelectionGroups = null;
+            _lastAutoResyncTicks = -100000.0;
+            _peerLastPosSyncSentTicks.Clear();
+            _peerLastFullPosAlignSentTicks.Clear();
+            _lastEntityPosCorrectedTick.Clear();
+            ClearMultiFactionLiveSyncQueues();
+            _pendingHostSnapshotExport = false;
+            _pendingClientSnapshotLoadPath = null;
+            _lateJoinInProgress = false;
+            _lateJoinPeerId = 0;
+            _lateJoinForcedPause = false;
+            if (!preserveRejectReason)
+                _pendingJoinRejectReason = null;
+            ResetClientReconnectState();
+            _pendingBroadcastSavBytes = null;
+            _pendingBroadcastChkText = null;
+            _kickingLoadFade = false;
+            _loadFadeKickStartTicks = -1.0;
+            _incomingChunks.Clear();
+            _expectedChunks = 0;
+            _expectedSaveBytes = 0;
+            _clientReceivedSnapshotBytes = 0;
+            _clientRxLastSampleBytes = 0;
+            _clientRxLastSampleTicks = -1.0;
+            _clientSmoothedRxBps = 0.0;
+            _clientWaitingSessionStartAfterAck = false;
+            _hasSentSessionStartInLevel = false;
+            _lastSnapshotAckSentTicks = -100000.0;
+            _lastAssembledSaveBytes = 0;
+            _lastAssembledChunks = 0;
+            _lastAssembledCheckContent = string.Empty;
+            _lastAssembledSeed = 0;
+            _lastAssembledIdCounter = 0;
+            _lastAssembledAtTicks = -1.0;
+            _lastSnapshotRxTicks = -1.0;
+            _lastSnapshotChunkRequestTicks = -1.0;
+            _firstUnheadedChunkRxTicks = -1.0;
+            _clientHostLoadingPhaseSinceTicks = -1.0;
+            ClearActiveSnapshotCache();
+            _peerSmoothedMsptMs.Clear();
+            _peerSmoothedFrameMs.Clear();
+            _syncedRoomBottleneckPid = 0;
+            _syncedRoomBottleneckKind = BottleneckKind_None;
+            _networkGate = new TurnInputTickGate();
+            DXGame.LastGameTimeIAUpdate = 0.0;
+            DXPhysicWorld.LastGameTimeUpdatePhysics = 0.0;
+
+            if (Transport != null)
+            {
+                Transport.Dispose();
+                Transport = null;
+            }
+            try
+            {
+                if (DXGame.Current != null && !DXGame.Current.InputEnabled)
+                    DXGame.Current.InputEnabled = true;
+            }
+            catch { }
+            LobbyStateChanged?.Invoke();
+        }
+
+        public static void OnReturningToMainMenu()
+        {
+            if (!IsSessionActive) return;
+
+            bool isHost = Transport.IsHost;
+            bool suppressBroadcast = _suppressReturnNotice;
+            _suppressReturnNotice = false;
+
+            IsInSyncedLevel = false;
+            CommandInterceptor.IsInterceptionEnabled = false;
+            try
+            {
+                if (DXGame.Current != null && !DXGame.Current.InputEnabled)
+                    DXGame.Current.InputEnabled = true;
+            }
+            catch { }
+            CommandInterceptor.SuppressIndividualMoveExecution = false;
+            CommandInterceptor.InQueueAutoAdvance = false;
+            CommandExecutor.IsReplayingCommand = false;
+            PauseSyncController.CancelCountdown();
+            LockstepClock.SetSessionPause(false);
+            RenderVisualInterpolationPatch.ExitVisualSceneUpdate(DXGame.Current);
+            RenderVisualInterpolationPatch.Reset();
+
+            ResetSyncTrackingState();
+            Patches.CustomMapSyncManager.ResetForLevelBoundary(resetDefaultParams: true);
+            AllyStates.Clear();
+            _localOutgoingQueue.Clear();
+            _hostTurnBuffer.Clear();
+            _hostSymmetricQueue.Clear();
+            _pendingTurnCommands.Clear();
+            CommandInterceptor.ClearPendingLocalBuilds();
+            UI.MultiFactionPanel.Reset();
+            UI.ManualSyncButton.Reset();
+            UI.ResumeCountdownToggleButton.Reset();
+            UI.AllyAlertToggleButton.Reset();
+            UI.PerfOverlayRenderer.Reset();
+            UI.SnapshotProgressOverlay.Reset();
+            ClearDisconnectAlertAndReservations();
+            _pendingOpenGameMenuAfterPause = false;
+            _pendingOpenGameMenuRequestedAtTicks = -1.0;
+            _allowDirectGameMenuOpenOnce = false;
+            _coopGameMenuModalOpened = false;
+            CampaignHubSyncManager.Reset();
+            CleanupActiveLevelTempSnapshotPaths();
+            _lastManualResyncRequestTicks = -100000.0;
+            _peerLastManualResyncRequestTicks.Clear();
+            UI.AllyOverlayRenderer.ClearUnitFactionRings();
+            _hostLastBroadcastSimTick = -1;
+            _hostLastBroadcastTargetTick = -1;
+            _hostSealedPauseAtTick = -1;
+            InputDelayTicks = MinInputDelayTicks;
+            CurrentSmoothedRttMs = 0.0;
+            LocalRttToHostMs = -1.0;
+            _syncedRoomPeerLinks.Clear();
+            _lastRttProbeTicks = -100000.0;
+            _lastDelayAdjustTicks = -100000.0;
+            _peerSmoothedRttMs.Clear();
+            _peerRttSampleTicks.Clear();
+            _peerLastSimTick.Clear();
+            _peerLastSimTickWallMs.Clear();
+            _peerSmoothedMsptMs.Clear();
+            _peerSmoothedFrameMs.Clear();
+            _syncedRoomBottleneckPid = 0;
+            _syncedRoomBottleneckKind = BottleneckKind_None;
+            _gateLastObservedTick = -1;
+            _gateWaitStartTicks = -1.0;
+            _awaitingSnapshotLoad = false;
+            _awaitingClientSnapshotAck = false;
+            _awaitingClientAckStartTicks = -1.0;
+            _hostSnapshotReloadPending = false;
+            _hostWaitingOwnReload = false;
+            _clientSnapshotAckReceived = false;
+            _clientSnapshotAckPeers.Clear();
+            _deferredSessionStartPending = false;
+            _hasEnteredSyncedLevelInMatch = false;
+            _pendingResyncSelectionGroups = null;
+            LockstepClock.ClearLoadingFlag();
+            FactionOwnershipTracker.Reset();
+            _pendingHostSnapshotExport = false;
+            _pendingClientSnapshotLoadPath = null;
+            _lateJoinInProgress = false;
+            _lateJoinPeerId = 0;
+            _lateJoinForcedPause = false;
+            _pendingJoinRejectReason = null;
+            ResetClientReconnectState();
+            _pendingBroadcastSavBytes = null;
+            _pendingBroadcastChkText = null;
+            _kickingLoadFade = false;
+            _loadFadeKickStartTicks = -1.0;
+            _incomingChunks.Clear();
+            _expectedChunks = 0;
+            _expectedSaveBytes = 0;
+            _clientReceivedSnapshotBytes = 0;
+            _clientRxLastSampleBytes = 0;
+            _clientRxLastSampleTicks = -1.0;
+            _clientSmoothedRxBps = 0.0;
+            _clientWaitingSessionStartAfterAck = false;
+            _hasSentSessionStartInLevel = false;
+            _lastSnapshotAckSentTicks = -100000.0;
+            _lastAssembledSaveBytes = 0;
+            _lastAssembledChunks = 0;
+            _lastAssembledCheckContent = string.Empty;
+            _lastAssembledSeed = 0;
+            _lastAssembledIdCounter = 0;
+            _lastAssembledAtTicks = -1.0;
+            _lastSnapshotRxTicks = -1.0;
+            _lastSnapshotChunkRequestTicks = -1.0;
+            _firstUnheadedChunkRxTicks = -1.0;
+            _clientHostLoadingPhaseSinceTicks = -1.0;
+            ClearActiveSnapshotCache();
+            _peerSmoothedMsptMs.Clear();
+            _peerSmoothedFrameMs.Clear();
+            _syncedRoomBottleneckPid = 0;
+            _syncedRoomBottleneckKind = BottleneckKind_None;
+            _networkGate = new TurnInputTickGate();
+            DXGame.LastGameTimeIAUpdate = 0.0;
+            DXPhysicWorld.LastGameTimeUpdatePhysics = 0.0;
+            LockstepClock.TickGate = null;
+
+            ShouldOpenLobbyOnMainMenu = true;
+
+            if (isHost)
+            {
+                foreach (var p in _lobbyRoster)
+                {
+                    if (p.PlayerId != 1) p.IsReady = false;
+                }
+                RoomPhase = LobbyRoomPhase.InLobby;
+                HostActionHint = string.Empty;
+                RollNewGameSeed();
+
+                if (!suppressBroadcast)
+                {
+                    Transport.Broadcast(SendChannel.ReliableCommand, PacketType.LobbyHostNotice, w =>
+                    {
+                        w.Write((byte)LobbyHostNoticeType.ReturnToLobby);
+                    });
+                }
+                BroadcastLobbyRoster();
+                ModLogger.Info("[CoopSessionManager] Host returning to Main Menu -> preserved connection and returned room to Lobby.");
+            }
+            else
+            {
+                if (!suppressBroadcast)
+                {
+                    SetLocalReady(false);
+                    ModLogger.Info("[CoopSessionManager] Client returning to Main Menu -> preserved connection and notified Host Unready.");
+                }
+                else
+                {
+                    foreach (var p in _lobbyRoster)
+                    {
+                        if (p.PlayerId != 1) p.IsReady = false;
+                    }
+                    RoomPhase = LobbyRoomPhase.InLobby;
+                    HostActionHint = string.Empty;
+                    Transport.SyncPeers(_lobbyRoster);
+                    ModLogger.Info("[CoopSessionManager] Client followed Host back to Lobby.");
+                }
+            }
+            CampaignHubSyncManager.Reset();
+            CleanupActiveLevelTempSnapshotPaths();
+            LobbyStateChanged?.Invoke();
+        }
+
+        internal static void OnEnteredCampaignHubOnHost()
+        {
+            if (!IsSessionActive || Transport == null || !Transport.IsHost) return;
+            if (IsInSyncedLevel)
+                OnExitedSyncedLevelToNonMainMenu();
+
+            _hostSnapshotReloadPending = false;
+            _hostWaitingOwnReload = false;
+            _awaitingClientSnapshotAck = false;
+            _awaitingClientAckStartTicks = -1.0;
+            _pendingHostSnapshotExport = false;
+            _hasSentSessionStartInLevel = false;
+            _deferredSessionStartPending = false;
+            _levelEndedSynced = false;
+            PauseSyncController.CancelCountdown(broadcastToPeers: false);
+            LockstepClock.SetSessionPause(false);
+            ClearActiveSnapshotCache();
+
+            RoomPhase = LobbyRoomPhase.InCampaignHub;
+            HostActionHint = "房主正在战役大地图界面...";
+            BroadcastLobbyRoster();
+            LobbyStateChanged?.Invoke();
+        }
+
+        internal static void OnClientPrepareForCampaignHubLoad()
+        {
+            if (!IsSessionActive || Transport == null || Transport.IsHost) return;
+            if (IsInSyncedLevel)
+                OnExitedSyncedLevelToNonMainMenu();
+
+            _awaitingSnapshotLoad = false;
+            _pendingClientSnapshotLoadPath = null;
+            _clientWaitingSessionStartAfterAck = false;
+            _deferredSessionStartPending = false;
+            _hasSentSessionStartInLevel = false;
+            _clientHostLoadingPhaseSinceTicks = -1.0;
+            _incomingChunks.Clear();
+            _expectedChunks = 0;
+            _expectedSaveBytes = 0;
+            _clientReceivedSnapshotBytes = 0;
+            _levelEndedSynced = false;
+            PauseSyncController.CancelCountdown(broadcastToPeers: false);
+            LockstepClock.SetSessionPause(false);
+            ClearActiveSnapshotCache();
+
+            RoomPhase = LobbyRoomPhase.InCampaignHub;
+            HostActionHint = "房主正在战役大地图界面...";
+        }
+
+        internal static void NotifyClientReceivedCampaignHubSnapshot()
+        {
+            RoomPhase = LobbyRoomPhase.InCampaignHub;
+            HostActionHint = "房主正在战役大地图界面...";
+            LobbyStateChanged?.Invoke();
+        }
+
+        private static INetworkTransport CreateLanTransport(bool host, int port, int udpPort = 0, string publicUdpEndpoint = null)
+        {
+            INetworkTransport transport = new LocalTcpLoopbackTransport
+            {
+                IsLanMode = true,
+                BindAddress = host ? "0.0.0.0" : "127.0.0.1",
+                ListenPort = (host && port > 0 && port <= 65535) ? port : LocalTcpLoopbackTransport.DefaultPort,
+                ListenUdpPort = (host && udpPort > 0 && udpPort <= 65535) ? udpPort : 0,
+                PublicUdpEndpoint = host ? (publicUdpEndpoint ?? string.Empty) : string.Empty
+            };
+            if (TestHarnessConfig.HasChaos)
+            {
+                var envCfg = ChaosConfig.FromString(TestHarnessConfig.ChaosSpec);
+                envCfg.Enabled = true;
+                LocalChaosEnabled = true;
+                LocalChaosLatencyMs = envCfg.LatencyMs;
+                LocalChaosJitterMs = envCfg.JitterMs;
+                LocalChaosLossRate = envCfg.LossRate;
+                transport = new ChaosTransport(transport, envCfg);
+                ModLogger.Info($"[CoopSessionManager] Chaos injection active on LanTcp: {TestHarnessConfig.ChaosSpec}");
+            }
+            return transport;
+        }
+
+        private static INetworkTransport CreateTransport(bool useLoopback)
+        {
+            INetworkTransport transport = useLoopback
+                ? (INetworkTransport)new LocalTcpLoopbackTransport()
+                : new SteamP2PTransport();
+
+            if (TestHarnessConfig.HasChaos)
+            {
+                var envCfg = ChaosConfig.FromString(TestHarnessConfig.ChaosSpec);
+                envCfg.Enabled = true;
+                LocalChaosEnabled = true;
+                LocalChaosLatencyMs = envCfg.LatencyMs;
+                LocalChaosJitterMs = envCfg.JitterMs;
+                LocalChaosLossRate = envCfg.LossRate;
+                transport = new ChaosTransport(transport, envCfg);
+                ModLogger.Info($"[CoopSessionManager] Chaos injection active: {TestHarnessConfig.ChaosSpec}");
+            }
+            else if (useLoopback)
+            {
+                transport = new ChaosTransport(transport, BuildLocalChaosConfig());
+            }
+            return transport;
+        }
+
+        private static void BindTransportEvents()
+        {
+            Transport.OnPeerConnected += peer =>
+            {
+                ModLogger.Info($"[CoopSessionManager] Peer connected: {peer?.PlayerName} (PlayerId={peer?.PlayerId}, Slot={peer?.EffectiveFactionSlot}, LocalId={Transport.LocalPlayerId})");
+
+                if (Transport.IsHost)
+                {
+                    if (GameBridge.CurrentLevelState != null && peer != null)
+                    {
+                        bool isDuplicateActivePeer = peer.SteamId64 != 0 && _lobbyRoster.Exists(p =>
+                            p.PlayerId == peer.PlayerId && p.SteamId64 == peer.SteamId64);
+                        if (isDuplicateActivePeer
+                            && ((_lateJoinInProgress && _lateJoinPeerId == peer.PlayerId)
+                                || _pendingHostSnapshotExport
+                                || _awaitingClientSnapshotAck
+                                || _hostSnapshotReloadPending))
+                        {
+                            ModLogger.Info($"[LateJoin] Ignoring duplicate handshake for active P{peer.PlayerId} while sync is in progress.");
+                            return;
+                        }
+
+                        if (!TryAcceptLateJoin(peer))
+                        {
+                            LobbyStateChanged?.Invoke();
+                            return;
+                        }
+
+                        UpsertHostLobbyPeer(peer, ready: true, forcedFactionSlot: peer.FactionSlot);
+                        RemoveDisconnectedReservationForPeer(peer);
+                        EnsureDisconnectAlertUpdated(broadcastToClients: true);
+                        BroadcastLobbyRoster();
+                        GameBridge.ShowTopBanner($"P{peer.EffectiveFactionSlot} ({peer.PlayerName}) 正在重连加入，正在同步战局...", Color.Cyan, 4000);
+                        RequestSnapshotBroadcast();
+                    }
+                    else
+                    {
+                        if (peer != null)
+                            UpsertHostLobbyPeer(peer, ready: peer.PlayerId == 1 || peer.IsReady);
+                        GameBridge.ShowTopBanner($"Co-op Peer Connected: {peer?.PlayerName}", Color.SpringGreen, 3000);
+                        BroadcastLobbyRoster();
+                    }
+                }
+                else
+                {
+                    GameBridge.ShowTopBanner($"Co-op Peer Connected: {peer?.PlayerName}", Color.SpringGreen, 3000);
+                    if (Transport.ConnectedPeers != null && Transport.ConnectedPeers.Count > 0)
+                    {
+                        _lobbyRoster.Clear();
+                        foreach (var p in Transport.ConnectedPeers)
+                        {
+                            _lobbyRoster.Add(new PeerInfo
+                            {
+                                PlayerId = p.PlayerId,
+                                FactionSlot = p.EffectiveFactionSlot,
+                                PlayerName = p.PlayerName,
+                                SteamId64 = p.SteamId64,
+                                IsReady = p.IsReady,
+                                IsLocalOrPrivateLan = p.IsLocalOrPrivateLan
+                            });
+                        }
+                    }
+                    SyncLocalFactionSlotFromRoster();
+                }
+                LobbyStateChanged?.Invoke();
+            };
+
+            Transport.OnPeerDisconnected += playerId =>
+            {
+                var deadPeer = _lobbyRoster.Find(p => p.PlayerId == playerId);
+                byte deadSlot = deadPeer?.EffectiveFactionSlot ?? playerId;
+                string deadName = !string.IsNullOrEmpty(deadPeer?.PlayerName) ? deadPeer.PlayerName : $"Player {deadSlot}";
+                ulong deadSteamId = deadPeer?.SteamId64 ?? 0UL;
+
+                AllyStates.Remove(deadSlot);
+                _peerSmoothedRttMs.Remove(playerId);
+                _peerRttSampleTicks.Remove(playerId);
+                _syncedRoomPeerLinks.Remove(playerId);
+                _peerLastSimTick.Remove(playerId);
+                _peerLastSimTickWallMs.Remove(playerId);
+                _peerDesyncStates.Remove(playerId);
+                _peerLastManualResyncRequestTicks.Remove(playerId);
+                _peerLastPosSyncSentTicks.Remove(playerId);
+                _peerLastFullPosAlignSentTicks.Remove(playerId);
+                _clientSnapshotAckPeers.Remove(playerId);
+                if (playerId == _lateJoinPeerId)
+                {
+                    bool abortedLateJoinExport = _lateJoinInProgress && _pendingHostSnapshotExport;
+                    _lateJoinInProgress = false;
+                    _lateJoinPeerId = 0;
+                    if (abortedLateJoinExport)
+                    {
+                        _pendingHostSnapshotExport = false;
+                        if (_lateJoinForcedPause)
+                            LockstepClock.SetSessionPause(false);
+                    }
+                    _lateJoinForcedPause = false;
+                    _lateJoinWasAlreadyPaused = false;
+                }
+                _lobbyRoster.RemoveAll(p => p.PlayerId == playerId);
+                if (Transport != null && Transport.IsHost)
+                    UpdateAdaptiveInputDelay();
+
+                if (Transport != null && Transport.IsHost)
+                {
+                    bool inActiveMatch = playerId != 1
+                        && (IsInSyncedLevel || (GameBridge.CurrentLevelState != null && !GameBridge.IsLevelEnded()));
+                    if (inActiveMatch)
+                    {
+                        DisconnectedMatchPeers.RemoveAll(r =>
+                            (deadSteamId != 0UL && r.SteamId64 == deadSteamId)
+                            || r.FactionSlot == deadSlot);
+                        DisconnectedMatchPeers.Add(new DisconnectedPeerReservation
+                        {
+                            SteamId64 = deadSteamId,
+                            PlayerName = deadName,
+                            FactionSlot = deadSlot,
+                            DisconnectedAtTicks = DXHelper_Environment.Ticks
+                        });
+                        if (UnwrapTransport() is SteamP2PTransport steamTrans)
+                            steamTrans.SetLobbyJoinable(true);
+
+                        EnsureDisconnectAlertUpdated(broadcastToClients: true);
+                        ModLogger.Warn($"[Disconnect] Mid-game peer {deadName} (TransportP{playerId}, FactionSlot P{deadSlot}) disconnected. Ownership preserved; slot P{deadSlot} reserved for Steam rejoin.");
+                        GameBridge.ShowTopBanner($"玩家 {deadName} (P{deadSlot}) 已断线（基地已保留）！可暂停等待 Steam 加入重连或保存退出", Color.OrangeRed, 6000);
+                    }
+                    else
+                    {
+                        GameBridge.ShowTopBanner($"Player {deadSlot} Disconnected", Color.OrangeRed, 3000);
+                    }
+
+                    BroadcastLobbyRoster();
+                    LobbyStateChanged?.Invoke();
+                    if (_awaitingClientSnapshotAck && AreAllConnectedClientsSnapshotAcked())
+                    {
+                        _clientSnapshotAckReceived = true;
+                        TryCompleteHostSyncBarrier();
+                    }
+                }
+                else if (Transport != null && !Transport.IsHost)
+                {
+                    if (playerId == 1)
+                    {
+                        _networkGate.MarkReady(int.MaxValue);
+                        IsInSyncedLevel = false;
+                        bool hasRejectReason = !string.IsNullOrEmpty(_pendingJoinRejectReason);
+                        if (!hasRejectReason)
+                            GameBridge.ShowTopBanner("Host disconnected / Room disbanded", Color.OrangeRed, 3500);
+                        StopSession(preserveRejectReason: hasRejectReason);
+                    }
+                    else
+                    {
+                        if (IsInSyncedLevel || (GameBridge.CurrentLevelState != null && !GameBridge.IsLevelEnded()))
+                        {
+                            HasDisconnectAlert = true;
+                            DisconnectAlertSlot = deadSlot;
+                            DisconnectAlertPlayerName = deadName;
+                            DisconnectAlertDismissed = false;
+                            GameBridge.ShowTopBanner($"玩家 {deadName} (P{deadSlot}) 已断线（基地保留，等待房主处理）", Color.OrangeRed, 5000);
+                        }
+                        else
+                        {
+                            GameBridge.ShowTopBanner($"Player {deadSlot} Disconnected", Color.OrangeRed, 3000);
+                        }
+                        LobbyStateChanged?.Invoke();
+                    }
+                }
+            };
+
+            Transport.OnPacketReceived += OnPacketReceived;
+            Transport.OnVersionMismatch += OnTransportVersionMismatch;
+            if (UnwrapTransport(Transport) is SteamP2PTransport steamTransport)
+            {
+                steamTransport.OnLobbyReady += () =>
+                {
+                    SteamLobbyError = string.Empty;
+                    _pendingSteamLobbyErrorAlert = null;
+                    LobbyStateChanged?.Invoke();
+                };
+                steamTransport.OnLobbyError += OnSteamLobbyError;
+            }
+        }
+
+        private static void OnSteamLobbyError(string shortError, string detailError)
+        {
+            SteamLobbyError = shortError ?? string.Empty;
+            _pendingSteamLobbyErrorAlert = detailError ?? shortError;
+            LobbyStateChanged?.Invoke();
+        }
+
+        private static void OnTransportVersionMismatch(string peerName, string localVer, string remoteVer)
+        {
+            string peerLabel = string.IsNullOrEmpty(peerName)
+                ? (Transport != null && Transport.IsHost ? "客机" : "房主")
+                : peerName;
+            string localDisp = ModLoaderCompat.FormatVersionTagDisplay(localVer);
+            string remoteDisp = ModLoaderCompat.FormatVersionTagDisplay(remoteVer);
+            bool envOnly = ModLoaderCompat.IsEnvironmentOnlyMismatch(localVer, remoteVer);
+
+            HasVersionMismatch = true;
+            VersionMismatchSummary = envOnly
+                ? $"⚠ 运行环境不一致：本机 {localDisp} ≠ {peerLabel} {remoteDisp}"
+                : $"⚠ 版本不一致：本机 {localDisp} ≠ {peerLabel} {remoteDisp}";
+
+            if (Transport != null && !Transport.IsHost && LocalPeer != null && LocalPeer.IsReady)
+            {
+                SetLocalReady(false);
+            }
+
+            string key = $"{peerLabel}|{localVer}|{remoteVer}";
+            if (_versionMismatchAlertedKeys.Add(key))
+            {
+                ModLogger.Warn($"[CoopSessionManager] {VersionMismatchSummary}");
+                _pendingVersionMismatchAlert = envOnly
+                    ? $"检测到联机双方游戏运行环境不一致！\n\n" +
+                      $"本机环境：{localDisp}\n" +
+                      $"对端 ({peerLabel})：{remoteDisp}\n\n" +
+                      $"TABModLoader 修改了底层伤害结算、部队散开与电网传播逻辑，原版与 ModLoader 混连（或启用外部子模组）必定发生严重不同步。\n" +
+                      $"请双方统一使用「纯 Steam 原版」或「相同版本 ModLoader（且在【模组】界面禁用其他子Mod）」，重新建立房间后再开始游戏！"
+                    : $"检测到联机 Mod 版本或运行环境不一致！\n\n" +
+                      $"本机版本：{localDisp}\n" +
+                      $"对端 ({peerLabel})：{remoteDisp}\n\n" +
+                      $"版本或环境不一致会导致市长候选不同、伤害/寻路计算分叉与严重不同步。\n" +
+                      $"请所有联机玩家保持完全相同的 TABCoopMod 版本与运行环境（纯原版，或同版本 ModLoader 且无外部子Mod）后再开始游戏！";
+                GameBridge.ShowTopBanner($"环境/版本不一致: {localDisp} != {remoteDisp}", Color.OrangeRed, 5000);
+            }
+            LobbyStateChanged?.Invoke();
+        }
+
+        /// <summary>
+        /// Host accepts a peer that connected while a level is running. The existing
+        /// full-resync path pauses everyone, lets the new client load, then resumes.
+        /// </summary>
+        private static void RemoveDisconnectedReservationForPeer(PeerInfo peer)
+        {
+            if (peer == null || DisconnectedMatchPeers.Count == 0) return;
+            DisconnectedMatchPeers.RemoveAll(r =>
+                (peer.SteamId64 != 0 && r.SteamId64 == peer.SteamId64)
+                || r.FactionSlot == peer.EffectiveFactionSlot);
+        }
+
+        private static byte ResolveReconnectingFactionSlot(PeerInfo peer)
+        {
+            var occupied = new HashSet<byte>();
+            foreach (var p in _lobbyRoster)
+            {
+                if (p != null && p.PlayerId != 0 && p.PlayerId != peer.PlayerId)
+                    occupied.Add(p.EffectiveFactionSlot);
+            }
+
+            if (peer.SteamId64 != 0)
+            {
+                var exactSteam = DisconnectedMatchPeers.Find(r => r.SteamId64 == peer.SteamId64 && !occupied.Contains(r.FactionSlot));
+                if (exactSteam != null) return exactSteam.FactionSlot;
+            }
+
+            if (DisconnectedMatchPeers.Count > 0)
+            {
+                string cleanName = (peer.PlayerName ?? string.Empty).Split('#')[0];
+                var nameMatch = DisconnectedMatchPeers.Find(r =>
+                    !occupied.Contains(r.FactionSlot)
+                    && !string.IsNullOrEmpty(r.PlayerName)
+                    && string.Equals(r.PlayerName.Split('#')[0], cleanName, StringComparison.OrdinalIgnoreCase));
+                if (nameMatch != null) return nameMatch.FactionSlot;
+
+                var anyRes = DisconnectedMatchPeers.Find(r => !occupied.Contains(r.FactionSlot));
+                if (anyRes != null) return anyRes.FactionSlot;
+            }
+
+            if (GameMode == CoopGameMode.MultiFaction)
+                return FactionOwnershipTracker.PickReconnectFactionSlot(peer.SteamId64, occupied, peer.PlayerName);
+
+            for (byte s = 2; s <= 3; s++)
+                if (!occupied.Contains(s)) return s;
+            return !occupied.Contains(1) ? (byte)1 : (byte)0;
+        }
+
+        private static void UpsertHostLobbyPeer(PeerInfo peer, bool ready, byte? forcedFactionSlot = null)
+        {
+            if (peer == null) return;
+            _lobbyRoster.RemoveAll(p =>
+                p.PlayerId == peer.PlayerId
+                || (peer.SteamId64 != 0 && p.SteamId64 == peer.SteamId64 && p.PlayerId != 1));
+            byte slot = AllocateFreeFactionSlotForJoiningPeer(peer, forcedFactionSlot);
+            peer.FactionSlot = slot;
+            _lobbyRoster.Add(new PeerInfo
+            {
+                PlayerId = peer.PlayerId,
+                FactionSlot = slot,
+                PlayerName = peer.PlayerName,
+                SteamId64 = peer.SteamId64,
+                IsReady = peer.PlayerId == 1 || ready,
+                IsLocalOrPrivateLan = peer.IsLocalOrPrivateLan
+            });
+            _lobbyRoster.Sort((a, b) => a.PlayerId.CompareTo(b.PlayerId));
+            SyncLocalFactionSlotFromRoster();
+        }
+
+        private static bool TryAcceptLateJoin(PeerInfo peer)
+        {
+            if (peer == null || !IsSessionActive || Transport == null || !Transport.IsHost)
+                return false;
+
+            if (!IsInSyncedLevel)
+            {
+                RejectLateJoin(peer, "房主正在加载，暂不能加入");
+                return false;
+            }
+
+            string reason = null;
+            byte resolvedSlot = 0;
+            if (LockstepClock.LoadingLevel || GameBridge.IsGameLoading())
+                reason = "房主正在加载，暂不能加入";
+            else if (GameBridge.IsLevelEnded())
+                reason = "本局已结束";
+            else if (_pendingHostSnapshotExport || _awaitingClientSnapshotAck
+                || _hostSnapshotReloadPending || _hostWaitingOwnReload || _lateJoinInProgress)
+                reason = "房主正在同步，请稍后再试";
+            else
+            {
+                int otherClientCount = 0;
+                foreach (var p in GetEffectivePeers())
+                {
+                    if (p != null && p.PlayerId != 1 && p.PlayerId != peer.PlayerId)
+                        otherClientCount++;
+                }
+                if (otherClientCount >= 2)
+                {
+                    reason = "房间已满（最多 3 人）";
+                }
+                else
+                {
+                    resolvedSlot = ResolveReconnectingFactionSlot(peer);
+                    if (resolvedSlot == 0)
+                        reason = GameMode == CoopGameMode.MultiFaction
+                            ? "当前独立基地对局无可用空闲阵营槽位"
+                            : "当前对局无可用空闲位置";
+                }
+            }
+
+            if (!string.IsNullOrEmpty(reason))
+            {
+                RejectLateJoin(peer, reason);
+                return false;
+            }
+
+            peer.FactionSlot = resolvedSlot;
+            _lateJoinInProgress = true;
+            _lateJoinPeerId = peer.PlayerId;
+            _lateJoinWasAlreadyPaused = LockstepClock.PausedBySession;
+            _lateJoinForcedPause = !_lateJoinWasAlreadyPaused;
+
+            ModLogger.Info($"[LateJoin] Accepted Transport P{peer.PlayerId} into FactionSlot P{resolvedSlot} (wasAlreadyPaused={_lateJoinWasAlreadyPaused}); pausing for full snapshot resync.");
+            LockstepClock.SetSessionPause(true);
+            return true;
+        }
+
+        private static void RejectLateJoin(PeerInfo peer, string reason)
+        {
+            if (peer == null) return;
+            ModLogger.Warn($"[LateJoin] Rejected P{peer.PlayerId}: {reason}");
+            try
+            {
+                Transport?.SendToPeer(peer.PlayerId, SendChannel.ReliableCommand, PacketType.JoinRejected,
+                    w => w.Write(reason));
+            }
+            catch { }
+            int removed = _lobbyRoster.RemoveAll(p => p.PlayerId == peer.PlayerId);
+            try { Transport?.DisconnectPeer(peer.PlayerId); } catch { }
+            if (removed > 0)
+                BroadcastLobbyRoster();
+            GameBridge.ShowTopBanner(reason, Color.OrangeRed, 3500);
+        }
+    }
+}

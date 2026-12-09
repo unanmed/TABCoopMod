@@ -67,6 +67,7 @@ namespace TABCoopMod.Core
         public static string Method_MainMenu_SwitchCategory     = "#=zp8c19tQ=";
         public static string Method_MainMenu_OnLoadComplete     = "#=zwK_pUIeRBpbp";
         public static string Method_MainMenu_OnContinueLoad     = "#=z90VC8V_3LX2x";
+        public static string Method_MainMenu_OnNewCampaign    = "#=zUqzZWpz$nDP$YuNgQdAZhUE=";
         public static string Method_MainMenu_OnNewSurvival      = "#=zxd3DE94B60Abw_zkg7L488DfPg5s";
         public static string Method_MainMenu_OnCustomMap        = "#=zDnLtRmxOqjXPh5h9_Q==";
         public static string NestedEnum_MainMenu_TMenuCategory  = "TMenuCategory";
@@ -74,6 +75,7 @@ namespace TABCoopMod.Core
         // ====================================================================
         // 5. ZXSystemGameLevel Members
         // ====================================================================
+        public static string Field_LevelSys_OWorld              = "#=zdQcz$vrrI8YR";
         public static string Field_LevelSys_PendingCommand      = "#=z0o_eM4o=";
         public static string Field_LevelSys_PendingTarget       = "#=zsP3wQ40=";
         public static string Field_LevelSys_MouseWorldPos       = "#=zetgfbFxpsSuV";
@@ -131,6 +133,7 @@ namespace TABCoopMod.Core
         public static string Method_ZXCommand_OnEnqueue         = "#=z2HSlEXo=";
         public static string Method_ZXCommand_OnDequeue         = "#=zpp4L3hE=";
         public static string Type_ContractMercenary             = "ZX.Commands.ContractMercenary";
+        public static string Type_Interact                      = "ZX.Commands.Interact";
         public static string Type_TheInn                        = "ZX.Entities.TheInn";
         public static string Method_TheInn_GetMercenaries       = "#=zsHCRSAjADbRATwM37ZifboM=";
         public static string Method_Build_PlaceBuilding         = "#=zBTwSMLo=";
@@ -147,18 +150,22 @@ namespace TABCoopMod.Core
         public static string Method_ZXEntity_GetSelectable      = "#=zTXZoQFXOaWH7";
         public static string Method_ZXEntity_Unselect           = "#=zIypU1vOCzKav";
         public static string Method_ZXEntity_SpawnInfectedUnits = "#=z_IXLMWUM6hFWp6KjLg==";
+        public static string Method_ZXEntity_DetectCellWithActivity = "#=zNLBMDZtSEulr";
         public static string Method_ZXEntity_IsOppositeNature   = "#=zyqIcAEeeAjQu";
         public static string Type_CUnitsHolder                  = "ZX.Components.CUnitsHolder";
         public static string Method_CUnitsHolder_LayoutUnits    = "#=z$u_Vq_TD1u1$HY7FEWzXbL0=";
         public static string Method_LevelState_SpawnOverflowPickable = "#=z1IJD3jdQHb0_U6q0SvO_li0=";
         public static string Method_ZXCommand_ApplyDamageToTarget    = "#=zySWFpQVBW8aiJpKOR5RMuUQ=";
+        public static string Method_ZXCommand_GetTargetsInAttackArea = "#=zTtz1ERAsknELX0Zr0A==";
         public static string Method_ZXEntity_GetLife            = "#=zS6TvFuwF_68l";
         public static string Method_ZXEntity_GetMovable         = "#=zCv3n3xlGOMilHuHlHA==";
         public static string Method_ZXEntity_GetDefaultParams   = "#=zcODCID3ur9P9";
         public static string Method_ZXEntity_RefreshBodyMask    = "#=zIypU1vOCzKav";
+        public static string Method_Zombie_OnAttacked           = "#=zYgT24UvF4uULJ_0tEQ==";
         public static string Type_CEntityWatcher                = "ZX.Components.CEntityWatcher";
         public static string Method_CEntityWatcher_UpdateWatch  = "#=zeRH0JCyR0JcPKUO3SQ==";
         public static string Method_CEntityWatcher_GetWallInRoute = "#=zqyVWs5Nb64VULfbWHg==";
+        public static string Method_CEntityWatcher_AlertOnAttack  = "#=zXrMC4kibLpjfUD8$VHAoA1I=";
         public static string Field_CEntityWatcher_TargetMask    = "#=zQuhHE0hijiPHtz8vfQ==";
         public static string Field_CEntityWatcher_TargetEntity  = "#=zzHNTi1HK7zWIwekjb$Gg3RtTI7SD";
 
@@ -458,6 +465,8 @@ namespace TABCoopMod.Core
         public static string Method_ZXCommand_CancelRefund          = "#=zTx92yEE=";
         public static string Method_ZXCommand_CancelProgress        = "#=z9whD4sw=";
         public static string Method_ZXMayor_LoadAll                 = "#=zl1IE4Os2suIF";
+        public static string Method_ZXCampaign_GetAll               = "#=zUztQ2Xi0BMya";
+        public static string Method_ZXCampaign_LoadAll              = "#=zl1IE4Os2suIF";
         public static string Field_ZXEntity_CachedMinimapColor      = "#=zK_R0cmV1aBjs";
         public static string Field_ZXEntity_BaseMinimapColor        = "#=zd_y1feWnG0usZCJzLQ==";
         public static string Field_Building_ResourceCost            = "#=zXbxJzH8=";
@@ -479,6 +488,7 @@ namespace TABCoopMod.Core
         public static string Type_CInfectionNest                    = "ZX.Components.CInfectionNest";
         public static string Method_CInfectionNest_OnUpdate         = "#=z5GPRaBw=";
         public static string Method_CInfectionNest_GenerateUnits    = "#=zhLBqOyoki5Mmzj47tAxLxu8=";
+        public static string Method_CInfectionNest_SpawnToScene     = "#=zt_YNhri1wPuadjceDA==";
         public static string Method_CRotatingEngine_OnUpdate        = "#=z5GPRaBw=";
         public static string Method_CBird_StartFlight               = "#=zxisWwAA=";
         public static string Method_CBird_GetRandomHeight           = "#=z4ZFInv$6iTpo";
@@ -625,6 +635,55 @@ namespace TABCoopMod.Core
         public static string Method_CUnitGenerator_OnUpdate        = "#=zzHXxhbjNa0Zf";
         public static string Method_ZXLevelEvent_Trigger           = "#=zrITPs$A=";
 
+        // ====================================================================
+        // 30. Stage C Save/Load Precision & Target Normalization Symbols
+        // ====================================================================
+        public static string Field_CEntityWatcher_TargetId         = "#=zCpjgds6$9kwn7WRKPA==";
+        public static string Field_BData_ActionTarget              = "#=zr3x0gSk=";
+        public static string Field_ZXCommandTarget_EntityRef       = "#=zoTI4VMw72das";
+        public static string Type_CBehaviour                       = "ZX.Components.CBehaviour";
+
+        // ====================================================================
+        // 31. Campaign Hub (Out-of-Match Co-op Sync) Symbols
+        // ====================================================================
+        public static string Method_ZXGame_ExitLevelToCampaign     = "#=zWCmcrOU$UwwfhacozAUiVe4=";
+        public static string Method_ZXGame_PlayTextClip            = "#=zhyCmpRZNmz$V";
+        public static string Method_ZXGame_PlayVideo               = "#=zz0__FlAzbM3R";
+        public static string Method_ZXGame_ShowCampaignCompleted   = "#=zfDoraNu0LFb0Cd7QlA==";
+        public static string Method_CampaignSys_OnLoadComplete     = "#=zwK_pUIeRBpbp";
+        public static string Method_CampaignSys_SetSection         = "#=zug9WEZ0=";
+        public static string Method_CampaignSys_OpenGameMenu       = "#=zzka5dmAa0T2CCA26KA==";
+        public static string Method_CampaignSys_ShowDifficultyDlg  = "#=zMYsgGCY9iI9bnN_1ad1oOh8=";
+        public static string Method_CampaignSys_ShowHeroChooseDlg  = "#=zlnQbbnm$HxM73HSRvA==";
+        public static string Method_CampaignSys_ShowNewsDlg        = "#=ziWiYQi_Ld0zlevvbMg==";
+        public static string Method_CampaignSys_ShowMissionEndStats= "#=zMdyC1ahrx_F65kJeiw==";
+        public static string Method_CampaignSys_ShowMissionInLevelDlg = "#=zO4QkFWFqNm3TGuqW8Q==";
+        public static string Method_CampaignSys_ShowCampaignScoreDlg = "#=zlG1hf0OPENFtY45qOXYx4vE=";
+        public static string Method_CampaignSys_RefreshResearchTree = "#=zrP3F5pMF_YpL4hPZKg==";
+        public static string Method_CampaignSys_RefreshHeroPanel   = "#=zk2iwrrO60$QX";
+        public static string Method_CampaignSys_RefreshHeroPerks   = "#=zOdOGS0vo1owb";
+        public static string Method_CampaignSys_OnMissionClicked   = "#=zHsnYfYJ9R8QCAE2ITnw5mOw=";
+        public static string Method_CampaignSys_PanToWorldPoint    = "#=zla68d1FtXCduq1gg7A==";
+        public static string Method_CampaignSys_OpenMissionWindow  = "#=zTXVeLEzmp9Q3Xxvsig==";
+        public static string Method_CampaignSys_InitWorldMap       = "#=zFpgaOrgqHAzLKPVeVw==";
+        public static string Field_CampaignSys_CurrentSection      = "#=zJp_imGTmE$cF";
+        public static string Field_CampaignSys_InputEnabled        = "#=zghU0SVAik$L3";
+        public static string Field_CampaignSys_WorldMapObj         = "#=zT2kHpnxKPvIZ92A_gQ==";
+        public static string Field_CampaignSys_WorldMapZoom        = "#=zKstKiewOGH7l";
+        public static string Field_CampaignSys_TechTreeCtrl        = "#=zTdXX7Etql1TL$hvW54ITWik=";
+        public static string Field_CampaignSys_HeroPanelObj        = "#=ziyw4D40RFK_U168V4g==";
+        public static string Field_CampaignSys_RootHudObj          = "#=zphg$7T0x0GWi";
+        public static string Field_CampaignSys_MissionObjList      = "#=z0ARgUleZVh4a4n2jfw==";
+        public static string Field_CampaignSys_HudStripObj         = "#=z7aj6HTwPjz9p";
+        public static string Method_CampaignState_UnlockRefresh    = "#=zi1WCBXHHZbDP9kyaFQ==";
+        public static string Method_CampaignState_EntitiesRefresh  = "#=zn_hO_SVAE4k8";
+        public static string Method_CampaignState_BuyResearch      = "#=zYQOmNDl3GrLXjDZeOA==";
+        public static string Method_CampaignState_RefundResearch   = "#=zbkVHqZ9cKv04ViPqdDFWadE=";
+        public static string Method_CampaignState_BuyHeroPerk      = "#=znl8geUq8H$xB";
+        public static string Method_CampaignState_RefundHeroPerk   = "#=zwrsw9ZH2_NKyfHF$cQ==";
+        public static string Method_CampaignState_SetLastMission   = "#=zKCoKYUasWZjk3rBl0nkgrU3hMML5";
+        public static string Field_CustomCommandCategory_Current   = "#=zQFWYIvs=";
+
         /// <summary>
         /// Switches symbol bindings at startup when running inside JKstring's TABModLoader
         /// deobfuscated TheyAreBillions.exe runtime. No-op on vanilla Steam executable.
@@ -683,10 +742,12 @@ namespace TABCoopMod.Core
             Method_MainMenu_SwitchCategory     = "UpdateMenu";
             Method_MainMenu_OnLoadComplete     = "ShowScene";
             Method_MainMenu_OnContinueLoad     = "bContinue_Activated";
+            Method_MainMenu_OnNewCampaign    = "bNewCampaign_Activated";
             Method_MainMenu_OnNewSurvival      = "bNewSurvivalGame_Activated";
             Method_MainMenu_OnCustomMap        = "_BCustomLevels_Activated";
 
             // 5. ZXSystemGameLevel Members
+            Field_LevelSys_OWorld                  = "_OWorld";
             Field_LevelSys_PendingCommand          = "_CurrentCommand";
             Field_LevelSys_PendingTarget           = "_CurrentTarget";
             Field_LevelSys_MouseWorldPos           = "_MouseWorldPosition";
@@ -751,16 +812,20 @@ namespace TABCoopMod.Core
             Method_ZXEntity_GetSelectable          = "get_CSelectable";
             Method_ZXEntity_Unselect               = "UpdateCategoryMask";
             Method_ZXEntity_SpawnInfectedUnits     = "RaiseZombies";
+            Method_ZXEntity_DetectCellWithActivity = "DetectCellWithActivity";
             Method_ZXEntity_IsOppositeNature       = "IsEnemy";
             Method_CUnitsHolder_LayoutUnits        = "DistributeUnits";
             Method_LevelState_SpawnOverflowPickable = "AddPickableItemToCommandCenter";
             Method_ZXCommand_ApplyDamageToTarget   = "PerformAttackEffectOnTarget";
+            Method_ZXCommand_GetTargetsInAttackArea = "GetTargetsInAttackArea";
             Method_ZXEntity_GetLife                = "get_CLife";
             Method_ZXEntity_GetMovable             = "get_CMovable";
             Method_ZXEntity_GetDefaultParams       = "get_Params";
             Method_ZXEntity_RefreshBodyMask        = "UpdateCategoryMask";
+            Method_Zombie_OnAttacked               = "OnAttackedBy";
             Method_CEntityWatcher_UpdateWatch      = "UpdateNearestEnemy";
             Method_CEntityWatcher_GetWallInRoute   = "GetWallInRoute";
+            Method_CEntityWatcher_AlertOnAttack    = "AlertOnAttack";
             Field_CEntityWatcher_TargetMask        = "_EnemyMask";
             Field_CEntityWatcher_TargetEntity      = "_NearestEntityEnemy";
 
@@ -1003,6 +1068,8 @@ namespace TABCoopMod.Core
             Method_ZXCommand_CancelRefund          = "OnCancel";
             Method_ZXCommand_CancelProgress        = "Cancel";
             Method_ZXMayor_LoadAll                 = "LoadAll";
+            Method_ZXCampaign_GetAll               = "get_All";
+            Method_ZXCampaign_LoadAll              = "LoadAll";
             Field_ZXEntity_CachedMinimapColor      = "_MiniMapColor";
             Field_ZXEntity_BaseMinimapColor        = "_MiniMapColorDefaultValue";
             Field_Building_ResourceCost            = "_Resources";
@@ -1020,6 +1087,7 @@ namespace TABCoopMod.Core
             Method_GenerationRequest_SetTemplate   = "set_Template";
             Method_CInfectionNest_OnUpdate         = "OnUpdate";
             Method_CInfectionNest_GenerateUnits    = "GenerateInfectedUnits";
+            Method_CInfectionNest_SpawnToScene     = "AddZombiesToScene";
             Method_CRotatingEngine_OnUpdate        = "OnUpdate";
             Method_CBird_StartFlight               = "StartFlight";
             Method_CBird_GetRandomHeight           = "GetRandomHeight";
@@ -1120,6 +1188,50 @@ namespace TABCoopMod.Core
             Method_ZXEntity_CanAttackTarget        = "IsEntityInAttackRange";
             Method_CUnitGenerator_OnUpdate         = "Entity_EventOnUpdate";
             Method_ZXLevelEvent_Trigger            = "Trigger";
+
+            // 30. Stage C Save/Load Precision & Target Normalization
+            Field_CEntityWatcher_TargetId          = "_IDNearestEntityEnemy";
+            Field_BData_ActionTarget               = "_SerialActionTarget";
+            Field_ZXCommandTarget_EntityRef        = "_SerEntityRef";
+
+            // 31. Campaign Hub (Out-of-Match Co-op Sync)
+            Method_ZXGame_ExitLevelToCampaign      = "ExitToCampaign";
+            Method_ZXGame_PlayTextClip             = "ShowTextClip";
+            Method_ZXGame_PlayVideo                = "PlayVideo";
+            Method_ZXGame_ShowCampaignCompleted    = "ShowCampaignCompleted";
+            Method_CampaignSys_OnLoadComplete      = "ShowScene";
+            Method_CampaignSys_SetSection          = "SetSection";
+            Method_CampaignSys_OpenGameMenu        = "ShowGameMenu";
+            Method_CampaignSys_ShowDifficultyDlg   = "ShowDifficultyWindow";
+            Method_CampaignSys_ShowHeroChooseDlg   = "ShowHeroSelectionWindow";
+            Method_CampaignSys_ShowNewsDlg         = "ShowNewsWindow";
+            Method_CampaignSys_ShowMissionEndStats = "ShowMissionEndWindow";
+            Method_CampaignSys_ShowMissionInLevelDlg = "ShowCurrentMissionWindow";
+            Method_CampaignSys_ShowCampaignScoreDlg = "ShowScoreWindow";
+            Method_CampaignSys_RefreshResearchTree = "UpdateResearchTree";
+            Method_CampaignSys_RefreshHeroPanel    = "UpdateHeroSection";
+            Method_CampaignSys_RefreshHeroPerks    = "UpdateHeroPerks";
+            Method_CampaignSys_OnMissionClicked    = "OMission_MouseLeftDown";
+            Method_CampaignSys_PanToWorldPoint     = "MoveWorldMapTo";
+            Method_CampaignSys_OpenMissionWindow   = "CreateMissionWindow";
+            Method_CampaignSys_InitWorldMap        = "CreateWorldMap";
+            Field_CampaignSys_CurrentSection       = "_CurrentSection";
+            Field_CampaignSys_InputEnabled         = "_InputEnabled";
+            Field_CampaignSys_WorldMapObj          = "_OWorldMap";
+            Field_CampaignSys_WorldMapZoom         = "_TargetZoom";
+            Field_CampaignSys_TechTreeCtrl         = "_OTechTree";
+            Field_CampaignSys_HeroPanelObj         = "_OHeroPanel";
+            Field_CampaignSys_RootHudObj           = "_OGUI";
+            Field_CampaignSys_MissionObjList       = "_Missions";
+            Field_CampaignSys_HudStripObj          = "_OSectionsContainer";
+            Method_CampaignState_UnlockRefresh     = "UpdateUnlockedMissions";
+            Method_CampaignState_EntitiesRefresh   = "UpdateAvailableEntities";
+            Method_CampaignState_BuyResearch       = "UnlockResearch";
+            Method_CampaignState_RefundResearch    = "RemoveResearch";
+            Method_CampaignState_BuyHeroPerk       = "AddHeroPerk";
+            Method_CampaignState_RefundHeroPerk    = "RemoveHeroPerk";
+            Method_CampaignState_SetLastMission    = "SetLastMissionPlayed";
+            Field_CustomCommandCategory_Current    = "Current";
         }
     }
 }

@@ -1,0 +1,2871 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using DXVision;
+using HarmonyLib;
+using TABCoopMod.Core;
+
+namespace TABCoopMod.Determinism
+{
+    /// <summary>
+    /// Runs after ZXSystemGameLevel.#=zwK_pUIeRBpbp (the main-thread finish action of the async
+    /// loader). This is the first point where all saved entities and GameTime are restored, so it is
+    /// the only safe place to calibrate the synced ID counter and align the simulation clocks.
+    /// </summary>
+    [HarmonyPatch]
+    public static class LevelLoadCompletePatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            return AccessTools.Method(GameBridge.TypeZXSystemGameLevel, ObfuscatedSymbols.Method_LevelSys_OnLevelLoadComplete, Type.EmptyTypes);
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix()
+        {
+            DeterministicSandboxPatches.ResetPerfWindowCounters(
+                Testing.TestHarnessConfig.Enabled || Testing.TestHarnessConfig.ForcePerfDiag);
+            Testing.CommandCenterInvulnerability.OnNewLevelLoaded();
+            if (!Sync.CoopSessionManager.IsSessionActive
+                && Testing.TestHarnessConfig.SoloDeterministicMode
+                && !LockstepClock.IsDeterministicModeActive)
+            {
+                Sync.FactionOwnershipTracker.TryLoadLevelMetadataFromScriptVariables();
+                LockstepClock.CalibrateEntityIdCounterFromLoadedLevel(20261109);
+            }
+            if (!Sync.CoopSessionManager.IsSessionActive)
+                Sync.CoopTechManager.RefreshSceneStateAfterLoad();
+            LockstepClock.InvalidateAllStage4Caches();
+            LockstepClock.OnLevelLoadComplete();
+            Testing.TickBisectionTracer.Reset();
+            Testing.DeterministicReplayVerifier.OnLevelLoadComplete();
+            Sync.CoopSessionManager.OnLevelLoadComplete();
+        }
+    }
+
+    /// <summary>
+    /// ZXSystemGameLevel.OnStartUpdate runs inside DXGame._TaskLogic right before the deterministic
+    /// entity update loop. Rebind that worker thread's [ThreadStatic] behaviour RNG once per tick
+    /// instead of patching DXEntity.Update (which would destroy AggressiveInlining across 50k+ entities).
+    /// </summary>
+    [HarmonyPatch]
+    public static class EntityUpdateBehaviourRandomPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            var t = Core.GameBridge.TypeZXSystemGameLevel ?? AccessTools.TypeByName(Core.ObfuscatedSymbols.Type_ZXSystemGameLevel);
+            return t != null ? AccessTools.Method(t, "OnStartUpdate", Type.EmptyTypes) : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix()
+        {
+            if (LockstepClock.IsDeterministicModeActive)
+            {
+                LockstepClock.CaptureLogicThread();
+                LockstepClock.EnsureHeteroMxcsrOnCurrentThread();
+                int extraTickMs = Testing.TestHarnessConfig.SimExtraTickMs;
+                if (extraTickMs > 0
+                    && (Sync.CoopSessionManager.IsInSyncedLevel || Testing.DeterministicReplayVerifier.IsRunning)
+                    && !LockstepClock.LoadingLevel)
+                    Thread.Sleep(Math.Min(extraTickMs, 200));
+                LockstepClock.EnsureBehaviourRandomOnCurrentThread();
+                var game = DXGame.Current;
+                if (game != null)
+                    LockstepClock.ReanchorSimulationRngForTick(game.IAIterationInt);
+            }
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix()
+        {
+            if (LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel)
+            {
+                var game = DXGame.Current;
+                if (game != null)
+                {
+                    ZombieWatcherCoarseGrid.RebuildForTick(game);
+                    Physics1uGrid.EnsureSynced(game);
+                    ActiveUpdateEntityManager.PrepareForTick(game);
+                    SwarmAlgorithmicOptManager.PumpDeferredMobilizations(game);
+                    ZombieSimulationLodManager.RebuildForTick(game);
+                    PrecomputedPerceptionManager.PrecomputeForTick(game);
+                    SwarmAlgorithmicOptManager.PrecomputePlayerWatchersForTick(game);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Logs any engine message-box alert raised while deterministic mode is active. The save loader
+    /// reports deserialization failures this way (no exception escapes), so a silent Client-side
+    /// load failure shows up here.
+    /// </summary>
+    [HarmonyPatch]
+    public static class MessageBoxAlertDiagPatch
+    {
+        public static MethodBase TargetMethod() =>
+            AccessTools.Method(GameBridge.TypeZXMessageBoxHelper, ObfuscatedSymbols.Method_MsgBox_ShowAlert,
+                new[] { typeof(string), typeof(string), typeof(Action) });
+
+        [HarmonyPrefix]
+        public static void Prefix(string __0, string __1)
+        {
+            if (LockstepClock.IsDeterministicModeActive)
+                ModLogger.Warn($"[MsgBox] {__0}: {__1}");
+        }
+    }
+
+    /// <summary>
+    /// DXGame.IsFrameSceneModule(n) is true when the RENDER frame counter is a multiple of n. Two
+    /// processes render at different rates (focused vs background window), so any logic or UI action
+    /// gated on it drifts apart. In deterministic mode, gate on the logic tick counter instead.
+    /// </summary>
+    [HarmonyPatch(typeof(DXGame), "IsFrameSceneModule")]
+    public static class FrameSceneModuleDeterminismPatch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(int iteration, ref bool __result)
+        {
+            if (!LockstepClock.IsDeterministicModeActive) return true;
+            var game = DXGame.Current;
+            __result = iteration > 0 && game != null && (game.IAIterationInt % iteration) == 0;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Preserves deserialized in-flight projectile kinematics across ZX.Entities.Proyectile.OnSceneAdded.
+    /// On load, OnSceneAdded advances Arrow Origin by +0.3f, overwrites Position = Origin, and
+    /// recomputes DTime/DX/DY. A Host-to-Client snapshot load runs OnSceneAdded a second time unless
+    /// preserved, mutating in-flight projectiles before tick 0. Newly spawned projectiles enter
+    /// OnSceneAdded with DTime == 0f; save-restored in-flight projectiles already have DTime > 0f.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ProyectileLoadPreservePatch
+    {
+        public sealed class ProyectileSavedState
+        {
+            public PointF Origin;
+            public PointF Position;
+            public PointF LastPosition;
+            public float H;
+            public float LastH;
+            public float OriginH;
+            public float Distance;
+            public float DistanceH;
+            public float DX;
+            public float DY;
+            public float DH;
+            public float DTime;
+            public float FactorTime;
+            public float HFactor;
+        }
+
+        private static bool _metaInit;
+        private static PropertyInfo _pOrigin, _pPosition, _pLastPosition;
+        private static PropertyInfo _pH, _pLastH, _pOriginH, _pDistance, _pDistanceH;
+        private static PropertyInfo _pDX, _pDY, _pDH, _pDTime, _pFactorTime, _pHFactor;
+
+        private static void EnsureMeta(Type t)
+        {
+            if (_metaInit || t == null) return;
+            _metaInit = true;
+            const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.FlattenHierarchy;
+            _pOrigin = t.GetProperty("Origin", F);
+            _pPosition = t.GetProperty("Position", F);
+            _pLastPosition = t.GetProperty("LastPosition", F);
+            _pH = t.GetProperty("H", F);
+            _pLastH = t.GetProperty("LastH", F);
+            _pOriginH = t.GetProperty("OriginH", F);
+            _pDistance = t.GetProperty("Distance", F);
+            _pDistanceH = t.GetProperty("DistanceH", F);
+            _pDX = t.GetProperty("DX", F);
+            _pDY = t.GetProperty("DY", F);
+            _pDH = t.GetProperty("DH", F);
+            _pDTime = t.GetProperty("DTime", F);
+            _pFactorTime = t.GetProperty("FactorTime", F);
+            _pHFactor = t.GetProperty("HFactor", F);
+        }
+
+        public static MethodBase TargetMethod()
+        {
+            Type t = GameBridge.GameAssembly?.GetType("ZX.Entities.Proyectile");
+            EnsureMeta(t);
+            return t != null ? AccessTools.Method(t, "OnSceneAdded", Type.EmptyTypes) : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __instance, ref ProyectileSavedState __state)
+        {
+            __state = null;
+            if (!LockstepClock.IsDeterministicModeActive || __instance == null) return;
+            EnsureMeta(__instance.GetType());
+            if (_pDTime == null) return;
+
+            float dTime = (float)_pDTime.GetValue(__instance);
+            if (dTime <= 0f) return;
+
+            __state = new ProyectileSavedState
+            {
+                Origin = _pOrigin != null ? (PointF)_pOrigin.GetValue(__instance) : PointF.Empty,
+                Position = _pPosition != null ? (PointF)_pPosition.GetValue(__instance) : PointF.Empty,
+                LastPosition = _pLastPosition != null ? (PointF)_pLastPosition.GetValue(__instance) : PointF.Empty,
+                H = _pH != null ? (float)_pH.GetValue(__instance) : 0f,
+                LastH = _pLastH != null ? (float)_pLastH.GetValue(__instance) : 0f,
+                OriginH = _pOriginH != null ? (float)_pOriginH.GetValue(__instance) : 0f,
+                Distance = _pDistance != null ? (float)_pDistance.GetValue(__instance) : 0f,
+                DistanceH = _pDistanceH != null ? (float)_pDistanceH.GetValue(__instance) : 0f,
+                DX = _pDX != null ? (float)_pDX.GetValue(__instance) : 0f,
+                DY = _pDY != null ? (float)_pDY.GetValue(__instance) : 0f,
+                DH = _pDH != null ? (float)_pDH.GetValue(__instance) : 0f,
+                DTime = dTime,
+                FactorTime = _pFactorTime != null ? (float)_pFactorTime.GetValue(__instance) : 0f,
+                HFactor = _pHFactor != null ? (float)_pHFactor.GetValue(__instance) : 0f,
+            };
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(object __instance, ProyectileSavedState __state)
+        {
+            if (__state == null || __instance == null) return;
+
+            _pOrigin?.SetValue(__instance, __state.Origin);
+            _pLastPosition?.SetValue(__instance, __state.LastPosition);
+            _pPosition?.SetValue(__instance, __state.Position);
+            _pH?.SetValue(__instance, __state.H);
+            _pLastH?.SetValue(__instance, __state.LastH);
+            _pOriginH?.SetValue(__instance, __state.OriginH);
+            _pDistance?.SetValue(__instance, __state.Distance);
+            _pDistanceH?.SetValue(__instance, __state.DistanceH);
+            _pDX?.SetValue(__instance, __state.DX);
+            _pDY?.SetValue(__instance, __state.DY);
+            _pDH?.SetValue(__instance, __state.DH);
+            _pDTime?.SetValue(__instance, __state.DTime);
+            _pFactorTime?.SetValue(__instance, __state.FactorTime);
+            _pHFactor?.SetValue(__instance, __state.HFactor);
+        }
+    }
+
+    /// <summary>
+    /// Deterministically refreshes CSprite animation progress (#=zbBN4HvXVWuDv) right before
+    /// CMovable logic/physics force computation. Vanilla only updates #=zbBN4HvXVWuDv inside
+    /// UpdateSceneObjectParallel for entities visible in the local camera viewport, yet CMovable
+    /// reads it for zombie gait acceleration and harpy jump timing on all entities.
+    ///
+    /// Uses a compiled DynamicMethod with skipVisibility so all 20k+ movables run with zero
+    /// reflection/boxing overhead and immediately early-return when neither jumping nor gait-moving.
+    /// </summary>
+    [HarmonyPatch]
+    public static class CMovableSpriteProgressSyncPatch
+    {
+        private static volatile bool _metaInit;
+        private static readonly object _metaLock = new object();
+        private static MethodInfo _mGetSprite;
+        private static FieldInfo _fCurAnim;
+        private static PropertyInfo _pTimeAnimStart;
+        private static FieldInfo _fAnimProgress;
+        private static MethodInfo _mAnimProgress;
+        private static Action<object, int> _fastSync;
+
+        internal static void ResetCache()
+        {
+            EnsureMeta();
+        }
+
+        private static void EnsureMeta()
+        {
+            if (_metaInit) return;
+            lock (_metaLock)
+            {
+                if (_metaInit) return;
+                var asm = GameBridge.GameAssembly;
+                if (asm == null) return;
+
+                Type tEntity = GameBridge.TypeZXEntity;
+                Type tSprite = asm.GetType("ZX.Components.CSprite");
+                Type tSpriteAnim = asm.GetType("ZX.Components.SpriteAnimation");
+                Type tMovable = asm.GetType("ZX.Components.CMovable");
+
+                if (tEntity != null)
+                    _mGetSprite = AccessTools.Method(tEntity, ObfuscatedSymbols.Method_ZXEntity_GetSprite, Type.EmptyTypes);
+                if (tSprite != null)
+                {
+                    const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                    _fCurAnim = tSprite.GetField(ObfuscatedSymbols.Field_CSprite_CurrentAnim, F);
+                    _pTimeAnimStart = tSprite.GetProperty("TimeAnimationStart", F);
+                    _fAnimProgress = tSprite.GetField(ObfuscatedSymbols.Field_CSprite_AnimProgress, F);
+                }
+                if (tSpriteAnim != null)
+                    _mAnimProgress = AccessTools.Method(tSpriteAnim, ObfuscatedSymbols.Method_SpriteAnim_GetProgress, new[] { typeof(int) });
+
+                _fastSync = TryCompileFastSync(tMovable, tEntity, tSprite, tSpriteAnim);
+                _metaInit = true;
+            }
+        }
+
+        private static Action<object, int> TryCompileFastSync(Type tMovable, Type tEntity, Type tSprite, Type tSpriteAnim)
+        {
+            try
+            {
+                if (tMovable == null || tEntity == null || tSprite == null || tSpriteAnim == null) return null;
+                if (_mGetSprite == null || _fCurAnim == null || _pTimeAnimStart == null || _fAnimProgress == null || _mAnimProgress == null) return null;
+
+                const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                var fTargetPos = tMovable.GetField(ObfuscatedSymbols.Field_CMovable_TargetPosition, F);
+                var fGaitFactor = tMovable.GetField(ObfuscatedSymbols.Field_CMovable_BellFactor, F);
+                var mGetJumpDestiny = tMovable.GetProperty("JumpDestiny", F)?.GetGetMethod(true);
+                var mGetEntity = typeof(DXComponent).GetProperty("Entity", F)?.GetGetMethod(true);
+                var mGetTimeAnimStart = _pTimeAnimStart.GetGetMethod(true);
+                var mPointFNullableHasValue = typeof(PointF?).GetProperty("HasValue")?.GetGetMethod();
+
+                if (fTargetPos == null || fGaitFactor == null || mGetJumpDestiny == null || mGetEntity == null ||
+                    mGetTimeAnimStart == null || mPointFNullableHasValue == null)
+                    return null;
+
+                var dm = new DynamicMethod("TABCoop_FastMovableSpriteSync", typeof(void), new[] { typeof(object), typeof(int) },
+                    typeof(CMovableSpriteProgressSyncPatch).Module, skipVisibility: true);
+                var il = dm.GetILGenerator();
+
+                var locMov = il.DeclareLocal(tMovable);
+                var locTargetOpt = il.DeclareLocal(typeof(PointF?));
+                var locJumpOpt = il.DeclareLocal(typeof(PointF?));
+                var locEnt = il.DeclareLocal(tEntity);
+                var locSprite = il.DeclareLocal(tSprite);
+
+                var lblCheckJump = il.DefineLabel();
+                var lblProceed = il.DefineLabel();
+                var lblRet = il.DefineLabel();
+
+                // mov = (CMovable)arg0;
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Castclass, tMovable);
+                il.Emit(OpCodes.Stloc, locMov);
+
+                // if (mov.#=z0l82Y9z76YJp58yPhQ== > 0f && mov.#=zx1L3mWRqDcT7.HasValue) goto proceed;
+                il.Emit(OpCodes.Ldloc, locMov);
+                il.Emit(OpCodes.Ldfld, fGaitFactor);
+                il.Emit(OpCodes.Ldc_R4, 0f);
+                il.Emit(OpCodes.Ble_Un_S, lblCheckJump);
+
+                il.Emit(OpCodes.Ldloc, locMov);
+                il.Emit(OpCodes.Ldflda, fTargetPos);
+                il.Emit(OpCodes.Call, mPointFNullableHasValue);
+                il.Emit(OpCodes.Brtrue_S, lblProceed);
+
+                // if (!mov.JumpDestiny.HasValue) return;
+                il.MarkLabel(lblCheckJump);
+                il.Emit(OpCodes.Ldloc, locMov);
+                il.Emit(OpCodes.Callvirt, mGetJumpDestiny);
+                il.Emit(OpCodes.Stloc, locJumpOpt);
+                il.Emit(OpCodes.Ldloca, locJumpOpt);
+                il.Emit(OpCodes.Call, mPointFNullableHasValue);
+                il.Emit(OpCodes.Brfalse_S, lblRet);
+
+                // ent = mov.Entity as ZXEntity; if (ent == null) return;
+                il.MarkLabel(lblProceed);
+                il.Emit(OpCodes.Ldloc, locMov);
+                il.Emit(OpCodes.Callvirt, mGetEntity);
+                il.Emit(OpCodes.Isinst, tEntity);
+                il.Emit(OpCodes.Stloc, locEnt);
+                il.Emit(OpCodes.Ldloc, locEnt);
+                il.Emit(OpCodes.Brfalse_S, lblRet);
+
+                // sprite = ent.#=zbkLIvkCtqwewx0xa2A==(); if (sprite == null) return;
+                il.Emit(OpCodes.Ldloc, locEnt);
+                il.Emit(OpCodes.Callvirt, _mGetSprite);
+                il.Emit(OpCodes.Stloc, locSprite);
+                il.Emit(OpCodes.Ldloc, locSprite);
+                il.Emit(OpCodes.Brfalse_S, lblRet);
+
+                // sprite.#=zbBN4HvXVWuDv = sprite.#=za7pUzvqbWjrs.#=z_y5dBgkM5Q4t(gameTimeInt - sprite.TimeAnimationStart);
+                il.Emit(OpCodes.Ldloc, locSprite);
+                il.Emit(OpCodes.Ldloc, locSprite);
+                il.Emit(OpCodes.Ldflda, _fCurAnim);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Ldloc, locSprite);
+                il.Emit(OpCodes.Callvirt, mGetTimeAnimStart);
+                il.Emit(OpCodes.Sub);
+                il.Emit(OpCodes.Call, _mAnimProgress);
+                il.Emit(OpCodes.Stfld, _fAnimProgress);
+
+                il.MarkLabel(lblRet);
+                il.Emit(OpCodes.Ret);
+
+                var del = (Action<object, int>)dm.CreateDelegate(typeof(Action<object, int>));
+                ModLogger.Info("[Perf] Compiled DynamicMethod TABCoop_FastMovableSpriteSync.");
+                return del;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[Perf] TryCompileFastMovableSpriteSync failed (falling back to reflection): {ex.Message}");
+                return null;
+            }
+        }
+
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            EnsureMeta();
+            Type tMovable = GameBridge.GameAssembly?.GetType("ZX.Components.CMovable");
+            if (tMovable == null) yield break;
+
+            // Only #=zMgpsCOScDEumTw2atg== (jumper height check inside #=z5GPRaBw=) and
+            // #=zi4HgedM=(PointF) (active gait speed modulation inside #=zkgQp3Dx6LolarfpKKQ==)
+            // actually read CSprite.#=zbBN4HvXVWuDv. Targeting them avoids ~21k Harmony
+            // trampolines/tick on stationary units.
+            var mJumpCheck = AccessTools.Method(tMovable, ObfuscatedSymbols.Method_CMovable_CheckJumping, Type.EmptyTypes);
+            if (mJumpCheck != null) yield return mJumpCheck;
+
+            var mSteerTo = AccessTools.Method(tMovable, ObfuscatedSymbols.Method_CMovable_MoveTo, new[] { typeof(PointF) });
+            if (mSteerTo != null) yield return mSteerTo;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(DXComponent __instance)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || __instance == null) return;
+            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+            var game = DXGame.Current;
+            if (game == null) return;
+
+            int simTimeInt = DXGame.LastGameTimeIAUpdate > 0.0
+                ? (int)DXGame.LastGameTimeIAUpdate
+                : game.GameTimeInt;
+
+            // Always recompute sprite progress without any cross-thread/process-dependent cache:
+            // Loop 1 (StartUpdatePhysics) invokes this concurrently across workers, and CSprite.#=zHT0zbX8=
+            // may switch Walk->Run animation duration within the same simTimeInt tick between IA and Physics.
+            EnsureMeta();
+            if (_fastSync != null)
+            {
+                _fastSync(__instance, simTimeInt);
+            }
+            else
+            {
+                var entity = __instance.Entity;
+                if (entity == null || _mGetSprite == null || _fCurAnim == null || _pTimeAnimStart == null || _fAnimProgress == null || _mAnimProgress == null)
+                    return;
+                if (!_mGetSprite.DeclaringType.IsInstanceOfType(entity))
+                    return;
+
+                object csprite = _mGetSprite.Invoke(entity, null);
+                if (csprite == null) return;
+
+                object animBox = _fCurAnim.GetValue(csprite);
+                if (animBox == null) return;
+
+                int animStart = (int)_pTimeAnimStart.GetValue(csprite);
+                int elapsed = simTimeInt - animStart;
+                float progress = (float)_mAnimProgress.Invoke(animBox, new object[] { elapsed });
+                _fAnimProgress.SetValue(csprite, progress);
+            }
+
+            if (samplePerf)
+            {
+                System.Threading.Interlocked.Add(ref DeterministicSandboxPatches.DiagTickMovableSyncTicks, System.Diagnostics.Stopwatch.GetTimestamp() - t0);
+                System.Threading.Interlocked.Increment(ref DeterministicSandboxPatches.DiagTickMovableSyncCalls);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Redirects calls made directly on the static field DXScene.GlobalRandom (e.g. DXLinq.RandomElement,
+    /// DXLinq.Shuffle, and main-thread DXHelper_Random) to a deterministic stream during simulation and
+    /// loading, while routing render/UI draws to the isolated render stream.
+    /// </summary>
+    [HarmonyPatch(typeof(DXRandom), "genrand_uint32")]
+    public static class SceneGlobalRandomInstancePatch
+    {
+        private static readonly DXRandom _sceneGlobalSentinel = DXScene.GlobalRandom;
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXRandom __instance, ref uint __result)
+        {
+            if (!LockstepClock.IsDeterministicModeActive) return true;
+            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            if (samplePerf)
+                System.Threading.Interlocked.Increment(ref DeterministicSandboxPatches.DiagRngGenCalls);
+
+            if (LockstepClock.InAudioContext || LockstepClock.InVisualVfxContext)
+            {
+                var renderRng = LockstepClock.GetRenderGlobalRandom();
+                if (object.ReferenceEquals(__instance, renderRng))
+                    return true;
+                __result = renderRng.NextUInt();
+                return false;
+            }
+
+            if (!object.ReferenceEquals(__instance, LockstepClock.RenderGlobalRandomRaw)
+                && LockstepClock.TryNextScopedRandomUInt(out uint scopedRand))
+            {
+                if (samplePerf)
+                    System.Threading.Interlocked.Increment(ref DeterministicSandboxPatches.DiagRngScopedCalls);
+                __result = scopedRand;
+                return false;
+            }
+            if (!object.ReferenceEquals(__instance, _sceneGlobalSentinel)) return true;
+
+            __result = LockstepClock.ShouldUseSyncedSceneRandom()
+                ? LockstepClock.GetSyncedSceneRandom().NextUInt()
+                : LockstepClock.GetRenderGlobalRandom().NextUInt();
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Ensures DXHelper_Random.Random follows the same deterministic vs render bifurcation as
+    /// DXScene.GlobalRandom even on worker threads where [ThreadStatic] _Random is initially null.
+    /// </summary>
+    [HarmonyPatch(typeof(DXHelper_Random), "Random", MethodType.Getter)]
+    public static class HelperRandomGetterPatch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(ref DXRandom __result)
+        {
+            if (!LockstepClock.IsDeterministicModeActive) return true;
+
+            __result = LockstepClock.ShouldUseSyncedSceneRandom()
+                ? LockstepClock.GetSyncedSceneRandom()
+                : LockstepClock.GetRenderGlobalRandom();
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Isolates synchronous ZXSystemAudio calls from the deterministic PRNG streams. Audio
+    /// playback checks local camera frustum and singleton caches (sound-list shuffle dictionary),
+    /// so letting it draw from DXRandom.Global or DXScene.GlobalRandom desyncs Host vs Client.
+    /// </summary>
+    [HarmonyPatch]
+    public static class AudioRngIsolationPatch
+    {
+        private static readonly string[] TargetNames =
+        {
+            Core.ObfuscatedSymbols.Method_Audio_PickFromList,
+            Core.ObfuscatedSymbols.Method_Audio_PickWeightedVoice,
+            Core.ObfuscatedSymbols.Method_Audio_StartAmbient,
+            Core.ObfuscatedSymbols.Method_Audio_PlayUnique,
+            Core.ObfuscatedSymbols.Method_Audio_PlayEntitySound,
+            Core.ObfuscatedSymbols.Method_Audio_PlayPosSound,
+            Core.ObfuscatedSymbols.Method_Audio_PlayPosSound3D,
+            Core.ObfuscatedSymbols.Method_Audio_Play2DSound,
+            Core.ObfuscatedSymbols.Method_Audio_PlayNamed2DSound,
+            Core.ObfuscatedSymbols.Method_Audio_PlayNotification,
+        };
+
+        public static System.Collections.Generic.IEnumerable<System.Reflection.MethodBase> TargetMethods()
+        {
+            var audioType = AccessTools.TypeByName(Core.ObfuscatedSymbols.Type_ZXSystemAudio);
+            if (audioType == null) yield break;
+
+            var nameSet = new System.Collections.Generic.HashSet<string>(TargetNames, StringComparer.Ordinal);
+            foreach (var m in AccessTools.GetDeclaredMethods(audioType))
+            {
+                if (m != null && !m.IsAbstract && nameSet.Contains(m.Name))
+                    yield return m;
+            }
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        public static void Prefix() => LockstepClock.EnterAudioContext();
+
+        [HarmonyFinalizer]
+        public static void Finalizer() => LockstepClock.ExitAudioContext();
+    }
+
+    /// <summary>
+    /// Replaces BHFarmer's farm-cell picker (#=zK2CGzIZdW6uI$Q9jPNxMDPs=) in deterministic mode so
+    /// it selects grass cells around the owner Farm from deterministic terrain + building occupancy
+    /// (TerrainResourceCells == Grass and !AnyEntityAtCell(..., 2048u)) rather than querying
+    /// CFarmer's visual Wheat_A DXEntities (which spawn via InvokeOnStartFrame and fade out over
+    /// 1000ms of render-frame animation time before removal from DXWorldGrid).
+    /// </summary>
+    [HarmonyPatch]
+    public static class DeterministicFarmerTargetPatch
+    {
+        private static bool _metaInit;
+        private static MethodInfo _mBDataOwner;
+        private static PropertyInfo _pBDataTargetPos;
+        private static PropertyInfo _pRefBuildingOwner;
+        private static PropertyInfo _pRefEntity;
+        private static MethodInfo _mGetParams;
+        private static PropertyInfo _pCollectRadius;
+        private static MethodInfo _mTerrainGetCurrent;
+        private static PropertyInfo _pTerrainCells;
+
+        private static void EnsureMeta()
+        {
+            if (_metaInit) return;
+            _metaInit = true;
+            var asm = GameBridge.GameAssembly;
+            if (asm == null) return;
+
+            var tBData = asm.GetType("ZX.Behaviours.BData");
+            if (tBData != null)
+            {
+                _mBDataOwner = AccessTools.Method(tBData, Core.ObfuscatedSymbols.Method_BData_GetOwner, Type.EmptyTypes);
+                _pBDataTargetPos = AccessTools.Property(tBData, "TargetPosition");
+            }
+
+            var tColonist = asm.GetType("ZX.Entities.Colonist");
+            if (tColonist != null)
+            {
+                _pRefBuildingOwner = AccessTools.Property(tColonist, "RefBuildingOwner");
+                if (_pRefBuildingOwner != null)
+                    _pRefEntity = AccessTools.Property(_pRefBuildingOwner.PropertyType, "Entity");
+            }
+
+            var tZxEntity = asm.GetType("ZX.Entities.ZXEntity");
+            if (tZxEntity != null)
+                _mGetParams = AccessTools.Method(tZxEntity, Core.ObfuscatedSymbols.Method_ZXEntity_GetParams, Type.EmptyTypes);
+
+            var tParams = _mGetParams?.ReturnType;
+            if (tParams != null)
+                _pCollectRadius = AccessTools.Property(tParams, "ResourceCollectionRadius");
+
+            var tTerrain = asm.GetType(Core.ObfuscatedSymbols.Type_TerrainSystem);
+            if (tTerrain != null)
+            {
+                _mTerrainGetCurrent = AccessTools.Method(tTerrain, Core.ObfuscatedSymbols.Method_TerrainSystem_GetCurrent, Type.EmptyTypes);
+                _pTerrainCells = AccessTools.Property(tTerrain, Core.ObfuscatedSymbols.Prop_TerrainSystem_Cells);
+            }
+        }
+
+        public static System.Collections.Generic.IEnumerable<MethodBase> TargetMethods()
+        {
+            var tBeh = AccessTools.TypeByName(Core.ObfuscatedSymbols.Type_ZXBehaviour);
+            var fNode = tBeh != null
+                ? tBeh.GetField(Core.ObfuscatedSymbols.Field_ZXBehaviour_PickFarmCell, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+                : null;
+            object node = fNode?.GetValue(null);
+            if (node == null) yield break;
+
+            var del = AccessTools.Property(node.GetType(), "OnExecute")?.GetValue(node) as Delegate;
+            if (del?.Method != null) yield return del.Method;
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(object __0, ref IARes __result)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || __0 == null) return true;
+            EnsureMeta();
+            if (_mBDataOwner == null || _pBDataTargetPos == null || _pRefBuildingOwner == null ||
+                _pRefEntity == null || _mGetParams == null || _pCollectRadius == null ||
+                _mTerrainGetCurrent == null || _pTerrainCells == null)
+            {
+                return true;
+            }
+
+            var colonist = _mBDataOwner.Invoke(__0, null);
+            if (colonist == null) return true;
+
+            var ownerRef = _pRefBuildingOwner.GetValue(colonist);
+            var building = ownerRef != null ? _pRefEntity.GetValue(ownerRef) as DXEntity : null;
+            if (building == null)
+            {
+                _pBDataTargetPos.SetValue(__0, null);
+                __result = IARes.Fail;
+                return false;
+            }
+
+            object terrainSys = _mTerrainGetCurrent.Invoke(null, null);
+            var cells = terrainSys != null ? _pTerrainCells.GetValue(terrainSys) as Array : null;
+            object defParams = _mGetParams.Invoke(building, null);
+            if (cells == null || defParams == null) return true;
+
+            int radius = (int)_pCollectRadius.GetValue(defParams);
+            System.Drawing.Rectangle buildingArea = building.CellArea;
+            System.Drawing.Rectangle searchArea = buildingArea.Enlarge(radius);
+            int xMin = Math.Max(0, searchArea.X);
+            int xMax = Math.Min(DXWorldGrid.NCells - 1, searchArea.Right - 1);
+            int yMin = Math.Max(0, searchArea.Y);
+            int yMax = Math.Min(DXWorldGrid.NCells - 1, searchArea.Bottom - 1);
+
+            var candidates = new System.Collections.Generic.List<System.Drawing.Point>();
+            for (int x = xMin; x <= xMax; x++)
+            {
+                for (int y = yMin; y <= yMax; y++)
+                {
+                    if (buildingArea.Contains(x, y)) continue;
+                    // ZXTerrainResourceType.Grass == 30
+                    if (Convert.ToByte(cells.GetValue(x, y)) != 30) continue;
+                    // 2048u == Structure mask (same exclusion check used by CFarmer)
+                    if (DXWorldGrid.AnyEntityAtCell(x, y, 2048u)) continue;
+                    candidates.Add(new System.Drawing.Point(x, y));
+                }
+            }
+
+            if (candidates.Count == 0)
+            {
+                _pBDataTargetPos.SetValue(__0, null);
+                __result = IARes.Fail;
+                return false;
+            }
+
+            System.Drawing.Point chosen = candidates.RandomElement();
+            _pBDataTargetPos.SetValue(__0, DXWorldGrid.PointFromCell_Center(chosen));
+            __result = IARes.Success;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Isolates camera-gated visual VFX helpers (#=zg10wm6mM9hhx: footsteps/dust puffs, blood
+    /// splatters, hit sparks, explosions, screen shake, bullet tracers), CShotEffect muzzle-flash
+    /// visuals (and its one-time static DXProjectLevel asset load), and auxiliary DXProjectLevel.OnLoadData
+    /// deserializations from the synced PRNG and entity-ID streams.
+    /// </summary>
+    [HarmonyPatch]
+    public static class VisualVfxIsolationPatch
+    {
+        public static System.Collections.Generic.IEnumerable<System.Reflection.MethodBase> TargetMethods()
+        {
+            var vfxType = AccessTools.TypeByName(ObfuscatedSymbols.Type_VisualEffects);
+            if (vfxType != null)
+            {
+                foreach (var m in AccessTools.GetDeclaredMethods(vfxType))
+                {
+                    if (m != null && !m.IsAbstract && !m.ContainsGenericParameters)
+                        yield return m;
+                }
+            }
+
+            // CShotEffect lazily deserializes a static DXProjectLevel once per process in #=zcv694jLlBMdF()
+            // on first OnSceneAdded(), and allocates visual DXProjectObject_Sprite clips.
+            var shotType = AccessTools.TypeByName("ZX.Components.CShotEffect");
+            if (shotType != null)
+            {
+                foreach (var m in AccessTools.GetDeclaredMethods(shotType))
+                {
+                    if (m != null && !m.IsAbstract && !m.ContainsGenericParameters && !m.IsConstructor)
+                        yield return m;
+                }
+            }
+
+            var projLevelLoad = AccessTools.DeclaredMethod(typeof(DXProjectLevel), "OnLoadData");
+            if (projLevelLoad != null)
+                yield return projLevelLoad;
+
+            // ZXMapEvent is allocated in #=z5Ns_eH8ENLF7HFU5mg== depending on local CameraArea.Contains(cell),
+            // and calls DXGuid.New() inside its field initializer / OnPoolNew(). Isolate it from the
+            // synced entity ID counter so camera divergence never shifts _syncedEntityIdCounter.
+            var mapEventType = AccessTools.TypeByName("ZX.Systems.ZXMapEvent");
+            if (mapEventType != null)
+            {
+                foreach (var c in AccessTools.GetDeclaredConstructors(mapEventType))
+                    if (c != null) yield return c;
+                var mPoolNew = AccessTools.Method(mapEventType, "OnPoolNew");
+                if (mPoolNew != null) yield return mPoolNew;
+            }
+
+            var msgQueueType = AccessTools.TypeByName("ZX.GUI.OMessageQueue");
+            if (msgQueueType != null)
+            {
+                foreach (var c in AccessTools.GetDeclaredConstructors(msgQueueType))
+                    if (c != null) yield return c;
+            }
+
+            // Ambient cosmetic colonists (Worker_A / Worker_B) spawned by enabled Buildings do not
+            // participate in combat or resource generation; isolate their IDs to the 0x8000... UI track.
+            var buildingType = GameBridge.TypeBuilding;
+            if (buildingType != null)
+            {
+                var mSpawnColonists = AccessTools.Method(buildingType, Core.ObfuscatedSymbols.Method_Building_SpawnColonists, Type.EmptyTypes);
+                if (mSpawnColonists != null) yield return mSpawnColonists;
+            }
+
+            // CBird belongs to cosmetic 0x8000... Raven entities; isolate its flight/height random draws
+            // into the local visual RNG stream even when loading or when Stage 5 LOD is disabled.
+            var birdType = GameBridge.GameAssembly?.GetType("ZX.Components.CBird");
+            if (birdType != null)
+            {
+                var mStartFlight = AccessTools.Method(birdType, Core.ObfuscatedSymbols.Method_CBird_StartFlight, Type.EmptyTypes);
+                if (mStartFlight != null) yield return mStartFlight;
+                var mRandomHeight = AccessTools.Method(birdType, Core.ObfuscatedSymbols.Method_CBird_GetRandomHeight, Type.EmptyTypes);
+                if (mRandomHeight != null) yield return mRandomHeight;
+            }
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix() => LockstepClock.EnterVisualVfxContext();
+
+        [HarmonyFinalizer]
+        public static void Finalizer() => LockstepClock.ExitVisualVfxContext();
+    }
+
+    /// <summary>
+    /// Suppresses spawning purely cosmetic off-screen street colonists (Worker_A/Worker_B, 0x8000... IDs)
+    /// when a Building lies well outside the local camera viewport during live gameplay.
+    /// </summary>
+    [HarmonyPatch]
+    public static class CosmeticColonistSpawnThrottlePatch
+    {
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            var buildingType = GameBridge.TypeBuilding;
+            if (buildingType != null)
+            {
+                var mSpawnColonists = AccessTools.Method(buildingType, Core.ObfuscatedSymbols.Method_Building_SpawnColonists, Type.EmptyTypes);
+                if (mSpawnColonists != null) yield return mSpawnColonists;
+            }
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXEntity __instance)
+        {
+            if (!LockstepClock.IsDeterministicModeActive
+                || Testing.DeterministicReplayVerifier.IsRunning
+                || LockstepClock.LoadingLevel
+                || __instance == null)
+                return true;
+
+            var scene = DXScene.Current;
+            if (scene == null) return true;
+            RectangleF cam = scene.CameraArea;
+            if (cam.IsEmpty) return true;
+
+            RectangleF padded = RectangleF.Inflate(cam, 24f, 24f);
+            Point cell = __instance.Cell;
+            PointF scenePt = DXWorldGrid.ScenePointFromWorldCell(cell.X, cell.Y);
+            return padded.Contains(scenePt);
+        }
+    }
+
+    /// <summary>
+    /// Propagates deterministic simulation context into deferred callbacks queued via
+    /// DXPostMethodManager.Invoke (OnStartFrame, OnFinishFrame, OnSafeLogicAndDrawing,
+    /// DXPhysicWorld.PostMethods) when scheduled from a simulation context, so that
+    /// callbacks executed later during DXGame.OnRender (e.g. ZXEntity zombie spawns)
+    /// stay on the synced RNG stream and synced DXGuid track.
+    /// </summary>
+    [HarmonyPatch(typeof(DXPostMethodManager), nameof(DXPostMethodManager.Invoke))]
+    public static class PostMethodInvokeContextPatch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(DXPostMethodManager __instance, ref Action method)
+        {
+            if (method == null || !LockstepClock.IsDeterministicModeActive)
+                return true;
+            if (LockstepClock.LoadingLevel || LockstepClock.InAudioContext || LockstepClock.InVisualVfxContext)
+                return true;
+
+            int main = LockstepClock.MainThreadId;
+            bool onMain = main != 0 && Thread.CurrentThread.ManagedThreadId == main;
+            bool isSimThread = LockstepClock.InDeterministicContext
+                || LockstepClock.IsLogicWorkerActive()
+                || LockstepClock.IsPhysicsThreadActive();
+            if (!isSimThread)
+                return true;
+
+            Action orig = method;
+            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                System.Threading.Interlocked.Increment(ref DeterministicSandboxPatches.DiagPostWrapCalls);
+
+            // Propagate the caller's entity RngScope (e.g. ZXEntity infection spawns, Locomotive smoke)
+            // and Multi-Faction spawn/command ownership context (e.g. Build trap/wall overwrite, Train, Upgrade)
+            // into deferred OnStartFrame/OnFinishFrame callbacks so they never pollute shared _syncedSceneRandom
+            // or lose creator ownership.
+            Action wrapped = orig;
+            bool hasScope = LockstepClock.TryCaptureCurrentRngScopeForCallback(out ulong capturedScopeId);
+            ulong capturedSpawnerBucket = LockstepClock.CurrentSpawnerGuidBucket;
+            bool trackSpawnOwner = Sync.CoopSessionManager.IsMultiFactionActive || Sync.CoopSessionManager.IsArchonStickyOwnerSyncActive;
+            byte capturedSpawnOwner = trackSpawnOwner ? Patches.FactionSpawnContext.ActiveSpawningOwner : (byte)0;
+            byte capturedCmdPlayer = trackSpawnOwner ? Commands.CommandExecutor.ActiveCommandPlayerId : (byte)0;
+            if (hasScope || capturedSpawnerBucket != 0UL || capturedSpawnOwner != 0 || capturedCmdPlayer != 0)
+            {
+                wrapped = () =>
+                {
+                    byte prevSpawnOwner = Patches.FactionSpawnContext.ActiveSpawningOwner;
+                    byte prevCmdPlayer = Commands.CommandExecutor.ActiveCommandPlayerId;
+                    if (capturedSpawnOwner != 0 && prevSpawnOwner == 0)
+                        Patches.FactionSpawnContext.ActiveSpawningOwner = capturedSpawnOwner;
+                    if (capturedCmdPlayer != 0 && prevCmdPlayer == 0)
+                        Commands.CommandExecutor.ActiveCommandPlayerId = capturedCmdPlayer;
+                    if (hasScope)
+                        LockstepClock.PushRngScope(capturedScopeId, LockstepClock.RngDomainTag.PostCallback);
+                    if (capturedSpawnerBucket != 0UL)
+                        LockstepClock.PushSpawnerGuidBucket(capturedSpawnerBucket);
+                    try { orig(); }
+                    finally
+                    {
+                        if (capturedSpawnerBucket != 0UL)
+                            LockstepClock.PopSpawnerGuidScope();
+                        if (hasScope)
+                            LockstepClock.PopRngScope();
+                        if (capturedSpawnOwner != 0 && prevSpawnOwner == 0)
+                            Patches.FactionSpawnContext.ActiveSpawningOwner = prevSpawnOwner;
+                        if (capturedCmdPlayer != 0 && prevCmdPlayer == 0)
+                            Commands.CommandExecutor.ActiveCommandPlayerId = prevCmdPlayer;
+                    }
+                };
+            }
+
+            // When _TaskLogic runs concurrently with RenderFrame(), defer OnStartFrame/OnFinishFrame/
+            // OnSafeLogicAndDrawing callbacks enqueued from the worker thread into their per-queue lists
+            // until WaitForGameLogic finishes so render timing can never change which tick executes a
+            // simulation callback AND pre-tick FlushDueTurnCommands callbacks preserve strict FIFO order.
+            var game = DXGame.Current;
+            if (((DeterministicSandboxPatches.IsAsyncTickInFlight && !onMain) || DeterministicSandboxPatches.DeferPreTickPostMethods)
+                && game != null)
+            {
+                if (object.ReferenceEquals(__instance, game.PostMethods_OnStartFrame))
+                {
+                    DeterministicSandboxPatches.EnqueueDeferredAsyncPostMethod(
+                        DeterministicSandboxPatches.DeferredPostQueueKind.StartFrame, wrapped);
+                    return false;
+                }
+                if (object.ReferenceEquals(__instance, game.PostMethods_OnFinishFrame))
+                {
+                    DeterministicSandboxPatches.EnqueueDeferredAsyncPostMethod(
+                        DeterministicSandboxPatches.DeferredPostQueueKind.FinishFrame, wrapped);
+                    return false;
+                }
+                if (object.ReferenceEquals(__instance, game.PostMethods_OnSafeLogicAndDrawing))
+                {
+                    DeterministicSandboxPatches.EnqueueDeferredAsyncPostMethod(
+                        DeterministicSandboxPatches.DeferredPostQueueKind.SafeLogicAndDrawing, wrapped);
+                    return false;
+                }
+            }
+
+            method = () => LockstepClock.RunInDeterministicContext(wrapped);
+            return true;
+        }
+    }
+
+    internal static class DXComponentDeferredAttachTracker
+    {
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DXComponent, object> _skipped =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<DXComponent, object>();
+        private static readonly object _marker = new object();
+        private static readonly object _sync = new object();
+
+        internal static void MarkSkipped(DXComponent comp)
+        {
+            if (comp == null) return;
+            lock (_sync)
+            {
+                _skipped.Remove(comp);
+                _skipped.Add(comp, _marker);
+            }
+        }
+
+        internal static void ClearSkipped(DXComponent comp)
+        {
+            if (comp == null) return;
+            lock (_sync) { _skipped.Remove(comp); }
+        }
+
+        internal static bool ConsumeSkipped(DXComponent comp)
+        {
+            if (comp == null) return false;
+            lock (_sync) { return _skipped.Remove(comp); }
+        }
+    }
+
+    /// <summary>
+    /// Guards DXComponent.&lt;set_Entity&gt;b__40_1 (queued via InvokeOnStartFrame when a component is
+    /// added to an in-scene entity) against NullReferenceException or stale _ComponentsPerType
+    /// registration when the component was already detached or its entity left the scene/disposed
+    /// before PostMethods_OnStartFrame drained.
+    /// </summary>
+    [HarmonyPatch]
+    public static class DXComponentSetEntityAttachGuardPatch
+    {
+        private static MethodBase TargetMethod() => GameBridge.MethodDXComponentSetEntityAttachLambda;
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXComponent __instance)
+        {
+            if (__instance == null) return false;
+            DXEntity ent = __instance.Entity;
+            if (ent == null)
+                return false;
+
+            DXObject sceneObj = ent.SceneObject;
+            var comps = ent.Components;
+            if (ent.Disposed || sceneObj == null || sceneObj.Scene == null || comps == null || !comps.Contains(__instance))
+            {
+                DXComponentDeferredAttachTracker.MarkSkipped(__instance);
+                return false;
+            }
+
+            DXComponentDeferredAttachTracker.ClearSkipped(__instance);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Guards DXComponent.&lt;set_Entity&gt;b__40_0 (queued via InvokeOnStartFrame when a component is
+    /// removed from an in-scene entity) against unpaired OnSceneRemoved() calls or NullReferenceException
+    /// when Entity / Entity.SceneObject became null before PostMethods_OnStartFrame drained.
+    /// </summary>
+    [HarmonyPatch]
+    public static class DXComponentSetEntityDetachGuardPatch
+    {
+        private static MethodBase TargetMethod() => GameBridge.MethodDXComponentSetEntityDetachLambda;
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXComponent __instance)
+        {
+            if (__instance == null) return false;
+            DXEntity ent = __instance.Entity;
+            bool stillAttached = ent != null && ent.Components != null && ent.Components.Contains(__instance);
+            if (DXComponentDeferredAttachTracker.ConsumeSkipped(__instance))
+            {
+                if (!stillAttached)
+                    GameBridge.ClearComponentEntityFieldOnly(__instance);
+                return false;
+            }
+
+            if (ent == null || ent.SceneObject == null)
+            {
+                if (!stillAttached)
+                    GameBridge.ClearComponentDetachedSafely(__instance);
+                return false;
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Prevents DXGame.OnRender / FinishFrame from draining PostMethods_OnFinishFrame (or
+    /// StartFrame/SafeLogic) on the main thread while an async _TaskLogic tick is in flight,
+    /// e.g. callbacks queued synchronously by FlushDueTurnCommands just prior to launching _TaskLogic.
+    /// WaitForGameLogic_Postfix drains all three queues deterministically once the worker completes.
+    /// </summary>
+    [HarmonyPatch(typeof(DXPostMethodManager), nameof(DXPostMethodManager.ExecuteAll))]
+    public static class PostMethodExecuteAsyncGuardPatch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(DXPostMethodManager __instance)
+        {
+            if (!DeterministicSandboxPatches.IsAsyncTickInFlight)
+                return true;
+
+            var game = DXGame.Current;
+            if (game != null && (object.ReferenceEquals(__instance, game.PostMethods_OnStartFrame)
+                || object.ReferenceEquals(__instance, game.PostMethods_OnFinishFrame)
+                || object.ReferenceEquals(__instance, game.PostMethods_OnSafeLogicAndDrawing)))
+            {
+                return false;
+            }
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Marks LoadingLevel = true right when ZXGame.LoadGameAndEnter begins loading a .zxsav file,
+    /// allowing menu Co-op sessions to defer LoadingLevel until an actual save load occurs (so
+    /// New Survival map generation creates normal tracked entity IDs rather than 0x8000... UI IDs).
+    /// </summary>
+    [HarmonyPatch]
+    public static class LoadGameLoadingFlagPatch
+    {
+        private static MethodBase TargetMethod() =>
+            AccessTools.Method(GameBridge.TypeZXGame, ObfuscatedSymbols.Method_ZXGame_LoadGameAndEnter, new[] { typeof(string) });
+
+        [HarmonyPrefix]
+        public static void Prefix()
+        {
+            if (LockstepClock.IsDeterministicModeActive)
+                LockstepClock.LoadingLevel = true;
+        }
+    }
+
+    /// <summary>
+    /// Isolates CSprite.#=zykGuoNdyOv10tsMpy8FzNkE=() (physics-push animation/movement mode sync)
+    /// from render-time UpdateSceneObjectParallel, which only runs for entities inside the local
+    /// camera viewport when their sprite atlas frame advances. Instead, we run it deterministically
+    /// once per physics step for all entities with CanBePulled == true.
+    /// </summary>
+    [HarmonyPatch]
+    public static class CSpritePullIsolationPatch
+    {
+        private static Type _cspriteType;
+        private static int _cspriteTypeId;
+        private static MethodInfo _pullMethod;
+        private static MethodInfo _isPulledGetter;
+        private static PropertyInfo _paramsProp;
+        private static PropertyInfo _canBePulledProp;
+        private static Action<object> _fastPull;
+        private static Func<object, bool> _fastIsPulled;
+        private static bool _fastCompiled;
+        private static readonly HashSet<DXEntity> _activePullEntities = new HashSet<DXEntity>();
+        private static DXLevel _lastColdScanLevel;
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<RuntimeTypeHandle, bool> _canPullByTypeHandle =
+            new System.Collections.Concurrent.ConcurrentDictionary<RuntimeTypeHandle, bool>();
+        private static readonly object _canPullMetaLock = new object();
+
+        private static MethodBase TargetMethod()
+        {
+            _cspriteType = AccessTools.TypeByName("ZX.Components.CSprite");
+            if (_cspriteType == null) return null;
+            _cspriteTypeId = DXComponent.GetIDFromType(_cspriteType);
+            _paramsProp = AccessTools.Property(_cspriteType, "Params");
+            _pullMethod = AccessTools.Method(_cspriteType, ObfuscatedSymbols.Method_CSprite_CheckPulled);
+            _isPulledGetter = AccessTools.Property(_cspriteType, "IsPulled")?.GetGetMethod(true);
+            return _pullMethod;
+        }
+
+        private static void EnsureFastDelegates()
+        {
+            if (_fastCompiled) return;
+            _fastCompiled = true;
+            try
+            {
+                if (_cspriteType == null || _pullMethod == null || _isPulledGetter == null) return;
+
+                var dmPull = new DynamicMethod("TABCoop_FastSpritePull", typeof(void), new[] { typeof(object) },
+                    typeof(CSpritePullIsolationPatch).Module, skipVisibility: true);
+                var ilP = dmPull.GetILGenerator();
+                ilP.Emit(OpCodes.Ldarg_0);
+                ilP.Emit(OpCodes.Castclass, _cspriteType);
+                ilP.Emit(OpCodes.Callvirt, _pullMethod);
+                ilP.Emit(OpCodes.Ret);
+                _fastPull = (Action<object>)dmPull.CreateDelegate(typeof(Action<object>));
+
+                var dmIs = new DynamicMethod("TABCoop_FastSpriteIsPulled", typeof(bool), new[] { typeof(object) },
+                    typeof(CSpritePullIsolationPatch).Module, skipVisibility: true);
+                var ilI = dmIs.GetILGenerator();
+                ilI.Emit(OpCodes.Ldarg_0);
+                ilI.Emit(OpCodes.Castclass, _cspriteType);
+                ilI.Emit(OpCodes.Callvirt, _isPulledGetter);
+                ilI.Emit(OpCodes.Ret);
+                _fastIsPulled = (Func<object, bool>)dmIs.CreateDelegate(typeof(Func<object, bool>));
+
+                ModLogger.Info("[Perf] Compiled DynamicMethods TABCoop_FastSpritePull / IsPulled.");
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[Perf] FastSpritePull compile failed (falling back to reflection): {ex.Message}");
+                _fastPull = null;
+                _fastIsPulled = null;
+            }
+        }
+
+        internal static bool TryBeginMergedPullCollection(out bool coldScan, out HashSet<DXEntity> activeSet)
+        {
+            coldScan = false;
+            activeSet = null;
+            if (_pullMethod == null || _cspriteType == null)
+                return false;
+
+            EnsureFastDelegates();
+            var curLevel = DXLevel.Current;
+            coldScan = !object.ReferenceEquals(_lastColdScanLevel, curLevel);
+            if (coldScan)
+                _activePullEntities.Clear();
+            else if (_activePullEntities.Count > 0)
+                _activePullEntities.RemoveWhere(ent => ent == null || ent.Disposed);
+
+            activeSet = _activePullEntities;
+            return true;
+        }
+
+        internal static bool TryPreparePullCandidate(DXEntity e, out object csprite)
+        {
+            csprite = null;
+            if (e == null) return false;
+            RuntimeTypeHandle handle = e.GetType().TypeHandle;
+            if (_canPullByTypeHandle.TryGetValue(handle, out bool knownCanPull))
+            {
+                if (!knownCanPull) return false;
+                csprite = e.GetComponent(_cspriteTypeId);
+                return csprite != null;
+            }
+
+            csprite = e.GetComponent(_cspriteTypeId);
+            if (csprite == null)
+            {
+                _canPullByTypeHandle.TryAdd(handle, false);
+                return false;
+            }
+
+            lock (_canPullMetaLock)
+            {
+                if (_canPullByTypeHandle.TryGetValue(handle, out knownCanPull))
+                    return knownCanPull;
+                var p = _paramsProp?.GetValue(csprite);
+                if (p == null) return false;
+                if (_canBePulledProp == null)
+                    _canBePulledProp = AccessTools.Property(p.GetType(), "CanBePulled");
+                knownCanPull = (bool)(_canBePulledProp?.GetValue(p) ?? false);
+                _canPullByTypeHandle.TryAdd(handle, knownCanPull);
+                return knownCanPull;
+            }
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix()
+        {
+            return !LockstepClock.IsDeterministicModeActive || LockstepClock.AllowCSpritePullUpdate;
+        }
+
+        public static void RunDeterministicPullUpdates(DXGame game)
+        {
+            if (_pullMethod == null || _cspriteType == null)
+                return;
+
+            EnsureFastDelegates();
+            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+            int calls = 0;
+
+            var curLevel = DXLevel.Current;
+            LockstepClock.AllowCSpritePullUpdate = true;
+            try
+            {
+                if (LockstepClock.TryConsumeMergedPullCandidates(out var mergedQueues, out int workerCount))
+                {
+                    _lastColdScanLevel = curLevel;
+                    for (int w = 0; w < workerCount; w++)
+                    {
+                        var q = mergedQueues[w];
+                        for (int i = 0; i < q.Count; i++)
+                        {
+                            var cand = q[i];
+                            if (cand.Ent == null || cand.Ent.Disposed || cand.CSprite == null) continue;
+
+                            if (_fastPull != null)
+                                _fastPull(cand.CSprite);
+                            else
+                                _pullMethod.Invoke(cand.CSprite, null);
+
+                            bool nowPulled = _fastIsPulled != null
+                                ? _fastIsPulled(cand.CSprite)
+                                : (_isPulledGetter != null && (bool)_isPulledGetter.Invoke(cand.CSprite, null));
+                            if (nowPulled)
+                                _activePullEntities.Add(cand.Ent);
+                            else
+                                _activePullEntities.Remove(cand.Ent);
+
+                            calls++;
+                        }
+                        q.Clear();
+                    }
+                    return;
+                }
+
+                var bodies = DXPhysicWorld.Bodies;
+                if (bodies == null) return;
+
+                bool coldScan = !object.ReferenceEquals(_lastColdScanLevel, curLevel);
+                if (coldScan)
+                {
+                    _lastColdScanLevel = curLevel;
+                    _activePullEntities.Clear();
+                }
+                else if (_activePullEntities.Count > 0)
+                {
+                    _activePullEntities.RemoveWhere(ent => ent == null || ent.Disposed);
+                }
+
+                int bodyCount = bodies.Count;
+                for (int i = 0; i < bodyCount; i++)
+                {
+                    var body = bodies[i];
+                    var e = body?.GameEntity;
+                    if (e == null || e.Disposed || e.PhysicalType == DXBodyType.Static)
+                        continue;
+
+                    if (!coldScan)
+                    {
+                        var v = body.Velocity;
+                        if (v.X * v.X + v.Y * v.Y <= 0.04f && !_activePullEntities.Contains(e))
+                            continue;
+                    }
+
+                    if (!TryPreparePullCandidate(e, out object csprite))
+                        continue;
+
+                    if (_fastPull != null)
+                        _fastPull(csprite);
+                    else
+                        _pullMethod.Invoke(csprite, null);
+
+                    bool nowPulled = _fastIsPulled != null
+                        ? _fastIsPulled(csprite)
+                        : (_isPulledGetter != null && (bool)_isPulledGetter.Invoke(csprite, null));
+                    if (nowPulled)
+                        _activePullEntities.Add(e);
+                    else
+                        _activePullEntities.Remove(e);
+
+                    calls++;
+                }
+            }
+            finally
+            {
+                LockstepClock.AllowCSpritePullUpdate = false;
+                if (samplePerf)
+                {
+                    DeterministicSandboxPatches.DiagTickPullSyncTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+                    DeterministicSandboxPatches.DiagTickPullSyncCalls += calls;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Prevents DXGame._TaskGameTime background thread from mutating DXGame._GameTime and
+    /// DXGame.GameTimeInt asynchronously while deterministic mode is active. Since .NET JIT
+    /// inlines DXGame.get_GameTimeInt() across assemblies, freezing the backing field itself
+    /// ensures CMovable, CSprite, and ZXEntity read identical tick timestamps across peers.
+    /// </summary>
+    [HarmonyPatch(typeof(DXGame), nameof(DXGame.GameTime), MethodType.Setter)]
+    public static class GameTimeIsolationPatch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix()
+        {
+            if (!LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel)
+                return true;
+            return LockstepClock.AllowRawGameTimeSet;
+        }
+    }
+
+    /// <summary>
+    /// Allows explicit engine clock resets via DXGame.SetGameTime(double) — e.g. when starting a
+    /// New Survival or Custom Map after returning from a previous match — so GameTime/IAIterationInt
+    /// do not inherit the previous match's colony days while GameTimeIsolationPatch is active.
+    /// </summary>
+    [HarmonyPatch(typeof(DXGame), nameof(DXGame.SetGameTime), new[] { typeof(double) })]
+    public static class GameSetGameTimePatch
+    {
+        [HarmonyPrefix]
+        public static void Prefix(out bool __state)
+        {
+            __state = LockstepClock.AllowRawGameTimeSet;
+            LockstepClock.AllowRawGameTimeSet = true;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(double gameTime, bool __state)
+        {
+            LockstepClock.AllowRawGameTimeSet = __state;
+            if (LockstepClock.IsDeterministicModeActive)
+            {
+                DXGame.LastGameTimeIAUpdate = gameTime;
+                DXPhysicWorld.LastGameTimeUpdatePhysics = gameTime;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Recreates the native Chipmunk2D cpSpace inside DXPhysicWorld.Clear() when deterministic mode
+    /// is active. DXPhysicWorld.Init() normally runs only once per process, so cpSpace->shapeIDCounter,
+    /// cpBBTree leaf/node pools, and cached arbiters carry across reloads/Auto-resync and alter
+    /// cpBBTree query traversal and Gauss-Seidel arbiter ordering between Host and Client.
+    /// Also disposes the previous native cpSpace and clears DXEntityPool alongside DXPool so pooled
+    /// Units (Zombies/Soldiers) never leak un-reset CMovable/CSprite transient fields across reloads.
+    /// </summary>
+    [HarmonyPatch(typeof(DXPhysicWorld), nameof(DXPhysicWorld.Clear))]
+    public static class DXPhysicWorldClearPatch
+    {
+        [HarmonyPostfix]
+        public static void Postfix()
+        {
+            if (!LockstepClock.IsDeterministicModeActive || !DXPhysicWorld.Initialized)
+                return;
+
+            lock (DXPhysicWorld.Sync)
+            {
+                long prevIdCnt = DXPhysicWorld.Handle != IntPtr.Zero
+                    ? System.Runtime.InteropServices.Marshal.ReadInt64(DXPhysicWorld.Handle, 0x58)
+                    : -1;
+                DXPhysicWorld.Init(10);
+                DXPhysicWorld.Iteration = 0u;
+                DXPhysicWorld.NUpdates = 0u;
+                DXPhysicWorld.TimeLastBodyPosition = 0.0;
+                DXPhysicWorld.TimeBodyPosition = 0.0;
+                DXPhysicWorld.FactorTimeForInterpolation = 0.0;
+                try
+                {
+                    if (DXProject.Current != null)
+                        DXEntityPool.Clear();
+                }
+                catch { }
+                DXPool.Clear();
+                LockstepClock.SyncedDynamicBodyCount = 0;
+                LockstepClock.SyncedModifiedBodyCount = 0;
+                AdaptivePhysicsStepPatch.Reset();
+                ModLogger.Info($"[LockstepClock] DXPhysicWorld.Clear -> reset cpSpace, DXEntityPool, and DXPool (prevPhysIdCnt={prevIdCnt}, newSpace=0x{DXPhysicWorld.Handle.ToInt64():X}).");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Ensures ZXGame.#=zFi4bPug=() (ResetWorldState, invoked immediately before ReadSaveFile &amp; InitLevel
+    /// on both fresh loads and in-level reloads) releases all mod entity caches BEFORE GC.Collect(waitForFinalizers:true)
+    /// and zeroes DXGame's clock + pools/PostMethods right AFTER finalizers complete so SharpSerializer
+    /// property setters (e.g. CMovable.set_TargetPosition) always observe GameTimeInt == 0 identically to MainMenu load.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ZXGameResetWorldStatePatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            return Core.GameBridge.TypeZXGame != null
+                ? AccessTools.Method(Core.GameBridge.TypeZXGame, Core.ObfuscatedSymbols.Method_ZXGame_ResetWorldState, Type.EmptyTypes)
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix()
+        {
+            if (!LockstepClock.IsDeterministicModeActive)
+                return;
+            LockstepClock.InvalidateAllStage4Caches();
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix()
+        {
+            if (!LockstepClock.IsDeterministicModeActive)
+                return;
+            try
+            {
+                lock (DXPhysicWorld.Sync)
+                {
+                    AccessTools.Field(typeof(DXPhysicWorld), "PostMethods")?.GetValue(null)
+                        ?.GetType().GetMethod("Clear", Type.EmptyTypes)
+                        ?.Invoke(AccessTools.Field(typeof(DXPhysicWorld), "PostMethods")?.GetValue(null), null);
+                }
+            }
+            catch { }
+            try
+            {
+                if (DXProject.Current != null)
+                    DXEntityPool.Clear();
+                DXPool.Clear();
+            }
+            catch { }
+            LockstepClock.ZeroGameClockForWorldReset(DXGame.Current);
+        }
+    }
+
+    /// <summary>
+    /// Stage 4D-1: Opt-in deterministic Chipmunk2D solver iteration reduction (TABCOOP_ADAPTIVE_PHYS_ITER=1)
+    /// driven strictly by SyncedDynamicBodyCount from the prior completed physics step.
+    /// </summary>
+    [HarmonyPatch(typeof(DXPhysicWorld), nameof(DXPhysicWorld.Step))]
+    public static class AdaptivePhysicsStepPatch
+    {
+        private const int ExtremeBodyThresholdEnter = 11500;
+        private const int ExtremeBodyThresholdExit = 9600;
+        private const int HighBodyThresholdEnter = 8000;
+        private const int HighBodyThresholdExit = 6600;
+        private const int MedBodyThresholdEnter = 5000;
+        private const int MedBodyThresholdExit = 4000;
+        private const int HostRequestCooldownTicks = 30;
+
+        private static IntPtr _lastSpaceHandle = IntPtr.Zero;
+        private static volatile int _syncedTargetIterations = 10;
+        private static int _lastHostRequestedIterations = 10;
+        private static int _lastHostRequestSimTick = -1000;
+        private static int _warmupPhysSteps = 2;
+        internal static int CurrentIterations { get; private set; } = 10;
+
+        internal static void Reset()
+        {
+            _lastSpaceHandle = IntPtr.Zero;
+            CurrentIterations = 10;
+            _syncedTargetIterations = 10;
+            _lastHostRequestedIterations = 10;
+            _lastHostRequestSimTick = -1000;
+            _warmupPhysSteps = 2;
+        }
+
+        internal static void ApplySyncedIterationsFromCommand(byte targetIter, int simTick)
+        {
+            if (targetIter != 4 && targetIter != 6 && targetIter != 7 && targetIter != 10)
+                return;
+            _syncedTargetIterations = targetIter;
+            _lastHostRequestedIterations = targetIter;
+            ModLogger.Info($"[AdaptivePhys] Lockstep synced target iterations -> {targetIter} at Tick={simTick}.");
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix()
+        {
+            IntPtr h = DXPhysicWorld.Handle;
+            if (h == IntPtr.Zero) return;
+
+            if (_lastSpaceHandle != h)
+            {
+                _lastSpaceHandle = h;
+                CurrentIterations = 10;
+                _warmupPhysSteps = 2;
+            }
+
+            bool inCoop = Sync.CoopSessionManager.IsInSyncedLevel;
+            bool allowAdaptive = inCoop
+                ? Sync.CoopSessionManager.SyncedAdaptivePhysicsIterations
+                : Testing.TestHarnessConfig.AdaptivePhysicsIterations;
+            if (!LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel || !allowAdaptive)
+            {
+                if (CurrentIterations != 10 && LockstepClock.NativePhysicsDirectAccessor.TrySetSpaceIterations(h, 10))
+                    CurrentIterations = 10;
+                return;
+            }
+
+            if (ZombieSimulationLodManager.EffectiveDormancyEnabled
+                && LockstepClock.SyncedDynamicBodyCount >= MedBodyThresholdEnter
+                && (_warmupPhysSteps > 0 || ZombieSimulationLodManager.LastTickTotalZombieCount <= 0))
+            {
+                if (_warmupPhysSteps > 0) _warmupPhysSteps--;
+                return;
+            }
+            _warmupPhysSteps = 0;
+
+            int awakeDyn = Math.Max(0, LockstepClock.SyncedDynamicBodyCount - ZombieSimulationLodManager.LastTickDormantZombieCount);
+            int dyn = Math.Max(awakeDyn, LockstepClock.SyncedModifiedBodyCount);
+            int basis = inCoop ? _syncedTargetIterations : CurrentIterations;
+            bool isHostInCoop = inCoop && Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost;
+            bool hostHeavyPhysLoad = isHostInCoop && DeterministicSandboxPatches.DiagAvgPhysicsMs >= 26.0 && dyn >= 7500;
+            bool hostHoldHeavyPhys = isHostInCoop && DeterministicSandboxPatches.DiagAvgPhysicsMs >= 18.0 && dyn >= 6800;
+            int desired = basis;
+            if (basis == 10)
+            {
+                if (dyn >= ExtremeBodyThresholdEnter || hostHeavyPhysLoad) desired = 4;
+                else if (dyn >= HighBodyThresholdEnter) desired = 6;
+                else if (dyn >= MedBodyThresholdEnter) desired = 7;
+            }
+            else if (basis == 7)
+            {
+                if (dyn >= ExtremeBodyThresholdEnter || hostHeavyPhysLoad) desired = 4;
+                else if (dyn >= HighBodyThresholdEnter) desired = 6;
+                else if (dyn < MedBodyThresholdExit) desired = 10;
+            }
+            else if (basis == 6)
+            {
+                if (dyn >= ExtremeBodyThresholdEnter || hostHeavyPhysLoad) desired = 4;
+                else if (dyn < MedBodyThresholdExit) desired = 10;
+                else if (dyn < HighBodyThresholdExit) desired = 7;
+            }
+            else
+            {
+                if (hostHoldHeavyPhys) desired = 4;
+                else if (dyn < MedBodyThresholdExit) desired = 10;
+                else if (dyn < HighBodyThresholdExit) desired = 7;
+                else if (dyn < ExtremeBodyThresholdExit) desired = 6;
+            }
+
+            int applyTarget;
+            if (inCoop)
+            {
+                // Host-authoritative lockstep switch: never switch locally on different ticks if peers differ by 1 body!
+                if (Sync.CoopSessionManager.Transport != null
+                    && Sync.CoopSessionManager.Transport.IsHost
+                    && desired != _syncedTargetIterations
+                    && (desired != _lastHostRequestedIterations || LockstepClock.CurrentSimTick - _lastHostRequestSimTick >= HostRequestCooldownTicks))
+                {
+                    _lastHostRequestedIterations = desired;
+                    _lastHostRequestSimTick = LockstepClock.CurrentSimTick;
+                    Sync.CoopSessionManager.DispatchHostPhysicsIterationsSync((byte)desired);
+                }
+                applyTarget = _syncedTargetIterations;
+            }
+            else
+            {
+                applyTarget = desired;
+            }
+
+            if (applyTarget != CurrentIterations && LockstepClock.NativePhysicsDirectAccessor.TrySetSpaceIterations(h, applyTarget))
+            {
+                ModLogger.Info($"[AdaptivePhys] cpSpace iterations {CurrentIterations} -> {applyTarget} (effDyn={dyn}, awakeDyn={awakeDyn}, modDyn={LockstepClock.SyncedModifiedBodyCount}, totalDyn={LockstepClock.SyncedDynamicBodyCount}, tick={LockstepClock.CurrentSimTick}).");
+                CurrentIterations = applyTarget;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Ensures pooled DXEntity instances (such as Proyectile) acquire a fresh deterministic
+    /// DXGuid.New() on pool reuse just like newly constructed instances, eliminating
+    /// render-frame pool hit/miss divergence across reloads and differing client framerates.
+    /// </summary>
+    [HarmonyPatch(typeof(DXEntity), nameof(DXEntity.OnPoolNew))]
+    public static class DXEntityOnPoolNewPatch
+    {
+        private static bool _animAccessorInit;
+        private static Func<DXObject, DXAnimation> _getRawAnimation;
+
+        private static Func<DXObject, DXAnimation> GetRawAnimationAccessor()
+        {
+            if (_animAccessorInit) return _getRawAnimation;
+            _animAccessorInit = true;
+            try
+            {
+                var fAnim = typeof(DXObject).GetField("_Animation", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                if (fAnim != null && fAnim.FieldType == typeof(DXAnimation))
+                {
+                    var dm = new DynamicMethod(
+                        "TABCoop_GetRawDXObjectAnimation",
+                        typeof(DXAnimation),
+                        new[] { typeof(DXObject) },
+                        typeof(DXEntityOnPoolNewPatch).Module,
+                        skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldfld, fAnim);
+                    il.Emit(OpCodes.Ret);
+                    _getRawAnimation = (Func<DXObject, DXAnimation>)dm.CreateDelegate(typeof(Func<DXObject, DXAnimation>));
+                }
+            }
+            catch { }
+            return _getRawAnimation;
+        }
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, byte> _entityGuidKindCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<Type, byte>();
+
+        // 0 = normal synced entity, 1 = projectile/explosion/fire synced transient (0x4000...), 2 = transient visual/ambient (0x8000... in synced level)
+        internal static byte ClassifyEntityGuidKind(DXEntity ent)
+        {
+            if (ent == null) return 0;
+            Type t = ent.GetType();
+            if (_entityGuidKindCache.TryGetValue(t, out byte cached))
+                return cached;
+
+            string name = t.Name ?? string.Empty;
+            byte kind = 0;
+            if (t == typeof(DXEntity)
+                || string.Equals(name, "Raven", StringComparison.Ordinal)
+                || string.Equals(name, "Rat", StringComparison.Ordinal)
+                || Core.GameBridge.IsColonistType(t))
+            {
+                kind = 2;
+            }
+            else if (string.Equals(name, "ZXExplosion", StringComparison.Ordinal)
+                || string.Equals(name, "Fire", StringComparison.Ordinal)
+                || name.IndexOf("Proyectile", StringComparison.OrdinalIgnoreCase) >= 0
+                || name.IndexOf("Projectile", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                kind = 1;
+            }
+            _entityGuidKindCache[t] = kind;
+            return kind;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(DXEntity __instance, out byte __state)
+        {
+            __state = 0;
+            if (__instance != null)
+            {
+                // Reset SceneObject visual state left behind by corpse fade-out animations (Opacity=0,
+                // Saturation=0.5, Contrast=0.5, or Visible=false) before the pooled entity re-enters Scene.
+                var so = __instance.SceneObject;
+                if (so != null)
+                {
+                    var getAnim = GetRawAnimationAccessor();
+                    var anim = getAnim != null ? getAnim(so) : null;
+                    anim?.Clear();
+                    so.Visible = true;
+                    so.Opacity = 1f;
+                    so.Brightness = 1f;
+                    so.Contrast = 1f;
+                    so.Saturation = 1f;
+                }
+
+                if (LockstepClock.IsDeterministicModeActive)
+                {
+                    __instance.ID = 0L;
+                    byte kind = ClassifyEntityGuidKind(__instance);
+                    if (kind == 1)
+                    {
+                        LockstepClock.EnterSyncedGuidGrant();
+                        LockstepClock.EnterProjectileGuidContext();
+                        __state = 1;
+                    }
+                    else if (kind == 2 && (Sync.CoopSessionManager.IsInSyncedLevel || Testing.DeterministicReplayVerifier.IsRunning))
+                    {
+                        LockstepClock.EnterVisualVfxContext();
+                        __state = 2;
+                    }
+                    else
+                    {
+                        LockstepClock.EnterSyncedGuidGrant();
+                        __state = 3;
+                    }
+                }
+            }
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(byte __state)
+        {
+            if (__state == 1)
+            {
+                LockstepClock.ExitProjectileGuidContext();
+                LockstepClock.ExitSyncedGuidGrant();
+            }
+            else if (__state == 2)
+            {
+                LockstepClock.ExitVisualVfxContext();
+            }
+            else if (__state == 3)
+            {
+                LockstepClock.ExitSyncedGuidGrant();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Isolates DXEntity base constructor DXGuid.New() calls for all Projectile/Proyectile/ZXExplosion
+    /// subclasses (0x4000...) and transient bare DXEntity / Raven / Rat / Fire / Colonist objects (0x8000...),
+    /// while granting causal 0x6000... synced GUIDs only to true gameplay entities.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ProjectileCtorGuidIsolationPatch
+    {
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            foreach (var c in AccessTools.GetDeclaredConstructors(typeof(DXEntity)))
+                if (c != null && !c.IsStatic) yield return c;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(DXEntity __instance, out byte __state)
+        {
+            __state = 0;
+            if (!LockstepClock.IsDeterministicModeActive || __instance == null)
+                return;
+            byte kind = DXEntityOnPoolNewPatch.ClassifyEntityGuidKind(__instance);
+            if (kind == 1)
+            {
+                LockstepClock.EnterSyncedGuidGrant();
+                LockstepClock.EnterProjectileGuidContext();
+                __state = 1;
+            }
+            else if (kind == 2 && (Sync.CoopSessionManager.IsInSyncedLevel || Testing.DeterministicReplayVerifier.IsRunning))
+            {
+                LockstepClock.EnterVisualVfxContext();
+                __state = 2;
+            }
+            else
+            {
+                LockstepClock.EnterSyncedGuidGrant();
+                __state = 3;
+            }
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(byte __state)
+        {
+            if (__state == 1)
+            {
+                LockstepClock.ExitProjectileGuidContext();
+                LockstepClock.ExitSyncedGuidGrant();
+            }
+            else if (__state == 2)
+            {
+                LockstepClock.ExitVisualVfxContext();
+            }
+            else if (__state == 3)
+            {
+                LockstepClock.ExitSyncedGuidGrant();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Ensures DXEntity.Clone() (invoked on DXEntityPool misses via DXEntityTemplate.CreateInstance)
+    /// consumes exactly 1 deterministic DXGuid.New() instead of 2 (SharpSerializer.Clone -> .ctor + Clone).
+    /// Makes pool hits (OnPoolNew -> 1 GUID) and pool misses (CreateInstance -> 1 GUID) 100% GUID-symmetric.
+    /// </summary>
+    [HarmonyPatch(typeof(DXEntity), nameof(DXEntity.Clone))]
+    public static class DXEntityCloneGuidSymmetryPatch
+    {
+        [HarmonyPrefix]
+        public static void Prefix(out bool __state)
+        {
+            __state = false;
+            if (!LockstepClock.IsDeterministicModeActive)
+                return;
+            LockstepClock.EnterVisualVfxContext();
+            __state = true;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(object __result, ref bool __state)
+        {
+            if (__state)
+            {
+                LockstepClock.ExitVisualVfxContext();
+                __state = false;
+            }
+            if (!LockstepClock.IsDeterministicModeActive || !(__result is DXEntity cloned))
+                return;
+
+            byte kind = DXEntityOnPoolNewPatch.ClassifyEntityGuidKind(cloned);
+            if (kind == 1)
+            {
+                LockstepClock.EnterSyncedGuidGrant();
+                LockstepClock.EnterProjectileGuidContext();
+                try { cloned.ID = DXGuid.New(); }
+                finally
+                {
+                    LockstepClock.ExitProjectileGuidContext();
+                    LockstepClock.ExitSyncedGuidGrant();
+                }
+            }
+            else if (kind == 2 && (Sync.CoopSessionManager.IsInSyncedLevel || Testing.DeterministicReplayVerifier.IsRunning))
+            {
+                LockstepClock.EnterVisualVfxContext();
+                try { cloned.ID = DXGuid.New(); }
+                finally { LockstepClock.ExitVisualVfxContext(); }
+            }
+            else
+            {
+                LockstepClock.EnterSyncedGuidGrant();
+                try { cloned.ID = DXGuid.New(); }
+                finally { LockstepClock.ExitSyncedGuidGrant(); }
+            }
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(bool __state)
+        {
+            if (__state)
+                LockstepClock.ExitVisualVfxContext();
+        }
+    }
+
+    /// <summary>
+    /// Scopes behaviour RNG draws inside ZXBehaviour.Run() to a stateless per-entity SplitMix64
+    /// sequence keyed by (SyncedRandomSeed, SimTick, Entity.ID, drawIndex). Because every entity
+    /// receives an independent RNG stream, an extra draw by one unit or zombie can never shift
+    /// the behaviour random numbers of any other entity within the same simulation tick.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ZXBehaviourRunRngScopePatch
+    {
+        private static bool _metaInit;
+        private static Type _tBehaviour;
+        private static Type _tBData;
+        private static MethodInfo _mGetData;
+        private static MethodInfo _mGetOwner;
+        private static Func<object, DXEntity> _fastGetOwnerEntity;
+
+        private static MethodBase TargetMethod()
+        {
+            var tBehav = AccessTools.TypeByName(Core.ObfuscatedSymbols.Type_ZXBehaviour);
+            if (tBehav == null) return null;
+            EnsureMeta();
+            return AccessTools.Method(tBehav, "Run", Type.EmptyTypes);
+        }
+
+        private static void EnsureMeta()
+        {
+            if (_metaInit) return;
+            _metaInit = true;
+            try
+            {
+                var asm = Core.GameBridge.GameAssembly;
+                if (asm == null) return;
+
+                _tBehaviour = AccessTools.TypeByName(Core.ObfuscatedSymbols.Type_ZXBehaviour);
+                _tBData = asm.GetType("ZX.Behaviours.BData");
+                if (_tBehaviour == null || _tBData == null) return;
+
+                _mGetData = _tBehaviour.GetProperty("Data", BindingFlags.Public | BindingFlags.Instance | BindingFlags.FlattenHierarchy)?.GetGetMethod(true);
+                FieldInfo fOwner = _tBData.GetField(Core.ObfuscatedSymbols.Field_BData_OwnerEntity, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                _mGetOwner = AccessTools.Method(_tBData, Core.ObfuscatedSymbols.Method_BData_GetOwner, Type.EmptyTypes);
+
+                if (_mGetData != null && fOwner != null)
+                {
+                    var dm = new DynamicMethod("TABCoop_GetBehavOwnerEntity", typeof(DXEntity), new[] { typeof(object) },
+                        typeof(ZXBehaviourRunRngScopePatch).Module, skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    var locData = il.DeclareLocal(_tBData);
+                    var lblNull = il.DefineLabel();
+
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Brfalse_S, lblNull);
+
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, _tBehaviour);
+                    il.Emit(OpCodes.Callvirt, _mGetData);
+                    il.Emit(OpCodes.Stloc, locData);
+                    il.Emit(OpCodes.Ldloc, locData);
+                    il.Emit(OpCodes.Brfalse_S, lblNull);
+
+                    il.Emit(OpCodes.Ldloc, locData);
+                    il.Emit(OpCodes.Ldfld, fOwner);
+                    il.Emit(OpCodes.Ret);
+
+                    il.MarkLabel(lblNull);
+                    il.Emit(OpCodes.Ldnull);
+                    il.Emit(OpCodes.Ret);
+
+                    _fastGetOwnerEntity = (Func<object, DXEntity>)dm.CreateDelegate(typeof(Func<object, DXEntity>));
+                    ModLogger.Info("[Perf] Compiled DynamicMethod TABCoop_GetBehavOwnerEntity.");
+                }
+            }
+            catch (Exception ex)
+            {
+                _fastGetOwnerEntity = null;
+                ModLogger.Warn($"[LockstepClock] ZXBehaviourRunRngScopePatch meta init failed (using reflection): {ex.Message}");
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static DXEntity ResolveOwnerEntity(object behaviour)
+        {
+            if (behaviour == null) return null;
+            if (!_metaInit) EnsureMeta();
+            if (_fastGetOwnerEntity != null)
+                return _fastGetOwnerEntity(behaviour);
+
+            object data = _mGetData?.Invoke(behaviour, null);
+            return data != null ? _mGetOwner?.Invoke(data, null) as DXEntity : null;
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(object __instance, out byte __state)
+        {
+            __state = 0;
+            if (!LockstepClock.IsDeterministicModeActive)
+                return true;
+
+            LockstepClock.InBehaviourRunDepth++;
+            __state |= 2;
+
+            DXEntity owner = ResolveOwnerEntity(__instance);
+            if (owner == null)
+                return true;
+
+            if (ZombieSimulationLodManager.ShouldSkipZombieBehaviourThisTick(owner))
+                return false;
+
+            ulong id = owner.ID;
+            if (id == 0UL || (id & 0x8000000000000000UL) != 0UL)
+                return true;
+
+            var domain = ZombieSimulationLodManager.IsZombieEntityFast(owner)
+                ? LockstepClock.RngDomainTag.ZombieBehaviourRun
+                : LockstepClock.RngDomainTag.BehaviourRun;
+            LockstepClock.PushRngScope(id, domain);
+            __state |= 1;
+            return true;
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(byte __state)
+        {
+            if ((__state & 1) != 0)
+                LockstepClock.PopRngScope();
+            if ((__state & 2) != 0 && LockstepClock.InBehaviourRunDepth > 0)
+                LockstepClock.InBehaviourRunDepth--;
+        }
+    }
+
+    /// <summary>
+    /// Scopes remaining deterministic entity and component RNG draws (unit generators,
+    /// infection nests, rotating engines, birds, buildings, projectiles, dwellings, trains)
+    /// to stateless SplitMix64 streams keyed by owner Entity.ID.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ScopedEntityAndComponentRngPatch
+    {
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            var asm = Core.GameBridge.GameAssembly;
+            if (asm == null) yield break;
+
+            var seen = new HashSet<MethodBase>();
+            void TryAdd(string typeName, string methodName, Type[] paramTypes, List<MethodBase> targetList)
+            {
+                var t = asm.GetType(typeName);
+                if (t == null) return;
+                var m = AccessTools.Method(t, methodName, paramTypes);
+                if (m != null && seen.Add(m))
+                    targetList.Add(m);
+            }
+
+            var list = new List<MethodBase>(16);
+            TryAdd("ZX.Components.CUnitGenerator", Core.ObfuscatedSymbols.Method_CUnitGenerator_Update, Type.EmptyTypes, list);
+            TryAdd("ZX.Components.CInfectionNest", Core.ObfuscatedSymbols.Method_CInfectionNest_OnUpdate, Type.EmptyTypes, list);
+            TryAdd("ZX.Components.CInfectionNest", Core.ObfuscatedSymbols.Method_CInfectionNest_GenerateUnits, new[] { typeof(float) }, list);
+            TryAdd("ZX.Components.CRotatingEngine", Core.ObfuscatedSymbols.Method_CRotatingEngine_OnUpdate, Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.TheInn", "OnUpdate", Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.Proyectile", Core.ObfuscatedSymbols.Method_Proyectile_Impact, Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.InfectedHole", Core.ObfuscatedSymbols.Method_InfectedHole_GenerateInfected, Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.Locomotive", Core.ObfuscatedSymbols.Method_Locomotive_AddParticleSmoke, Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.Dwelling", Core.ObfuscatedSymbols.Method_Dwelling_GetColonistStartPos, Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.DoomBuildingLarge", "get_EntitiesToCreateOnDestroy", Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.DoomBuildingMedium", "get_EntitiesToCreateOnDestroy", Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.DoomBuildingSmall", "get_EntitiesToCreateOnDestroy", Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.ZXEntity", Core.ObfuscatedSymbols.Method_ZXEntity_SpawnInfectedUnits, Type.EmptyTypes, list);
+
+            var tZxEnt = Core.GameBridge.TypeZXEntity ?? asm.GetType("ZX.Entities.ZXEntity");
+            if (tZxEnt != null)
+            {
+                Type[] allTypes;
+                try { allTypes = asm.GetTypes(); }
+                catch (ReflectionTypeLoadException rtle) { allTypes = rtle.Types; }
+                if (allTypes != null)
+                {
+                    for (int i = 0; i < allTypes.Length; i++)
+                    {
+                        var st = allTypes[i];
+                        if (st == null || !tZxEnt.IsAssignableFrom(st)) continue;
+                        var mOnDestroy = AccessTools.DeclaredMethod(st, "get_EntitiesToCreateOnDestroy", Type.EmptyTypes);
+                        if (mOnDestroy != null && !mOnDestroy.IsAbstract && seen.Add(mOnDestroy))
+                            list.Add(mOnDestroy);
+                    }
+                }
+            }
+
+            foreach (var m in list)
+                yield return m;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __instance, out bool __state)
+        {
+            __state = false;
+            if (!LockstepClock.IsDeterministicModeActive || __instance == null)
+                return;
+
+            ulong id = 0UL;
+            if (__instance is DXEntity ent)
+                id = ent.ID;
+            else if (__instance is DXComponent comp)
+                id = comp.Entity != null ? comp.Entity.ID : 0UL;
+
+            if (id == 0UL || (id & 0x8000000000000000UL) != 0UL)
+                return;
+
+            LockstepClock.PushRngScope(id, LockstepClock.RngDomainTag.EntityUpdate);
+            __state = true;
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(bool __state)
+        {
+            if (__state)
+                LockstepClock.PopRngScope();
+        }
+    }
+
+    /// <summary>
+    /// Isolates DXGuid.New() allocations inside map/wave spawners, Villages of Doom, InfectedHoles,
+    /// DoomBuildings, and infected dwelling spawns into deterministic per-spawner 0x6000... ID streams
+    /// keyed by owner Entity.ID during synced gameplay / deterministic replay. Prevents a 1-zombie
+    /// spawn variance in one nest from shifting entity IDs across all wave generators or buildings.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ScopedSpawnerGuidIsolationPatch
+    {
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            var asm = Core.GameBridge.GameAssembly;
+            if (asm == null) yield break;
+
+            var seen = new HashSet<MethodBase>();
+            void TryAdd(string typeName, string methodName, Type[] paramTypes, List<MethodBase> targetList)
+            {
+                var t = asm.GetType(typeName);
+                if (t == null) return;
+                var m = AccessTools.Method(t, methodName, paramTypes);
+                if (m != null && seen.Add(m))
+                    targetList.Add(m);
+            }
+
+            var list = new List<MethodBase>(16);
+            TryAdd("ZX.Components.CUnitGenerator", Core.ObfuscatedSymbols.Method_CUnitGenerator_Update, Type.EmptyTypes, list);
+            TryAdd("ZX.Components.CInfectionNest", Core.ObfuscatedSymbols.Method_CInfectionNest_OnUpdate, Type.EmptyTypes, list);
+            TryAdd("ZX.Components.CInfectionNest", Core.ObfuscatedSymbols.Method_CInfectionNest_GenerateUnits, new[] { typeof(float) }, list);
+            TryAdd("ZX.Entities.TheInn", "OnUpdate", Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.InfectedHole", Core.ObfuscatedSymbols.Method_InfectedHole_GenerateInfected, Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.Locomotive", Core.ObfuscatedSymbols.Method_Locomotive_AddParticleSmoke, Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.Dwelling", Core.ObfuscatedSymbols.Method_Dwelling_GetColonistStartPos, Type.EmptyTypes, list);
+            TryAdd(Core.ObfuscatedSymbols.Type_CUnitsHolder, Core.ObfuscatedSymbols.Method_CUnitsHolder_LayoutUnits, Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.DoomBuildingLarge", "get_EntitiesToCreateOnDestroy", Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.DoomBuildingMedium", "get_EntitiesToCreateOnDestroy", Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.DoomBuildingSmall", "get_EntitiesToCreateOnDestroy", Type.EmptyTypes, list);
+            TryAdd("ZX.Entities.ZXEntity", Core.ObfuscatedSymbols.Method_ZXEntity_SpawnInfectedUnits, Type.EmptyTypes, list);
+
+            var tZxEnt = Core.GameBridge.TypeZXEntity ?? asm.GetType("ZX.Entities.ZXEntity");
+            if (tZxEnt != null)
+            {
+                Type[] allTypes;
+                try { allTypes = asm.GetTypes(); }
+                catch (ReflectionTypeLoadException rtle) { allTypes = rtle.Types; }
+                if (allTypes != null)
+                {
+                    for (int i = 0; i < allTypes.Length; i++)
+                    {
+                        var st = allTypes[i];
+                        if (st == null || !tZxEnt.IsAssignableFrom(st)) continue;
+                        var mOnDestroy = AccessTools.DeclaredMethod(st, "get_EntitiesToCreateOnDestroy", Type.EmptyTypes);
+                        if (mOnDestroy != null && !mOnDestroy.IsAbstract && seen.Add(mOnDestroy))
+                            list.Add(mOnDestroy);
+                    }
+                }
+            }
+
+            foreach (var m in list)
+                yield return m;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __instance, out bool __state)
+        {
+            __state = false;
+            if (!LockstepClock.IsDeterministicModeActive || __instance == null || LockstepClock.LoadingLevel)
+                return;
+            if (!Sync.CoopSessionManager.IsInSyncedLevel && !Testing.DeterministicReplayVerifier.IsRunning)
+                return;
+
+            ulong id = 0UL;
+            if (__instance is DXEntity ent)
+                id = ent.ID;
+            else if (__instance is DXComponent comp)
+                id = comp.Entity != null ? comp.Entity.ID : 0UL;
+
+            if (id == 0UL || (id & 0x8000000000000000UL) != 0UL)
+                return;
+
+            LockstepClock.PushSpawnerGuidScopeByEntity(id);
+            __state = true;
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(bool __state)
+        {
+            if (__state)
+                LockstepClock.PopSpawnerGuidScope();
+        }
+    }
+
+    /// <summary>
+    /// Isolates progressive command completion spawns (ZX.Commands.Train unit creation and
+    /// ZX.Commands.Upgrade building replacement, invoked from public wrapper ZXCommand.#=zThX9FxI=)
+    /// into the executor building's deterministic 0x6000... ID bucket and RNG stream. Targets the
+    /// clean 5-line public wrapper #=zThX9FxI=(ZXEntity) so protected virtual #=znpSJWcQ= never needs
+    /// direct patching.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ScopedCommandCompletionIsolationPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            var tCmd = Core.GameBridge.GameAssembly?.GetType("ZX.Commands.ZXCommand");
+            return tCmd != null
+                ? AccessTools.Method(tCmd, Core.ObfuscatedSymbols.Method_ZXCommand_OnFinishProgress)
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __0, out byte __state)
+        {
+            __state = 0;
+            var executor = __0 as DXEntity;
+            if (!LockstepClock.IsDeterministicModeActive || executor == null || LockstepClock.LoadingLevel)
+                return;
+
+            ulong id = executor.ID;
+            if (id == 0UL || (id & 0x8000000000000000UL) != 0UL)
+                return;
+
+            LockstepClock.PushRngScope(id, LockstepClock.RngDomainTag.CommandReplay);
+            __state |= 1;
+
+            if (Sync.CoopSessionManager.IsInSyncedLevel || Testing.DeterministicReplayVerifier.IsRunning)
+            {
+                LockstepClock.PushSpawnerGuidScopeByEntity(id);
+                __state |= 2;
+            }
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(byte __state)
+        {
+            if ((__state & 2) != 0)
+                LockstepClock.PopSpawnerGuidScope();
+            if ((__state & 1) != 0)
+                LockstepClock.PopRngScope();
+        }
+    }
+
+    /// <summary>
+    /// Scopes command effect execution (ZXCommand.#=zPZOGjUTtkdy$ -> #=zEJihvZ1Lcs9a) RNG
+    /// draws to the executor entity's deterministic SplitMix64 stream. Targets the public
+    /// non-virtual wrapper #=zPZOGjUTtkdy$ because protected virtual #=zEJihvZ1Lcs9a contains
+    /// Eazfuscator exception blocks that MonoMod DMD cannot re-emit.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ScopedCommandEffectRngPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            var tCmd = Core.GameBridge.GameAssembly?.GetType("ZX.Commands.ZXCommand");
+            return tCmd != null
+                ? AccessTools.Method(tCmd, Core.ObfuscatedSymbols.Method_ZXCommand_PerformEffect)
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __0, out bool __state)
+        {
+            __state = false;
+            var executor = __0 as DXEntity;
+            if (!LockstepClock.IsDeterministicModeActive || executor == null)
+                return;
+
+            ulong id = executor.ID;
+            if (id == 0UL || (id & 0x8000000000000000UL) != 0UL)
+                return;
+
+            LockstepClock.PushRngScope(id, LockstepClock.RngDomainTag.CommandReplay);
+            __state = true;
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(bool __state)
+        {
+            if (__state)
+                LockstepClock.PopRngScope();
+        }
+    }
+
+    /// <summary>
+    /// Isolates downstream damage-effect RNG (notably BurnFactor fire ignition at ZXCommand.cs:832)
+    /// into a dedicated child RngScope keyed by (executor.ID, target.ID). This bypasses
+    /// ZXCommand.#=zEJihvZ1Lcs9a's unpatchable Eazfuscator exception blocks and makes BurnFactor
+    /// completely immune to VisibleCells-gated VFX argument draws evaluated earlier in #=zEJihvZ1Lcs9a.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ScopedCommandDamageRngPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            var tCmd = Core.GameBridge.GameAssembly?.GetType("ZX.Commands.ZXCommand");
+            return tCmd != null
+                ? AccessTools.Method(tCmd, Core.ObfuscatedSymbols.Method_ZXCommand_ApplyDamageToTarget)
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __0, object __1, out (bool PushedRng, ulong PrevDamagedId) __state)
+        {
+            __state = (false, LockstepClock.AmbientDamagedEntityId);
+            if (!LockstepClock.IsDeterministicModeActive)
+                return;
+
+            ulong execId = (__0 as DXEntity)?.ID ?? 0UL;
+            ulong tgtId = (__1 as DXEntity)?.ID ?? 0UL;
+            if ((execId & 0x8000000000000000UL) != 0UL) execId = 0UL;
+            if ((tgtId & 0x8000000000000000UL) != 0UL) tgtId = 0UL;
+
+            if (tgtId != 0UL)
+            {
+                LockstepClock.AmbientDamagedEntityId = tgtId;
+                Patches.WorldSpawnScheduler.NotifyClientBossDamagedIfUnalerted(__1 as DXEntity, __0 as DXEntity);
+            }
+
+            ulong scopeId = (execId * 0x9E3779B97F4A7C15UL) ^ tgtId;
+            if (scopeId == 0UL)
+                scopeId = execId != 0UL ? execId : tgtId;
+            if (scopeId == 0UL)
+                return;
+
+            LockstepClock.PushRngScope(scopeId, LockstepClock.RngDomainTag.CommandDamage);
+            __state.PushedRng = true;
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer((bool PushedRng, ulong PrevDamagedId) __state)
+        {
+            LockstepClock.AmbientDamagedEntityId = __state.PrevDamagedId;
+            if (__state.PushedRng)
+                LockstepClock.PopRngScope();
+        }
+    }
+
+    /// <summary>
+    /// Scopes ZXLevelEvent updates and wave triggers to a deterministic SplitMix64 stream
+    /// keyed by ZXLevelEvent.ID so map events never perturb the shared global PRNG.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ScopedLevelEventRngPatch
+    {
+        private static bool _metaInit;
+        private static Func<object, int> _fastGetEventId;
+        private static PropertyInfo _propEventId;
+
+        private static void EnsureMeta(Type tEvent)
+        {
+            if (_metaInit) return;
+            _metaInit = true;
+            try
+            {
+                _propEventId = AccessTools.Property(tEvent, "ID");
+                var getter = _propEventId?.GetGetMethod(true);
+                if (getter != null)
+                {
+                    var dm = new DynamicMethod("TABCoop_GetLevelEventId", typeof(int), new[] { typeof(object) },
+                        typeof(ScopedLevelEventRngPatch).Module, skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    var lblZero = il.DefineLabel();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Brfalse_S, lblZero);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, tEvent);
+                    il.Emit(OpCodes.Callvirt, getter);
+                    il.Emit(OpCodes.Ret);
+                    il.MarkLabel(lblZero);
+                    il.Emit(OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Ret);
+                    _fastGetEventId = (Func<object, int>)dm.CreateDelegate(typeof(Func<object, int>));
+                }
+            }
+            catch (Exception ex)
+            {
+                _fastGetEventId = null;
+                ModLogger.Warn($"[LockstepClock] ScopedLevelEventRngPatch meta init failed (using reflection): {ex.Message}");
+            }
+        }
+
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            var t = Core.GameBridge.GameAssembly?.GetType("ZX.GameSystems.ZXLevelEvent");
+            if (t == null) yield break;
+            EnsureMeta(t);
+
+            string[] names =
+            {
+                Core.ObfuscatedSymbols.Method_LevelEvent_PickGenerators,
+                Core.ObfuscatedSymbols.Method_LevelEvent_BuildEntityCounts,
+                Core.ObfuscatedSymbols.Method_ZXLevelEvent_Create,
+                Core.ObfuscatedSymbols.Method_LevelEvent_Trigger,
+                Core.ObfuscatedSymbols.Method_ZXLevelEvent_ScaleTime
+            };
+            foreach (var name in names)
+            {
+                var m = AccessTools.Method(t, name);
+                if (m != null) yield return m;
+            }
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __instance, out byte __state)
+        {
+            __state = 0;
+            if (!LockstepClock.IsDeterministicModeActive || __instance == null)
+                return;
+
+            int evtId = 0;
+            if (_fastGetEventId != null)
+                evtId = _fastGetEventId(__instance);
+            else if (_propEventId != null)
+                evtId = (int)_propEventId.GetValue(__instance);
+
+            ulong scopeId = 0x4C45565400000000UL | unchecked((uint)evtId);
+            LockstepClock.PushRngScope(scopeId, LockstepClock.RngDomainTag.SystemUpdate);
+            __state |= 1;
+
+            if (!LockstepClock.LoadingLevel
+                && (Sync.CoopSessionManager.IsInSyncedLevel || Testing.DeterministicReplayVerifier.IsRunning))
+            {
+                LockstepClock.PushSpawnerGuidBucket(LockstepClock.FoldLevelEventGuidBucket(evtId, LockstepClock.CurrentSimTick));
+                LockstepClock.EnterSyncedGuidGrant();
+                __state |= 2;
+            }
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(byte __state)
+        {
+            if ((__state & 2) != 0)
+            {
+                LockstepClock.ExitSyncedGuidGrant();
+                LockstepClock.PopSpawnerGuidScope();
+            }
+            if ((__state & 1) != 0)
+                LockstepClock.PopRngScope();
+        }
+    }
+
+    /// <summary>
+    /// Prevents the vanilla 6s New Game intro cinematic (5x camera zoom-out, RootObject blur, and
+    /// +300/-300*Unit HUD slide animation) from triggering during active Co-op or deterministic replay
+    /// sessions, including during the brief pre-ShowScene window when InitLevel enables CurrentGameSystem.
+    /// </summary>
+    [HarmonyPatch]
+    public static class DisableIntroCinematicInCoopPatch
+    {
+        public static MethodBase TargetMethod() =>
+            AccessTools.Method(Core.GameBridge.TypeZXSystemGameLevel, "OnSetCamera");
+
+        [HarmonyPrefix]
+        public static void Prefix(object __instance)
+        {
+            if (!Sync.CoopSessionManager.IsSessionActive && !LockstepClock.IsDeterministicModeActive)
+                return;
+            Core.GameBridge.EnforceDisabledCameraIntroForLevel(__instance);
+        }
+    }
+
+    /// <summary>
+    /// Suppresses Structure.HasNearEnemies during authorized lockstep command replay in Co-op
+    /// sessions so a 0.1-cell dynamic zombie drift on one peer never causes single-sided
+    /// rejection of an already-committed Upgrade or PlaceBuilding command.
+    /// </summary>
+    [HarmonyPatch]
+    public static class StructureNearEnemiesReplayPatch
+    {
+        public static MethodBase TargetMethod() =>
+            GameBridge.TypeStructure != null
+                ? AccessTools.PropertyGetter(GameBridge.TypeStructure, "HasNearEnemies")
+                : null;
+
+        [HarmonyPrefix]
+        public static bool Prefix(ref bool __result)
+        {
+            if (Commands.CommandExecutor.IsReplayingCommand && Sync.CoopSessionManager.IsSessionActive)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Ensures SysColonists.UpdateWorkingBuildings (which runs every 60 ticks from System_OnStartUpdate
+    /// and clears/refills _WorkingBuildings from DXGame.EntitiesOfType&lt;Building&gt;()) keeps the list
+    /// deterministically sorted by Entity.ID ascending.
+    /// </summary>
+    [HarmonyPatch]
+    public static class SysColonistsRebuildOrderPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tSys = GameBridge.GameAssembly?.GetType(Core.ObfuscatedSymbols.Type_SysColonists);
+            return tSys != null
+                ? AccessTools.Method(tSys, Core.ObfuscatedSymbols.Method_SysColonists_RebuildList, Type.EmptyTypes)
+                : null;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(object __instance)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || __instance == null)
+                return;
+            GameBridge.SortColonistsWorkingBuildings(__instance);
+        }
+    }
+
+    internal static class DeterministicSpatialSortTranspilerHelper
+    {
+        public static IEnumerable<CodeInstruction> InsertSortAfterGetEntitiesInCircle(
+            IEnumerable<CodeInstruction> instructions,
+            bool descending,
+            string label,
+            int expectedMatches = 1)
+        {
+            MethodInfo mSort = AccessTools.Method(
+                typeof(GameBridge),
+                descending ? nameof(GameBridge.SortEntityListDescendingById) : nameof(GameBridge.SortEntityListAscendingById),
+                null,
+                new[] { typeof(DXEntity) });
+            return InsertPostCallHookAfterGetEntitiesInCircle(instructions, mSort, passThisArg: false, $"{label}, desc={descending}", expectedMatches);
+        }
+
+        public static IEnumerable<CodeInstruction> InsertSortPickableAfterGetEntitiesInCircle(
+            IEnumerable<CodeInstruction> instructions,
+            string label,
+            int expectedMatches = 1)
+        {
+            MethodInfo mSort = AccessTools.Method(
+                typeof(GameBridge),
+                nameof(GameBridge.SortPickableCandidatesByDistSqAndId),
+                new[] { typeof(List<DXEntity>), typeof(DXEntity) });
+            return InsertPostCallHookAfterGetEntitiesInCircle(instructions, mSort, passThisArg: true, label, expectedMatches);
+        }
+
+        private static IEnumerable<CodeInstruction> InsertPostCallHookAfterGetEntitiesInCircle(
+            IEnumerable<CodeInstruction> instructions,
+            MethodInfo sortHook,
+            bool passThisArg,
+            string label,
+            int expectedMatches)
+        {
+            if (sortHook == null)
+                return instructions;
+
+            var src = new List<CodeInstruction>(instructions);
+            var dst = new List<CodeInstruction>(src.Count + 6);
+            int replaced = 0;
+
+            for (int i = 0; i < src.Count; i++)
+            {
+                CodeInstruction ins = src[i];
+                dst.Add(ins);
+
+                if ((ins.opcode == OpCodes.Call || ins.opcode == OpCodes.Callvirt)
+                    && ins.operand is MethodInfo mi
+                    && mi.DeclaringType == typeof(DXWorldGrid)
+                    && string.Equals(mi.Name, nameof(DXWorldGrid.GetEntitiesInCircle), StringComparison.Ordinal)
+                    && mi.ReturnType == typeof(List<DXEntity>))
+                {
+                    dst.Add(new CodeInstruction(OpCodes.Dup));
+                    if (passThisArg)
+                        dst.Add(new CodeInstruction(OpCodes.Ldarg_0));
+                    dst.Add(new CodeInstruction(OpCodes.Call, sortHook));
+                    replaced++;
+                }
+            }
+
+            if (replaced < expectedMatches)
+                ModLogger.Warn($"[LockstepClock] {label} expected >= {expectedMatches} GetEntitiesInCircle sort hook(s), applied {replaced}.");
+            else
+                ModLogger.Info($"[LockstepClock] Transpiled {label} for deterministic spatial order (hooks={replaced}).");
+
+            return dst;
+        }
+    }
+
+    /// <summary>
+    /// Stage B (#55): Prevents ZXBehaviour whole-map Chase from reading local 1..8 selection
+    /// groups (ZXLevelState.GetSelectionGroups()) to pick a peer-divergent search origin cell.
+    /// HUD and hotkey control groups remain 100% local outside ZXBehaviour.Run().
+    /// </summary>
+    [HarmonyPatch]
+    public static class LevelStateSelectionGroupsDeterministicPatch
+    {
+        private static Array _emptyGroupsArray;
+
+        private static Array GetEmptyGroupsArray(Type returnType)
+        {
+            Array arr = _emptyGroupsArray;
+            if (arr == null || (returnType != null && !returnType.IsInstanceOfType(arr)))
+            {
+                Type elemType = returnType != null && returnType.IsArray ? returnType.GetElementType() : typeof(List<DXEntity>);
+                arr = Array.CreateInstance(elemType, 0);
+                _emptyGroupsArray = arr;
+            }
+            return arr;
+        }
+
+        public static MethodBase TargetMethod() =>
+            AccessTools.Method(typeof(ZX.ZXLevelState), Core.ObfuscatedSymbols.Method_ZXLevelState_GetSelectionGroups, Type.EmptyTypes);
+
+        [HarmonyPrefix]
+        public static bool Prefix(ref object __result, MethodBase __originalMethod)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || !LockstepClock.IsInBehaviourRun)
+                return true;
+
+            Type retType = (__originalMethod as MethodInfo)?.ReturnType;
+            __result = GetEmptyGroupsArray(retType);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Stage B (#19/#34): Resets deterministic fade countdown state whenever Fire returns to pool.
+    /// </summary>
+    [HarmonyPatch]
+    public static class FireOnDisposedFromPoolDeterministicPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tFire = GameBridge.GameAssembly?.GetType("ZX.Entities.Fire");
+            return tFire != null ? AccessTools.DeclaredMethod(tFire, "OnDisposedFromPool", Type.EmptyTypes) : null;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(DXEntity __instance)
+        {
+            FireOnUpdateDeterministicPatch.ClearFadeState(__instance);
+        }
+    }
+
+    /// <summary>
+    /// Stage B (#19/#34 + #57):
+    /// 1) Replaces Fire's Finished fade-out SceneObject.Opacity &lt;= 0f check with a deterministic
+    ///    34-tick logic counter so Fire pool freeing and TrapPetrol.Dispose() occur on the exact same tick.
+    /// 2) Sorts Fire.OnUpdate's DXWorldGrid.GetEntitiesInCircle target list descending by Entity.ID so
+    ///    its reverse for-loop applies FireDamage and CInflamable spread in ascending ID order.
+    /// </summary>
+    [HarmonyPatch]
+    public static class FireOnUpdateDeterministicPatch
+    {
+        private sealed class FadeState
+        {
+            public int RemainingTicks;
+        }
+
+        private static readonly object _fadeSync = new object();
+        private static ConditionalWeakTable<DXEntity, FadeState> _fadeStates = new ConditionalWeakTable<DXEntity, FadeState>();
+        private static bool _metaInit;
+        private static Func<DXEntity, bool> _getFinished;
+        private static Func<DXEntity, bool> _getDisposeAttached;
+        private static Func<DXEntity, DXEntityRef> _getEntityRefAttached;
+
+        public static void ResetFadeStates()
+        {
+            lock (_fadeSync)
+            {
+                _fadeStates = new ConditionalWeakTable<DXEntity, FadeState>();
+            }
+        }
+
+        public static void ClearFadeState(DXEntity fire)
+        {
+            if (fire == null) return;
+            lock (_fadeSync)
+            {
+                _fadeStates.Remove(fire);
+            }
+        }
+
+        private static void EnsureMeta(Type tFire)
+        {
+            if (_metaInit || tFire == null) return;
+            _metaInit = true;
+            try
+            {
+                const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                MethodInfo mFinished = tFire.GetProperty("Finished", F)?.GetGetMethod(true);
+                MethodInfo mDisposeAtt = tFire.GetProperty("DisposeEntityOnFinish", F)?.GetGetMethod(true);
+                MethodInfo mAttached = tFire.GetProperty("EntityRefAttached", F)?.GetGetMethod(true);
+
+                if (mFinished != null)
+                {
+                    var dm = new DynamicMethod("TABCoop_Fire_GetFinished", typeof(bool), new[] { typeof(DXEntity) },
+                        typeof(FireOnUpdateDeterministicPatch).Module, skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, tFire);
+                    il.Emit(OpCodes.Callvirt, mFinished);
+                    il.Emit(OpCodes.Ret);
+                    _getFinished = (Func<DXEntity, bool>)dm.CreateDelegate(typeof(Func<DXEntity, bool>));
+                }
+                if (mDisposeAtt != null)
+                {
+                    var dm = new DynamicMethod("TABCoop_Fire_GetDisposeAttached", typeof(bool), new[] { typeof(DXEntity) },
+                        typeof(FireOnUpdateDeterministicPatch).Module, skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, tFire);
+                    il.Emit(OpCodes.Callvirt, mDisposeAtt);
+                    il.Emit(OpCodes.Ret);
+                    _getDisposeAttached = (Func<DXEntity, bool>)dm.CreateDelegate(typeof(Func<DXEntity, bool>));
+                }
+                if (mAttached != null)
+                {
+                    var dm = new DynamicMethod("TABCoop_Fire_GetAttachedRef", typeof(DXEntityRef), new[] { typeof(DXEntity) },
+                        typeof(FireOnUpdateDeterministicPatch).Module, skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, tFire);
+                    il.Emit(OpCodes.Callvirt, mAttached);
+                    il.Emit(OpCodes.Ret);
+                    _getEntityRefAttached = (Func<DXEntity, DXEntityRef>)dm.CreateDelegate(typeof(Func<DXEntity, DXEntityRef>));
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[LockstepClock] FireOnUpdateDeterministicPatch meta init failed: {ex.Message}");
+            }
+        }
+
+        public static MethodBase TargetMethod()
+        {
+            Type tFire = GameBridge.GameAssembly?.GetType("ZX.Entities.Fire");
+            if (tFire == null) return null;
+            EnsureMeta(tFire);
+            return AccessTools.DeclaredMethod(tFire, "OnUpdate", Type.EmptyTypes);
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXEntity __instance)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || __instance == null)
+                return true;
+            if (!_metaInit) EnsureMeta(__instance.GetType());
+            if (_getFinished == null || _getDisposeAttached == null || _getEntityRefAttached == null)
+                return true;
+
+            if (!_getFinished(__instance))
+                return true;
+
+            DXObject so = __instance.SceneObject;
+            DXEntity attached = _getEntityRefAttached(__instance).Entity;
+            bool disposeAttached = _getDisposeAttached(__instance);
+            DXObject attSo = disposeAttached ? attached?.SceneObject : null;
+
+            int countdown;
+            FadeState state;
+            lock (_fadeSync)
+            {
+                if (!_fadeStates.TryGetValue(__instance, out state))
+                {
+                    state = new FadeState();
+                    _fadeStates.Add(__instance, state);
+                }
+                countdown = state.RemainingTicks;
+            }
+
+            float nextVisualOpacity = LockstepClock.StepDeterministicFireFadeCountdown(
+                ref countdown,
+                so != null ? so.Opacity : 1f,
+                out bool shouldFreeAndDispose);
+
+            lock (_fadeSync)
+            {
+                state.RemainingTicks = countdown;
+            }
+
+            if (so != null)
+            {
+                so.Opacity = nextVisualOpacity;
+                if (so.Saturation > 0f)
+                    so.Saturation = Math.Max(0f, so.Saturation - 0.1f);
+                if (so.Brightness > 0f)
+                    so.Brightness = Math.Max(0f, so.Brightness - 0.09f);
+            }
+            if (attSo != null)
+            {
+                attSo.Opacity = nextVisualOpacity;
+                if (attSo.Saturation > 0f)
+                    attSo.Saturation = Math.Max(0f, attSo.Saturation - 0.1f);
+                if (attSo.Brightness > 0f)
+                    attSo.Brightness = Math.Max(0f, attSo.Brightness - 0.1f);
+            }
+
+            if (shouldFreeAndDispose)
+            {
+                ClearFadeState(__instance);
+                DXEntityPool.Free(__instance);
+                if (disposeAttached && attached != null && !attached.Disposed)
+                    attached.Dispose();
+            }
+            return false;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+            DeterministicSpatialSortTranspilerHelper.InsertSortAfterGetEntitiesInCircle(
+                instructions, descending: true, label: "Fire.OnUpdate");
+    }
+
+    /// <summary>
+    /// Stage B (#57): Sorts ZXCommand target lists returned by GetTargetsInAttackArea
+    /// ascending by Entity.ID so AOE damage (Titan, Thanatos, Soldier, Venom, Spitter)
+    /// applies damage, ignition, and death alerts deterministically.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ZXCommandGetTargetsDeterministicPatch
+    {
+        public static MethodBase TargetMethod() => GameBridge.ResolveZXCommandGetTargetsMethod();
+
+        [HarmonyPostfix]
+        public static void Postfix(object __result)
+        {
+            GameBridge.SortZxEntityIListAscending(__result);
+        }
+    }
+
+    /// <summary>
+    /// Stage B (#57): Sorts ZXExplosion's DXWorldGrid.GetEntitiesInCircle query ascending by Entity.ID.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ZXExplosionDeterministicSortPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tExp = GameBridge.GameAssembly?.GetType("ZX.ZXExplosion");
+            return tExp != null ? AccessTools.DeclaredMethod(tExp, "OnUpdate", Type.EmptyTypes) : null;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+            DeterministicSpatialSortTranspilerHelper.InsertSortAfterGetEntitiesInCircle(
+                instructions, descending: false, label: "ZXExplosion.OnUpdate");
+    }
+
+    /// <summary>
+    /// Stage B (#57): Sorts ShockingTower.OnUpdate's DXWorldGrid.GetEntitiesInCircle query ascending by Entity.ID.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ShockingTowerDeterministicSortPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tTower = GameBridge.GameAssembly?.GetType("ZX.Entities.ShockingTower");
+            return tTower != null ? AccessTools.DeclaredMethod(tTower, "OnUpdate", Type.EmptyTypes) : null;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+            DeterministicSpatialSortTranspilerHelper.InsertSortAfterGetEntitiesInCircle(
+                instructions, descending: false, label: "ShockingTower.OnUpdate");
+    }
+
+    /// <summary>
+    /// Stage B (#56): Sorts Zombie.OnAttacked's neighbor-alert DXWorldGrid.GetEntitiesInCircle query
+    /// ascending by Entity.ID so simultaneous attack alerts propagate in identical order.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ZombieOnAttackedDeterministicSortPatch
+    {
+        public static MethodBase TargetMethod() => GameBridge.ResolveZombieOnAttackedMethod();
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+            DeterministicSpatialSortTranspilerHelper.InsertSortAfterGetEntitiesInCircle(
+                instructions, descending: false, label: "Zombie.OnAttacked");
+    }
+
+    /// <summary>
+    /// Stage B (#54): Keeps DXWorldGrid._EntitiesAtCell lists sorted by Entity.ID whenever
+    /// an entity registers via SetNewCellFor(DXEntity).
+    /// </summary>
+    [HarmonyPatch(typeof(DXWorldGrid), nameof(DXWorldGrid.SetNewCellFor), new[] { typeof(DXEntity) })]
+    public static class DXWorldGridSetNewCellForDeterministicPatch
+    {
+        [HarmonyPostfix]
+        public static void Postfix(DXEntity entity)
+        {
+            if (LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel)
+                GameBridge.SortWorldGridCellsForEntity(entity);
+        }
+    }
+
+    /// <summary>
+    /// Stage C (#53): Orders PickableItem.OnUpdate()'s DXWorldGrid.GetEntitiesInCircle(Position, 0.6f, 32u)
+    /// candidates by (distSq asc, Entity.ID asc) so equidistant pickups pick a unique deterministic initiator.
+    /// </summary>
+    [HarmonyPatch]
+    public static class PickableItemOnUpdateDeterministicSortPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tPick = GameBridge.TypePickableItem ?? GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_PickableItem);
+            return tPick != null ? AccessTools.DeclaredMethod(tPick, "OnUpdate", Type.EmptyTypes) : null;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+            DeterministicSpatialSortTranspilerHelper.InsertSortPickableAfterGetEntitiesInCircle(
+                instructions, label: "PickableItem.OnUpdate");
+    }
+}

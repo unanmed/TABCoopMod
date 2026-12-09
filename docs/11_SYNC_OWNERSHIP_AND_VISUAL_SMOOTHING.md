@@ -1,18 +1,22 @@
 # 11 — 控制权差分对齐与单位移动视觉平滑优化分析
 
-> **整理日期**: 2026-11-15（**2026-11-16 已完成代码落地与自动化联调回归**）  
-> **定位**: 本文档归档关于“按最后操控者差分切换异步位置对齐方向”、“移动指令本机先行计算的边界与替代方案”以及“单位移动视觉帧率低/非连续感底层根因与渲染插值层修复方案”的技术讨论结论，以及对应的工程实现与实测结果。
+> **整理日期**: 2026-11-15（2026-11-16 已完成代码落地与自动化联调回归）  
+> **时效状态（截至 `v0.3.0+`）**: **阶段性设计归档（第 1 节已演进取代，第 3 节已深化）** ——  
+> - **第 1 节（控制权反向对齐）**：早期 `_unitOwnership` 反向拉回已在 **`v0.2.26`** 停用，改由权威控制端每 15 tick 广播 **`FactionUnitPosSync (0x38)`**（结合 16 帧同拍历史与安全寻点防穿墙）及客机直报 **`ClientZombieKill (0x39)`**；执政官模式保留粘性单位归属追踪并渲染玩家脚底光环。  
+> - **第 2 节（禁止逻辑层 0ms 抢跑）**：结论长期有效（仍严禁抢跑，保留 0ms 地面光圈与语音）。  
+> - **第 3 节（全场景渲染插值平滑）**：已于 `v0.2.7`（[`docs/19`](19_DETERMINISTIC_RNG_AND_FORK_JOIN_MULTICORE_PLAN.md)）升级为无锁双缓冲快照彻底消除 `DXPhysicWorld.Sync` 争用，并于 `v0.2.27` 为单位阵营圈接入 `UnitRingUpdateMode.Option1` 满 FPS 同帧插值同步。  
+> - *代码索引说明*：下文中 `CoopSessionManager.cs` / `LockstepClock.cs` / `GameBridge.cs` 对应后续拆分后的 [`CoopSessionManager.04/06`](../src/TABCoopMod/Sync/CoopSessionManager.06_AsyncAlignDrain.cs)、[`LockstepClock.02_SandboxAndVisualPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs) 与 [`GameBridge.02/03`](../src/TABCoopMod/Core/GameBridge.03_CommandsAndAsyncPatching.cs)。
 
 ---
 
 ## 1. 按最后指令人（`PlayerId`）差分对齐单位位置（✅ 已实装）
 
 ### 1.1 现状与痛点
-- 在当前 `async_align` 模式下（见 [`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs) 与 [`GameBridge.cs`](../src/TABCoopMod/Core/GameBridge.cs)），位置修正是固定的单向 **Host → Client**：主机定期下发偏差桶内实体的 `(Id, X, Y, Life)`，客机对超过阈值（移动中玩家单位 `1.80f` 格、静止玩家单位 `0.50f` 格）的单位做阻尼拉回与 `600ms` 视觉平滑衰减。
+- 在当前 `async_align` 模式下（见 [`CoopSessionManager.06_AsyncAlignDrain.cs`](../src/TABCoopMod/Sync/CoopSessionManager.06_AsyncAlignDrain.cs) 与 [`GameBridge.03_CommandsAndAsyncPatching.cs`](../src/TABCoopMod/Core/GameBridge.03_CommandsAndAsyncPatching.cs)），位置修正是固定的单向 **Host → Client**：主机定期下发偏差桶内实体的 `(Id, X, Y, Life)`，客机对超过阈值（移动中玩家单位 `1.80f` 格、静止玩家单位 `0.50f` 格）的单位做阻尼拉回与 `600ms` 视觉平滑衰减。
 - 在执政官模式（共享阵营、独立操作）下，如果客机正在高频微操一队游侠，而两端因物理微小差异发生漂移时，主机向客机拉回会让客机操作者感受到非预期的单位位移或手感被扯回。
 
 ### 1.2 可行性与改造方案（难度：中等偏小，约 150~250 行）
-在 [`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs) 的 `FlushDueTurnCommands` 中，所有端都在同一 `TargetSimTick` 按完全一致的顺序执行 `NetCommand`，且每条指令天然携带 `cmd.PlayerId` 与 `cmd.ExecutorEntityIds`。因此可以基于以下三步实现**按操控者差分对齐**：
+在 [`CoopSessionManager.04_TurnLoopAndFastSync.cs`](../src/TABCoopMod/Sync/CoopSessionManager.04_TurnLoopAndFastSync.cs) 的 `FlushDueTurnCommands` 中，所有端都在同一 `TargetSimTick` 按完全一致的顺序执行 `NetCommand`，且每条指令天然携带 `cmd.PlayerId` 与 `cmd.ExecutorEntityIds`。因此可以基于以下三步实现**按操控者差分对齐**：
 
 1. **维护确定性控制权表**：
    - 在 `FlushDueTurnCommands` 执行单位移动/攻击等指令时，两端同步更新 `Dictionary<ulong, (byte PlayerId, int LastOrderTick)>`（仅追踪 `IsPlayerEntity` 的可移动单位）。
@@ -36,7 +40,7 @@
 ## 2. 单位移动“本机先行计算”的可行性与替代方案
 
 ### 2.1 现有框架的延迟来源
-- 当前 [`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs) 已实装单 tick 异步流水线与 `RenderVisualInterpolationPatch` 帧间插值，[`CommandInterceptorPatch.cs`](../src/TABCoopMod/Patches/CommandInterceptorPatch.cs) 已实装 0ms 本地地面指示器与 0ms 单位语音即时确认。
+- 当前 [`LockstepClock.02_SandboxAndVisualPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs) 已实装单 tick 异步流水线与 `RenderVisualInterpolationPatch` 帧间插值，[`CommandInterceptorPatch.cs`](../src/TABCoopMod/Patches/CommandInterceptorPatch.cs) 已实装 0ms 本地地面指示器与 0ms 单位语音即时确认。
 - 玩家感知到的“操作略滞后”，本质是确定性锁步的 `InputDelayTicks`（`1~4 ticks`，即 `33~133ms`）排期等待，而非渲染帧率本身。
 
 ### 2.2 为什么严禁在逻辑/物理层做 0ms 抢跑移动？
@@ -58,14 +62,14 @@
 
 > **与文档 08 目标 5 的协同说明**：[`docs/08_RTS_SYNC_COMPARISON_AND_FUTURE_OPTIMIZATIONS.md`](08_RTS_SYNC_COMPARISON_AND_FUTURE_OPTIMIZATIONS.md) 梯度二的目标 5（`UpdatePhysics_Exit` 中 `1/256` 格物理坐标/速度量化截断）已同步实装。在实现上，`LockstepClock.QuantizePhysicsBodiesPostStep()` 先于 `OnPhysicsStepCompleted()` 运行：对移动中的刚体保留 `LastPositionComputed` / `LastPosition` 并仅将当前帧端点 `PositionComputed` 对齐到 `1/256` 格点（约 `0.25px` 精度），因此全场景插值 `lerp(LastPositionComputed, PositionComputed, alpha)` 仍保持连续，不会引入额外阶梯感；且软对齐/反向对齐写回坐标同样经 `LockstepClock.QuantizeCoord` 对齐网格。
 
-经过对 `DXVision.dll`（`DXGame` / `DXEntity` / `DXPhysicWorld` / `DXPhysicBody`）、`TheyAreBillions.exe`（`CSprite` / `CSelectable`）与 [`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs) 的对照排查，单位移动呈现“阶梯感/非连续”的根因来自以下 **4 个具体机制**：
+经过对 `DXVision.dll`（`DXGame` / `DXEntity` / `DXPhysicWorld` / `DXPhysicBody`）、`TheyAreBillions.exe`（`CSprite` / `CSelectable`）与 [`LockstepClock.02_SandboxAndVisualPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs) 的对照排查，单位移动呈现“阶梯感/非连续”的根因来自以下 **4 个具体机制**：
 
 ### 3.1 底层物理本身为 12Hz，与 30Hz 逻辑帧呈 `2 / 3` 帧交替拍频
 - 引擎中 30Hz 的逻辑帧（`33.33ms`）只施加移动推力，单位实际坐标由 `DXPhysicWorld.UpdateDefaultTime()` 以 **12Hz（每 `83.33ms`）** 步进 Chipmunk2D 计算并写回 `DXPhysicBody.PositionComputed`。
 - 由于 `83.33ms / 33.33ms = 2.5`，确定性单线程步进时物理更新会以 **2 个逻辑 Tick（`66.7ms`）与 3 个逻辑 Tick（`100.0ms`）交替触发**，真实坐标每秒仅更新 12 次，高度依赖渲染插值补帧的稳定性。
 
 ### 3.2 `RenderVisualInterpolationPatch` 插值系数 `alpha` 的时序错位与平台期停顿
-在 [`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs) 的 `StartFrame_CaptureMainThread()` 中：
+在 `LockstepClock` 的 `StartFrame_CaptureMainThread()` 中：
 ```csharp
 FlushPendingAsyncTick(DXGame.Current);          // 先结束异步逻辑+物理 -> 触发 OnPhysicsStepCompleted() 归零并计算 overshoot
 RenderVisualInterpolationPatch.UpdateFrameAlpha(); // 后把刚刚流逝的上一帧 dtMs 加到新物理步上
@@ -81,11 +85,11 @@ RenderVisualInterpolationPatch.UpdateFrameAlpha(); // 后把刚刚流逝的上�
 
 ### 3.4 `GameTimeIsolationPatch` 将单位行走动画切帧锁定在 `<= 30Hz`
 - 原版单机通过后台线程 `_TaskGameTime` 每 2ms 刷新 `DXGame.Current.GameTimeInt`，使 `CSprite` 的行走动画进度 `GameTimeInt - TimeAnimationStart` 随高刷渲染连续推进。
-- 为保证确定性，[`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs) 中的 `GameTimeIsolationPatch` 锁定了 `GameTime` 仅在逻辑 Tick 步进时跳变 `+33.33ms`，导致渲染期读取的动画时间也呈 30Hz 阶梯跳变。
+- 为保证确定性，[`LockstepClock.02_SandboxAndVisualPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs) 中的 `GameTimeIsolationPatch` 锁定了 `GameTime` 仅在逻辑 Tick 步进时跳变 `+33.33ms`，导致渲染期读取的动画时间也呈 30Hz 阶梯跳变。
 
 ### 3.5 纯渲染插值层修复方案（不动同步协议与确定性物理）（✅ 已实装）
 1. **扩大位置插值覆盖面至完整场景更新期**：
-   - 因 `DXEntity.UpdateSceneObjectParallel` 含 `catch when (!DXGame.IsDebuggerAttached)` 过滤异常块无法直接 Harmony IL 重写，改由 [`SetCameraVisualPassPatch`](../src/TABCoopMod/Determinism/LockstepClock.cs)（`DXGame.SetCamera`）与 [`UpdateVisibleCellsVisualPassPatch`](../src/TABCoopMod/Determinism/LockstepClock.cs)（`DXWorldGrid.UpdateVisibleCells` Postfix）在 `DXHelper_Task.For` 场景更新前于主线程将活跃动态实体 `_Position` 批量投影为平滑插值坐标，并令 `DXPhysicBody.InterpolatedPosition` 在场景更新窗口内返回已投影坐标（避免多线程回写 `DXWorldGrid.SetNewCellFor`），随后在 `UpdateGameLogic_Prefix` / `SetCamera` Finalizer 中统一还原，使 `CSprite`、`CSelectable`、脚底阴影 `CShadow` 与 `UpdateSceneObject` Z 轴深度同步平滑。
+   - 因 `DXEntity.UpdateSceneObjectParallel` 含 `catch when (!DXGame.IsDebuggerAttached)` 过滤异常块无法直接 Harmony IL 重写，改由 `SetCameraVisualPassPatch`（`DXGame.SetCamera`）与 `UpdateVisibleCellsVisualPassPatch`（`DXWorldGrid.UpdateVisibleCells` Postfix，位于 [`LockstepClock.02_SandboxAndVisualPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs)）在 `DXHelper_Task.For` 场景更新前于主线程将活跃动态实体 `_Position` 批量投影为平滑插值坐标，并令 `DXPhysicBody.InterpolatedPosition` 在场景更新窗口内返回已投影坐标（避免多线程回写 `DXWorldGrid.SetNewCellFor`），随后在 `UpdateGameLogic_Prefix` / `SetCamera` Finalizer 中统一还原，使 `CSprite`、`CSelectable`、脚底阴影 `CShadow` 与 `UpdateSceneObject` Z 轴深度同步平滑。
 2. **修正 `UpdateFrameAlpha` 与 `OnPhysicsStepCompleted` 时序并固定 `83.33ms` 时钟基准**：
    - 在 `StartFrame_CaptureMainThread()` 改为先执行 `RenderVisualInterpolationPatch.UpdateFrameAlpha()` 累加本帧 `dtMs * GameSpeed`，再执行 `FlushPendingAsyncTick()` 触发 `OnPhysicsStepCompleted()` 从累加器扣除固定 `MsPerPhysicsTick`（`83.3333ms`）保留精确 `overshoot` 余数，消除首帧跳变与 2/3-tick 交替拍频造成的 `alpha = 1.0` 平台期停顿。
 3. **渲染期临时提供带插值余数的视觉 `GameTimeInt`**：
@@ -96,8 +100,8 @@ RenderVisualInterpolationPatch.UpdateFrameAlpha(); // 后把刚刚流逝的上�
 ## 4. 实现落地与实测验证记录（2026-11-16）
 
 - **代码落点**：
-  - [`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs)：确定性控制权表 `_unitOwnership`（`OwnershipLeaseTicks=300` / `OwnershipIdleGraceTicks=90`）、客机自控保护（`SelfOwnedHostOverrideThreshold=3.5f`）、随 `StateChecksumReport` 捎带 `CollectClientOwnedActiveUnits`（复用 `dynamicPositions` 同 epoch 采样与主机 `_tickPosCache[rev.Tick]` 同 tick 对比，消除跨端 tick 相位差）及主机 `_incomingReverseAlignQueue`（`0.25f` 死区、`0.65f` 阻尼、`180` tick 冷却、`QuantizeCoord` 与 `RecordVisualSnapOffset`）。
-  - [`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs) & [`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs)：全场景插值投影/还原、`StartFrame` 时序调整、固定 `83.33ms` 基准、视觉 `GameTime` 余数，以及退出返回主菜单期间 `EnterVisualSceneUpdate` 场景类型/加载守卫与 `Monitor.TryEnter(DXPhysicWorld.Sync)` 并发清理保护（并已撤除造成回扯的 `TriggerMoveAnticipation` 位移预演）。
+  - `CoopSessionManager`（现已拆分为 [`CoopSessionManager.05/06`](../src/TABCoopMod/Sync/CoopSessionManager.06_AsyncAlignDrain.cs)）：确定性控制权表 `_unitOwnership`（`OwnershipLeaseTicks=300` / `OwnershipIdleGraceTicks=90`）、客机自控保护（`SelfOwnedHostOverrideThreshold=3.5f`）、随 `StateChecksumReport` 捎带 `CollectClientOwnedActiveUnits`（复用 `dynamicPositions` 同 epoch 采样与主机 `_tickPosCache[rev.Tick]` 同 tick 对比，消除跨端 tick 相位差）及主机 `_incomingReverseAlignQueue`（`0.25f` 死区、`0.65f` 阻尼、`180` tick 冷却、`QuantizeCoord` 与 `RecordVisualSnapOffset`）。
+  - [`LockstepClock.02_SandboxAndVisualPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs) & [`CoopSessionManager.03_SnapshotsAndLevelLifecycle.cs`](../src/TABCoopMod/Sync/CoopSessionManager.03_SnapshotsAndLevelLifecycle.cs)：全场景插值投影/还原、`StartFrame` 时序调整、固定 `83.33ms` 基准、视觉 `GameTime` 余数，以及退出返回主菜单期间 `EnterVisualSceneUpdate` 场景类型/加载守卫与并发清理保护（并已撤除造成回扯的 `TriggerMoveAnticipation` 位移预演）。
 - **实测结果**：
   - **注入与健康度**：Release `0 警告 0 错误`；`GameBridge 0 missing`，Harmony **`Classes OK=61, failed-tolerant=0`**。
   - **`1_Backup.zxsav` 120 tick 双进程回放**：`[compare] PASS: 120 ticks identical`，`common=2125, moved(>0.01)=0, maxDx=0, maxDy=0`（视觉时间余数与插值投影对确定性零污染）。

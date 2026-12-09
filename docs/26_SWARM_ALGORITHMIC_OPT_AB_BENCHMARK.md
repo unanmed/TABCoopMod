@@ -1,8 +1,10 @@
 # 26 — 后期极限尸潮可开关算法替换模块设计与对比实测报告
 
+> **时效与落地状态（截至 `v0.3.0+`）**: 本报告设计的 6 项算法优化模块（`M1 ~ M6`）已于 **`v0.3.0` 正式落地实装**（其中 `M1/M2/M3/M5/M6` 默认启用、`M4-Precomp` 因实测净负收益默认关闭并保留环境变量开关）；后续重构中 `LockstepClock.cs` 与 `CoopSessionManager.cs` 已拆分为 partial 分片，下文源码链接已同步指向对应分片。
+>
 > **关联代码与脚本**：
-> - 核心模块实现：[`SwarmAlgorithmicOptManager.cs`](../src/TABCoopMod/Determinism/SwarmAlgorithmicOptManager.cs)、[`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs)、[`ZombieSimulationLodManager.cs`](../src/TABCoopMod/Determinism/ZombieSimulationLodManager.cs)、[`FogAndWatcherSyncPatch.cs`](../src/TABCoopMod/Determinism/FogAndWatcherSyncPatch.cs)、[`DeterministicTaskPatch.cs`](../src/TABCoopMod/Determinism/DeterministicTaskPatch.cs)
-> - 开关与联机会话同步：[`TestHarnessConfig.cs`](../src/TABCoopMod/Testing/TestHarnessConfig.cs)、[`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs)、[`ControlServer.cs`](../src/TABCoopMod/Testing/ControlServer.cs)
+> - 核心模块实现：[`SwarmAlgorithmicOptManager.cs`](../src/TABCoopMod/Determinism/SwarmAlgorithmicOptManager.cs)、[`LockstepClock.01_CoreAndWorker.cs`](../src/TABCoopMod/Determinism/LockstepClock.01_CoreAndWorker.cs)、[`LockstepClock.05_SpatialGridsAndActiveList.cs`](../src/TABCoopMod/Determinism/LockstepClock.05_SpatialGridsAndActiveList.cs)、[`ZombieSimulationLodManager.cs`](../src/TABCoopMod/Determinism/ZombieSimulationLodManager.cs)、[`FogAndWatcherSyncPatch.cs`](../src/TABCoopMod/Determinism/FogAndWatcherSyncPatch.cs)、[`DeterministicTaskPatch.cs`](../src/TABCoopMod/Determinism/DeterministicTaskPatch.cs)
+> - 开关与联机会话同步：[`TestHarnessConfig.cs`](../src/TABCoopMod/Testing/TestHarnessConfig.cs)、[`CoopSessionManager.04_TurnLoopAndFastSync.cs`](../src/TABCoopMod/Sync/CoopSessionManager.04_TurnLoopAndFastSync.cs)、[`CoopSessionManager.05_PacketRouterAndChecksum.cs`](../src/TABCoopMod/Sync/CoopSessionManager.05_PacketRouterAndChecksum.cs)、[`ControlServer.cs`](../src/TABCoopMod/Testing/ControlServer.cs)
 > - 自动化对比压测脚本与原始结果：[`run_swarm_opt_ab_bench.ps1`](../scripts/run_swarm_opt_ab_bench.ps1)、[`swarm_opt_ab_6666_combat.json`](../reports/swarm_opt_ab_6666_combat.json)、[`swarm_opt_ab_mf3p_extreme.json`](../reports/swarm_opt_ab_mf3p_extreme.json)、[`swarm_opt_default_6666.json`](../reports/swarm_opt_default_6666.json)、[`swarm_opt_default_mf3p.json`](../reports/swarm_opt_default_mf3p.json)
 
 ---

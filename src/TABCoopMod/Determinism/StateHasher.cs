@@ -294,9 +294,12 @@ namespace TABCoopMod.Determinism
                 string typeName = entityType.Name;
                 if (entityType == typeof(DXEntity)
                     || string.Equals(typeName, "Raven", StringComparison.Ordinal)
+                    || string.Equals(typeName, "Rat", StringComparison.Ordinal)
                     || GameBridge.IsColonistType(entityType))
                     flags = FlagIgnore;
-                else if (IsProjectileName(typeName))
+                else if (IsProjectileName(typeName)
+                    || string.Equals(typeName, "ZXExplosion", StringComparison.Ordinal)
+                    || string.Equals(typeName, "Fire", StringComparison.Ordinal))
                     flags = FlagProjectile;
                 else if (GameBridge.IsZombieType(entityType))
                     flags = FlagZombie;
@@ -426,6 +429,7 @@ namespace TABCoopMod.Determinism
             }
 
             long reservationChecksum;
+            long fullSupplyAndReservationChecksum;
             try
             {
                 digest.SimTick = simTick;
@@ -453,7 +457,8 @@ namespace TABCoopMod.Determinism
                 Mix(digest.Iron);
                 Mix(digest.Oil);
 
-                reservationChecksum = MixReservations(ls);
+                reservationChecksum = MixLedgerReservationsOnly(ls);
+                fullSupplyAndReservationChecksum = MixReservations(ls);
             }
             finally
             {
@@ -463,11 +468,12 @@ namespace TABCoopMod.Determinism
             ulong mfEconHash = 0UL;
             if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive)
             {
-                mfEconHash = TABCoopMod.Sync.FactionContextManager.ComputeEconomyHash(includeStock: true);
-                ulong mfResvHash = TABCoopMod.Sync.FactionContextManager.ComputeEconomyHash(includeStock: false);
-                // Fold all factions' supply/reservations/tech into ReservationChecksum while keeping raw
-                // resource stocks in digest.Gold..Oil + mfEconHash so small auto-repair stock ticks never
-                // masquerade as structural reservation divergence.
+                mfEconHash = TABCoopMod.Sync.FactionContextManager.ComputeEconomyHash(includeStock: true, includeDerivedSupplyNeed: true);
+                ulong mfResvHash = TABCoopMod.Sync.FactionContextManager.ComputeEconomyHash(includeStock: false, includeDerivedSupplyNeed: false);
+                // Fold only ledger reservations/tech (excluding live-entity-derived Food/Workers/Energy
+                // Supply & Needed, which already track NonZombieEntityCount under nonZombieTol = 16) into
+                // ReservationChecksum so a 1-unit combat death timing delta never falsely triggers a 12s
+                // L2:asyncEconFallback full snapshot reload.
                 reservationChecksum ^= unchecked((long)mfResvHash);
             }
             else
@@ -514,6 +520,7 @@ namespace TABCoopMod.Determinism
             Mix(acc.ProjectileChecksum);
             Mix(acc.ProductionChecksum);
             Mix(reservationChecksum);
+            Mix(fullSupplyAndReservationChecksum);
             Mix(unchecked((long)digest.CommandCenterStateHash));
             if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive)
             {
@@ -524,6 +531,11 @@ namespace TABCoopMod.Determinism
             if (TABCoopMod.Sync.CoopTechManager.IsFeatureEnabled)
             {
                 Mix(unchecked((long)TABCoopMod.Sync.CoopTechManager.ComputeHash()));
+            }
+            if (GameBridge.IsInCampaignLevel() && GameBridge.GetCampaignEmpirePointsInfo(out _, out int empirePointsUsed, out _))
+            {
+                Mix(empirePointsUsed);
+                Mix(GameBridge.IsCampaignSwarmDeploymentMode() ? 1L : 0L);
             }
             digest.HardHash = hash;
 
@@ -618,6 +630,40 @@ namespace TABCoopMod.Determinism
                 prodQueuesOut.Add(new ProdQueueSample { EntityId = entity.ID, CommandIds = captured });
             }
             return count;
+        }
+
+        private static PropertyInfo[] _ledgerOnlyReservationProps;
+
+        private static long MixLedgerReservationsOnly(object ls)
+        {
+            Type stateType = GameBridge.LevelStateType;
+            if (stateType == null || ls == null) return 0;
+
+            if (_ledgerOnlyReservationProps == null || _reservationStateType != stateType)
+            {
+                var list = new List<PropertyInfo>();
+                foreach (var p in stateType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (p.PropertyType != typeof(int)) continue;
+                    string n = p.Name;
+                    if (n.IndexOf("Reserv", StringComparison.OrdinalIgnoreCase) >= 0)
+                        list.Add(p);
+                }
+                list.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+                _ledgerOnlyReservationProps = list.ToArray();
+            }
+
+            long sum = 0;
+            for (int i = 0; i < _ledgerOnlyReservationProps.Length; i++)
+            {
+                try
+                {
+                    int v = Convert.ToInt32(_ledgerOnlyReservationProps[i].GetValue(ls));
+                    sum += ((long)(i + 1) * 1000003L) ^ v;
+                }
+                catch { }
+            }
+            return sum;
         }
 
         private static long MixReservations(object ls)

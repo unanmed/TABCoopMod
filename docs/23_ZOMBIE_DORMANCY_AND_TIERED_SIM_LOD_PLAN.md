@@ -2,6 +2,7 @@
 
 **版本日期**：2026-11-30  
 **适用基线**：`TABCoopMod v0.2.17+`（目标游戏：`They Are Billions v1.0.14.29`, `.NET Framework 4.6 x64`）  
+**时效与落地状态（截至 `v0.3.0+`）**：Stage 5A~5C 已全面落地并在 [`docs/26`](26_SWARM_ALGORITHMIC_OPT_AB_BENCHMARK.md)（`v0.3.0` `M1~M6` 算法替换）及 [`docs/27`](27_MODLOADER_COMPAT_SUBMOD_AUDITOR_AND_NATIVE_GARRISON.md)（`TABModLoader` 双运行时兼容）中持续加固。后续源码重构已将 `LockstepClock.cs` 与 `CoopSessionManager.cs` 拆分为 partial 分片，下文源码链接已重定向。  
 **前置参考**：
 - [`docs/19_DETERMINISTIC_RNG_AND_FORK_JOIN_MULTICORE_PLAN.md`](19_DETERMINISTIC_RNG_AND_FORK_JOIN_MULTICORE_PLAN.md)
 - [`docs/20_EXTREME_SWARM_SIMPLIFICATION_AND_TASK_SPLITTING_PLAN.md`](20_EXTREME_SWARM_SIMPLIFICATION_AND_TASK_SPLITTING_PLAN.md)
@@ -196,7 +197,7 @@ flowchart TD
 
 ### 4.3 基于“真实活跃运动刚体数”驱动 `AdaptivePhysicsStepPatch` 默认启用
 
-审视现有 [`LockstepClock.cs:7101`](../src/TABCoopMod/Determinism/LockstepClock.cs#L7101) 的 `AdaptivePhysicsStepPatch`：
+审视现有 [`LockstepClock.04_LifecycleAndRngPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.04_LifecycleAndRngPatches.cs#L1519) 的 `AdaptivePhysicsStepPatch`（重构前为 `LockstepClock.cs:7101`）：
 - **现状局限**：当前默认关闭（需 `TABCOOP_ADAPTIVE_PHYS_ITER=1`），且判定指标 `SyncedDynamicBodyCount` 统计的是全场**非静态刚体总数**——在 `servivalm2` 这类开局就有 `21,020` 只静止野怪的 `512×512` 大图上，即使场上没有尸潮移动也会误触降迭代。
 - **精准升级**：
   1. 在 `TryRunMergedPhysicsReadbackAndQuantize` 结尾同步记录本物理步真正发生位移/唤醒的确定性活跃刚体数 **`SyncedAwakeMovingBodyCount`**（主客机在 `1/1024` 量化下一致度极高；为确保 100% 跨端严格同拍切换，改为由主机通过现有每 60 拍或回合头轻量 1-bit/2-bit 状态位权威同步当前目标 `cpSpace->iterations` 档位 `10 / 7 / 5`，彻底消除哪怕 1 个刚体临界差异引发的不同拍切档风险！）；
@@ -262,7 +263,7 @@ flowchart TD
   1. **无锁 Copy-on-Write 类型分级表（`_zombieKindMap`）与单遍零装箱检查委托（`TABCoop_InspectZombieLod`）**：在 `UpdateEntityInDeterministicLoop` 中一次性完成 `Zone 2D` 静止休眠与 `Zone 1 / Zone 2M` 降频判定，并通过 `_activeSequentialZombie` / `_activeSequentialSkipStep` 在同拍内直接复用至 `CMovable.OnUpdate` 与 `ZXBehaviour.Run`，消除重复组件查询与锁开销。
   2. **`CMovableMarchLodTranspiler`**：零包装开销 IL 替换 `CMovable.#=z5GPRaBw=()` 中航点弹出与角度平滑之后的 `DXComponent.IsIAFrameModule(4)` 调用为 `CheckMovableCompFrameGate`，将远场长途行军中的 `AngleToLookAt`、精灵步态重算及视线拉直频率与 `ZXBehaviour` 相位同余对齐（`Zone 1` `%6` / `Zone 2M` `&7`，距终点 `<=2` 格自动恢复原速）。
   3. **`physFor1` 休眠短路与原生直通**：在 `_curTickDormantCount >= 256` 时通过 `NativePhysicsDirectAccessor.IsBodyAtRestZeroVelAndForce` 裸指针跳过静止休眠僵尸的 `StartUpdatePhysics()`；在终极尸潮全员冲锋（`_curTickDormantCount < 256`）时零开销直通原版内联循环。
-  4. **协议位权威同步**：在 [`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs) 新增 `SessionStartProtoFlag_ZombieDormancy / BehaviourLod / Phys1Bypass`，确保主客机 `SessionStart` 100% 对齐全部 Stage 5 开关，且 `AdaptivePhysicsStepPatch` 改为基于 `SyncedDynamicBodyCount - LastTickDormantZombieCount`（真实活跃刚体数）触发 `10 -> 7 -> 6` 迭代切换。
+  4. **协议位权威同步**：在 [`CoopSessionManager.04_TurnLoopAndFastSync.cs`](../src/TABCoopMod/Sync/CoopSessionManager.04_TurnLoopAndFastSync.cs) / [`05_PacketRouterAndChecksum.cs`](../src/TABCoopMod/Sync/CoopSessionManager.05_PacketRouterAndChecksum.cs) 新增 `SessionStartProtoFlag_ZombieDormancy / BehaviourLod / Phys1Bypass`，确保主客机 `SessionStart` 100% 对齐全部 Stage 5 开关，且 `AdaptivePhysicsStepPatch` 改为基于 `SyncedDynamicBodyCount - LastTickDormantZombieCount`（真实活跃刚体数）触发 `10 -> 7 -> 6` 迭代切换。
 
 ### 6.2 实机性能前后对比总表（Release `Classes OK=167, failed-tolerant=0`）
 

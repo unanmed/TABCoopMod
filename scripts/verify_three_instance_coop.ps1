@@ -1,7 +1,7 @@
 param(
     [string]$GameDir = "",
     [string]$SaveName = "bench_900_mf3p_sep",
-    [string]$BackupDir = "D:\TAB_Saves_Backup\session_20261203",
+    [string]$BackupDir = "",
     [int]$BootTimeoutSec = 55,
     [int]$LoadTimeoutSec = 135
 )
@@ -128,6 +128,11 @@ function Start-TabPeer {
 }
 
 # Pre-flight: backup target save outside Saves\ (Iron Rule #9)
+$autoTempBackup = $false
+if ([string]::IsNullOrWhiteSpace($BackupDir)) {
+    $BackupDir = Join-Path "D:\TAB_Saves_Backup" "_tmp_verify_three_instance"
+    $autoTempBackup = $true
+}
 New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
 $savFile = Join-Path $savesDir "$SaveName.zxsav"
 $chkFile = Join-Path $savesDir "$SaveName.zxcheck"
@@ -512,6 +517,9 @@ finally {
         Copy-Item -Path $bakSav -Destination $savFile -Force
         if (Test-Path $bakChk) { Copy-Item -Path $bakChk -Destination $chkFile -Force }
         Write-Host "[Restore] Restored $SaveName from $BackupDir"
+    }
+    if ($autoTempBackup -and (Test-Path $BackupDir)) {
+        Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     foreach ($tag in @("mf3p_p1", "mf3p_p2", "mf3p_p2_rejoin", "mf3p_p3")) {

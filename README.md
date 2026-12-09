@@ -13,9 +13,9 @@
 - **菜单同步暂停**：联机中按 ESC 或点击菜单按钮会先同步暂停，再打开游戏菜单，避免客机单方面冻结。
 - **性能 HUD**：局内左上角显示 MSPT / TPS / 主机延迟，并提示算力 / 网络 / 队友慢瓶颈。
 - **逐客机链路**：大厅显示每位客机到房主的链路类型与推算实际延迟。
-- **本地快速路径**：本地回环 / 私网 LAN 且未开启网络波动模拟时，输入延迟固定为 1 tick；公网 frp / 公网 LAN 仍按真实 RTT 自适应。
-- 当前版本基于上游 `v0.3.0`，新增 **TABModLoader 双运行时兼容与子模组静态同步审计**、**原生同步一键上塔/下塔（`F` / `V`）**、**自适应末日尸潮算法优化**、**多阵营友军告警隔离**、**多路径虚拟局域网故障转移**与**无状态 32 位 A* 寻路器**；并保留基地传送不同步修复、ID 碰撞拦截、确定性加固、`ZombieMidpointCanceller`、物理量化同步、性能 HUD、大厅换座/断线保留基地与重连等。
-- `scripts/package_release.ps1` 可构建并输出 zip。
+- **本地快速路径**：本地回环 / 私网 LAN 且未开启网络波动模拟时，输入延迟固定为 1 tick；公网 frp / 公网 LAN 仍按真实 RTT 自适应，并支持 Steam P2P + `DirectFastPath` + `LanTcp` 多路包序号去重（`MultipathCmdSequencer`）。
+- 当前版本基于上游 `v0.3.3`，新增 **6 人同阵营共控与多基地团队（最多 6 人）**、**战役大地图同步与虫群/英雄关跳过**、**自定义地图锁步同步**、**`TABModLoader` 双运行时兼容与子模组静态同步审计**、**原生同步一键上塔/下塔（`F` / `V`）**、**自适应末日尸潮算法优化（M1~M6 / 并行 LOD / 休眠碰撞剥离）**、**多阵营友军告警隔离**、**多路径虚拟局域网故障转移与可配置 FRP UDP 中继**、**无状态 32 位 A* 寻路器** 与 `tests/TABCoopMod.Tests` 离线单测；并保留基地传送不同步修复、ID 碰撞拦截、确定性加固、`ZombieMidpointCanceller`、物理量化同步、性能 HUD、大厅换座/断线保留基地与重连等。
+- 使用 `pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/package_release.ps1` 构建并输出纯解压 zip 发行包。
 
 > **版本说明**
 >
@@ -72,16 +72,16 @@
 ## 联机大厅与游戏内特性
 
 - **主菜单直接开房**：主菜单新增【多人合作模式】入口（快捷键 `K`），支持 Steam 好友邀请直接入房，也支持**局域网 TCP 房间**（房主监听端口，客机输入 `IP/域名:端口`）与 `127.0.0.1:27099` 本地双开测试。
-- **自动直连加速 + Steam 保底**：进入大厅后自动尝试局域网/虚拟组网/IPv6/UPnP/STUN UDP 直连以降低操作延迟，大厅顶部实时显示当前链路与延迟；网络受限时自动无缝回落到 Steam P2P 通道。
-- **版本校验与准备门控**：联机双方 Mod 版本不一致时自动弹出告警提示；所有客机点击准备后房主即可使用原版【新建生存游戏 / 读取存档 / 自定义地图】界面开局，也支持全队重返大厅。
+- **自动直连加速 + Steam 保底**：进入大厅后自动尝试局域网/虚拟组网/IPv6/UPnP/STUN UDP 直连与 `LanTcp` 辅助加速以降低操作延迟，大厅顶部实时显示逐客机链路与延迟；网络受限时自动无缝回落到 Steam P2P 通道。
+- **版本校验、换位与准备门控**：联机双方 Mod 版本不一致时自动弹出告警提示；大厅支持**房间换位**（切换玩家槽位/颜色）并展示当前生效子模组同步审计状态；所有客机点击准备后房主即可使用原版【新建生存游戏 / 读取存档 / 自定义地图】界面开局，也支持全队重返大厅。
 - **战局协同体验**：
   - 小地图实时显示队友的彩色视野框；
   - **`Alt + 左键`** 可在地面与小地图同步发送战术信号标记（Ping）；
-  - 跟随玩家在游戏设置中自定义的**原版暂停快捷键**（`Standard` / `WASD` / `Custom`）或点击右上角按钮同步暂停（暂停期间可下达指令，恢复时显示 3 秒顶居中倒计时）；
-  - 建造时提供本地幽灵占位框与资源预扣提示，单位下令提供即时语音反馈；
+  - 跟随玩家在游戏设置中自定义的**原版暂停快捷键**（`Standard` / `WASD` / `Custom`）或点击右上角按钮同步暂停（暂停期间可下达指令，恢复时显示可切换的 3 秒顶居中倒计时；支持断线提示横幅与左下角告警切换按钮）；
+  - 建造时提供本地幽灵占位框与资源预扣提示，单位下令提供即时语音反馈；独立基地模式下额外提供扩展科技、原生一键上塔与 **`F7`** 奇观众筹/资源贸易面板；
   - **市长同步**：相同游戏阶段抽取同一市长池，任一玩家选定后对端自动关闭弹窗并同步发放奖励（支持赠送单位取出与奖励建筑次数核销），不会重复或漏领；
   - 支持在局内胜负结算后全队同步退出并返回大厅。
-- **多人新生存局【联机均衡】预设**：房主可在大厅切换【联机均衡】或【原版】预设，针对多人扩张速度自动调整地图大小、初始兵力与工人数量，并按面积均衡野怪与波次强度；4~6 人房还可选择 **2人增强 / 3人增强 / 自动** 档位，避免 6 人扩图带来的性能压力。
+- **多人新生存局联机预设**：房主可在大厅切换【联机均衡】/【联机均衡+】/【原版】预设，针对多人扩张速度自动调整地图大小、初始兵力与工人数量，并按面积均衡野怪与波次强度；4~6 人房还可选择 **2人增强 / 3人增强 / 自动** 档位，避免 6 人扩图带来的性能压力；且自动兼容 `TABModLoader` 双运行时与子模组联机同步审计。
 
 ---
 
@@ -156,8 +156,8 @@
 ### 安装步骤
 1. 完全关闭游戏。
 2. 在 Steam 中右键《They Are Billions》→ **管理** → **浏览本地文件**，打开游戏根目录。
-3. **备份**游戏根目录中原有的 `TheyAreBillions.exe.config` 到游戏目录**之外**（例如 `%USERPROFILE%\Documents\TABCoopMod_Config_Backup\TheyAreBillions.exe.config.original`）。不要改名为 `.bak`，也不要留在游戏根目录，否则可能触发游戏的反盗版检查。
-4. 下载发行压缩包（如 `TABCoopMod-v0.3.0-6p.zip`），将压缩包内的所有文件**直接解压到游戏根目录**，提示替换 `TheyAreBillions.exe.config` 时选择覆盖。
+3. **（可选）在游戏目录外备份**原有的 `TheyAreBillions.exe.config`（**注意：切勿在游戏根目录下保留 `.bak` / `.ori` 等后缀文件**，否则会触发游戏原版根目录文件名校验；旧版遗留的 `.config.bak` 也会在新版启动时自动迁移至 `TABCoopMod_Logs\ConfigBackup\`）。
+4. 下载发行压缩包（如 `TABCoopMod-v0.3.3-6p.zip`），将压缩包内的所有文件**直接解压到游戏根目录**，提示替换 `TheyAreBillions.exe.config` 时选择覆盖。
 5. 通过 Steam 正常启动游戏，主菜单出现【多人合作模式】按钮即安装成功。
 
 ### 快速开黑流程
@@ -168,8 +168,8 @@
 5. 若使用**独立基地模式**，局内可随时按 **`F7`** 打开奇观众筹与资源贸易面板。
 
 ### 卸载步骤
-1. 关闭游戏，删除游戏根目录下的 `TABCoopMod.dll`、`TABCoopMod.pdb`、`0Harmony.dll`、`steam_appid.txt`、`TABCoopMod.log`、`TABCoopMod_Logs\` 目录与 `TABCoopMod_使用说明.txt`。
-2. 从游戏目录外的备份恢复 `TheyAreBillions.exe.config`（例如 `%USERPROFILE%\Documents\TABCoopMod_Config_Backup\TheyAreBillions.exe.config.original`）。不要使用游戏根目录下的 `.bak` 文件；若没有备份，可通过 Steam “验证游戏文件的完整性”恢复原版配置。
+1. 关闭游戏，删除游戏根目录下的 `TABCoopMod.dll`、`TABCoopMod.pdb`、`0Harmony.dll`、`CustomLevel.TABLevel`、`steam_appid.txt`、`TABCoopMod.log`、`TABCoopMod_Logs\` 目录与 `TABCoopMod_使用说明.txt`。
+2. 用游戏目录外的原版备份（或 `TABCoopMod_Logs\ConfigBackup\TheyAreBillions.exe.config.vanilla`）覆盖还原 `TheyAreBillions.exe.config`，也可直接通过 Steam “验证游戏文件的完整性”恢复原版配置。
 
 ---
 
@@ -179,30 +179,33 @@
 <summary>展开查看：源码构建命令、目录结构与技术文档</summary>
 
 ### 环境要求与构建命令
-- Windows x64 + PowerShell + .NET SDK（Mod 目标框架 `net46` / `x64`，MCP 服务端 `net10.0`）+ 本机 Steam 版《They Are Billions》
+- Windows x64 + PowerShell 7 (`pwsh`) + .NET SDK（Mod 目标框架 `net46` / `x64`，离线单测 `net472` / `x64`，MCP 服务端 `net10.0`）+ 本机 Steam 版《They Are Billions》
 
 ```powershell
 # 1. 首次克隆后，从本机游戏主程序导出编译期只读引用库到 lib/（不会修改游戏文件）
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/extract_sdk.ps1
+pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/extract_sdk.ps1
 
-# 2. 构建 Release 版本 Mod
+# 2. 构建 Release 版本 Mod 并运行离线 L1 单元测试
 dotnet build src/TABCoopMod/TABCoopMod.csproj -c Release
+dotnet test tests/TABCoopMod.Tests/TABCoopMod.Tests.csproj -c Release --nologo
 
 # 3. 打包面向玩家的纯解压发行压缩包（输出至 dist/）
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_release.ps1
+pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/package_release.ps1
 
 # （可选）开发机部署/卸载到本机游戏目录（部署前请确保游戏已关闭）
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_mod.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall_mod.ps1
+pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/install_mod.ps1
+pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/uninstall_mod.ps1
 ```
 
 ### 目录结构
 ```text
 TABCoopMod/
 ├── README.md                           # 项目简介、玩法特性与玩家使用指南
-├── docs/                               # 工程规范、架构设计、协议与验收报告
-├── scripts/                            # SDK 提取、构建部署、打包与双开回归测试脚本
+├── docs/                               # 工程规范、架构设计、协议与验收报告（00~27 + archive）
+├── scripts/                            # SDK 提取、构建部署、打包与回归/压测脚本
 ├── lib/                                # 本地提取的只读引用程序集（由 extract_sdk.ps1 生成，已 gitignore）
+├── tests/
+│   └── TABCoopMod.Tests/               # 离线 L1 单元测试 (.NET Framework 4.7.2, x64)
 └── src/
     ├── TABCoopMod/                     # Mod 主工程 (.NET Framework 4.6, x64)
     └── TABCoopMod.Mcp/                 # 独立自动化控制/MCP stdio 服务端 (.NET 10)
@@ -212,13 +215,13 @@ TABCoopMod/
 | 文档 | 内容说明 |
 | :--- | :--- |
 | [`docs/00_DEV_GUIDE.md`](docs/00_DEV_GUIDE.md) | 工程铁律、CLR / HarmonyX 踩坑手册与工具链规范 |
-| [`docs/01_PRD_AND_GAMEPLAY.md`](docs/01_PRD_AND_GAMEPLAY.md) | 执政官模式玩法设计、状态划分与协同规则 |
+| [`docs/01_PRD_AND_GAMEPLAY.md`](docs/01_PRD_AND_GAMEPLAY.md) | 执政官 + 独立基地双模式玩法设计、状态划分与协同规则 |
 | [`docs/02_ARCHITECTURE_DESIGN.md`](docs/02_ARCHITECTURE_DESIGN.md) | 注入机制、确定性沙盒、指令回放与内存快照流 |
-| [`docs/03_REVERSE_ENGINEERING_MAP.md`](docs/03_REVERSE_ENGINEERING_MAP.md) | 逆向符号映射表与原生引擎行为说明 |
-| [`docs/04_NETWORK_PROTOCOL.md`](docs/04_NETWORK_PROTOCOL.md) | 传输抽象、`DirectFastPath` UDP 升级、包头协议、`NetCommand` 与 `StateHasher` v3 |
+| [`docs/03_REVERSE_ENGINEERING_MAP.md`](docs/03_REVERSE_ENGINEERING_MAP.md) | 逆向符号映射表（28 节 494 字段）与原生引擎行为说明 |
+| [`docs/04_NETWORK_PROTOCOL.md`](docs/04_NETWORK_PROTOCOL.md) | 传输抽象、`DirectFastPath` / `LanTcp`、包头协议、`NetCommand` 与 `StateHasher` v3 |
 | [`docs/05_DEVELOPMENT_ROADMAP.md`](docs/05_DEVELOPMENT_ROADMAP.md) | 分阶段里程碑与源码交付物清单 |
 | [`docs/06_PROJECT_STATUS.md`](docs/06_PROJECT_STATUS.md) | 版本演进总览、当前门禁实测状态与下一步待办 |
-| [`docs/07_TESTING_AND_MCP.md`](docs/07_TESTING_AND_MCP.md) | 自动化回放验证、Chaos 故障注入、异构算力测试与控制通道指南 |
+| [`docs/07_TESTING_AND_MCP.md`](docs/07_TESTING_AND_MCP.md) | L1 单测、自动化回放验证、Chaos 故障注入、异构算力压测与控制通道指南 |
 | [`docs/08_RTS_SYNC_COMPARISON_AND_FUTURE_OPTIMIZATIONS.md`](docs/08_RTS_SYNC_COMPARISON_AND_FUTURE_OPTIMIZATIONS.md) | 经典 RTS 同步机制对比与后续优化评估 |
 | [`docs/09_MULTIPLAYER_BALANCE_DESIGN.md`](docs/09_MULTIPLAYER_BALANCE_DESIGN.md) | 多人执政官生存新局平衡性设计与数值模型 |
 | [`docs/10_STEAM_P2P_TEST_ANALYSIS_AND_OPTIMIZATION_PLAN.md`](docs/10_STEAM_P2P_TEST_ANALYSIS_AND_OPTIMIZATION_PLAN.md) | Steam P2P 跨机实测分析与四阶段优化方案 |
@@ -226,7 +229,19 @@ TABCoopMod/
 | [`docs/12_STEAM_P2P_BUGS_AND_FIXES_20261116.md`](docs/12_STEAM_P2P_BUGS_AND_FIXES_20261116.md) | Steam P2P 实测 Bug 排查与修复记录（`v0.1.2` / `v0.1.3`） |
 | [`docs/13_ASYNC_ALIGNMENT_AND_RESYNC_OPTIMIZATION_PLAN.md`](docs/13_ASYNC_ALIGNMENT_AND_RESYNC_OPTIMIZATION_PLAN.md) | 对齐重载频率优化、异步增量修补设计与视觉平滑规划 |
 | [`docs/14_MULTI_FACTION_MODE_DESIGN_AND_ROADMAP.md`](docs/14_MULTI_FACTION_MODE_DESIGN_AND_ROADMAP.md) | 独立基地（多阵营）合作模式策划决策、技术架构与路线图 |
-| [`docs/15_STEAM_P2P_BUGS_AND_FIX_PLAN_20261120.md`](docs/15_STEAM_P2P_BUGS_AND_FIX_PLAN_20261120.md) | Steam P2P 多阵营实测 Bug 排查与修复方案（`v0.2.1`：编队/A键/DirectFastPath/Proyectile） |
+| [`docs/15_STEAM_P2P_BUGS_AND_FIX_PLAN_20261120.md`](docs/15_STEAM_P2P_BUGS_AND_FIX_PLAN_20261120.md) | Steam P2P 多阵营实测 Bug 排查与修复方案（`v0.2.0`：编队/A键/DirectFastPath/Proyectile） |
+| [`docs/16_ZOMBIE_PROMOTION_BTK_AND_DENSITY_OPTIMIZATION.md`](docs/16_ZOMBIE_PROMOTION_BTK_AND_DENSITY_OPTIMIZATION.md) | 独立基地模式僵尸升格 BTK 权重模型与密度优化分析（`v0.2.2+`） |
+| [`docs/17_STEAM_P2P_BUGS_AND_PERF_ANALYSIS_20261121.md`](docs/17_STEAM_P2P_BUGS_AND_PERF_ANALYSIS_20261121.md) | Steam P2P 实测 Bug 排查与终极波次卡顿诊断报告（`v0.2.5`） |
+| [`docs/18_MULTIFACTION_PERF_NET_AND_MULTITHREADING_DESIGN.md`](docs/18_MULTIFACTION_PERF_NET_AND_MULTITHREADING_DESIGN.md) | 多阵营模式性能瓶颈根治、网络协议压缩与确定性多线程优化技术方案 |
+| [`docs/19_DETERMINISTIC_RNG_AND_FORK_JOIN_MULTICORE_PLAN.md`](docs/19_DETERMINISTIC_RNG_AND_FORK_JOIN_MULTICORE_PLAN.md) | 全局无状态确定性随机数与“副核并行+主核统一对齐”多核深化方案 |
+| [`docs/20_EXTREME_SWARM_SIMPLIFICATION_AND_TASK_SPLITTING_PLAN.md`](docs/20_EXTREME_SWARM_SIMPLIFICATION_AND_TASK_SPLITTING_PLAN.md) | 极限尸潮剩余瓶颈等效简化与两阶段任务拆分技术方案（Stage 4） |
+| [`docs/21_BASE_TELEPORT_FIX_AND_DETERMINISM_AUDIT_20261129.md`](docs/21_BASE_TELEPORT_FIX_AND_DETERMINISM_AUDIT_20261129.md) | 基地空降僵尸根因修复、深度确定性加固与快照双路径分流记录 |
+| [`docs/22_PERF_BREAKDOWN_AND_BOTTLENECK_ANALYSIS_20261130.md`](docs/22_PERF_BREAKDOWN_AND_BOTTLENECK_ANALYSIS_20261130.md) | `v0.2.16` 性能退化复盘、全链路计算耗时拆解与当前瓶颈分析 |
+| [`docs/23_ZOMBIE_DORMANCY_AND_TIERED_SIM_LOD_PLAN.md`](docs/23_ZOMBIE_DORMANCY_AND_TIERED_SIM_LOD_PLAN.md) | 远场野怪静止休眠、三段式距离降频与物理前置筛选优化方案（Stage 5） |
+| [`docs/24_HETEROGENEOUS_CPU_AUDIT_AND_SWARM_BOTTLENECK_NOTES.md`](docs/24_HETEROGENEOUS_CPU_AUDIT_AND_SWARM_BOTTLENECK_NOTES.md) | 单机异构 CPU 压测、跨机高频重载根治、无损感知门控与极限尸潮瓶颈留档 |
+| [`docs/25_COOP_TECH_MOBILITY_AND_AOE_BALANCE_DESIGN.md`](docs/25_COOP_TECH_MOBILITY_AND_AOE_BALANCE_DESIGN.md) | 联机扩展科技树：大图机动性与升格环境 AOE 平衡设计及技术实施方案 |
+| [`docs/26_SWARM_ALGORITHMIC_OPT_AB_BENCHMARK.md`](docs/26_SWARM_ALGORITHMIC_OPT_AB_BENCHMARK.md) | 后期极限尸潮可开关算法替换模块设计与对比实测报告 |
+| [`docs/27_MODLOADER_COMPAT_SUBMOD_AUDITOR_AND_NATIVE_GARRISON.md`](docs/27_MODLOADER_COMPAT_SUBMOD_AUDITOR_AND_NATIVE_GARRISON.md) | `TABModLoader` 双运行时兼容、子模组同步安全自动审计与原生一键上塔技术文档 |
 | [`docs/archive/`](docs/archive/SESSION_CHANGELOG_S1_TO_S6.md) | 早期深度根因复盘与会话 1~6 历史演进日志 |
 
 </details>

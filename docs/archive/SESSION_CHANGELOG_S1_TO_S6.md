@@ -1,6 +1,6 @@
 # 开发演进日志归档 (Session 1 ~ Session 6 Changelog)
 
-> **说明**: 本文件浓缩保留了项目自 Phase 0 破冰至会话 6 全门禁通过期间的阶段性里程碑（原 `06_HANDOVER_STATUS.md` 过程记录与 `09`/`11` 阶段结果）。当前实时状态与下一步任务请直接查看 [`docs/06_PROJECT_STATUS.md`](../06_PROJECT_STATUS.md)。
+> **说明（截至 `v0.3.0+`）**: 本文件浓缩保留了项目自 Phase 0 破冰至会话 6 全门禁通过期间的早期阶段性里程碑（原 `06_HANDOVER_STATUS.md` 过程记录与 `09`/`11` 阶段结果，历史源码已重构拆片）。自 `v0.1.0` 至 `v0.3.0+` 的完整实时状态、版本演进与后续规划请直接查看 [`docs/06_PROJECT_STATUS.md`](../06_PROJECT_STATUS.md)。
 
 ---
 

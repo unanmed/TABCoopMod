@@ -1,22 +1,25 @@
 # 13 — 对齐重载频率优化与异步增量对齐设计规划（`v0.1.8+` 演进方案）
 
 > **整理日期**: 2026-11-19  
-> **基准版本**: `v0.1.8`（`async_align` 混合同步基线）  
-> **定位**: 本文档系统分析当前全量快照重载（`Auto-resync`）的触发瓶颈与真实诱因，提出“**Phase 1 零副作用治本降噪 → Phase 2 经济与生产队列轻量异步化 → Phase 3 深度战斗与动态实体增量补齐**”的三阶段详细设计规划，并评估各异步修正项的视觉效果与平滑护栏。
+> **基准版本**: `v0.1.8` → `v0.1.9`（`async_align` 混合同步演进）  
+> **时效状态（截至 `v0.3.0+`）**: **✅ 阶段性方案归档（Phase 1~3 已于 `v0.1.9` 全量落地，后续在 `v0.2.15~v0.3.0+` 持续加固）** ——  
+> - `v0.2.15`（[`docs/21`](21_BASE_TELEPORT_FIX_AND_DETERMINISM_AUDIT_20261129.md)）在 `AsyncPosAlign`/`AsyncSpawnAlign`/`AsyncStructAlign` 增加了 `PosDriftSync` v3 实体类型隔离、18 格防空降安全墙与同格异 ID 熔断；  
+> - `v0.2.19` / `v0.2.30` 将重载触发拆分为 L1/L2/L3 三级分流，并由 `FactionUnitPosSync (0x38)` 与 `WorldSpawnScheduler`（`v0.3.0+`）接管权威控制坐标与世界刷怪；  
+> - *代码索引说明*：下文中早期单文件 `CoopSessionManager.cs` / `LockstepClock.cs` / `GameBridge.cs` 现已拆分为 `01..07_*.cs` / `01..06_*.cs` 分片。
 
 ---
 
 ## 1. 背景与现状基线（`v0.1.8` `async_align` 架构盘点）
 
 ### 1.1 已有异步对齐机制
-截至 `v0.1.8`，[`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs) 与 [`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs) 已建立起基础的“确定性 Lockstep + 后台增量软纠偏”双层架构：
+截至 `v0.1.8`，[`CoopSessionManager.06_AsyncAlignDrain.cs`](../src/TABCoopMod/Sync/CoopSessionManager.06_AsyncAlignDrain.cs) 与 [`LockstepClock.02_SandboxAndVisualPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs) 已建立起基础的“确定性 Lockstep + 后台增量软纠偏”双层架构：
 - **动态位置软对齐（`8s` 周期 + `180 tick` 单实体冷却）**：由 Host 发送偏差桶内的 `EntityPosSample`（`PosDriftSyncChunk`），Client 对超过死区阈值（静止玩家单位 `0.50f`、移动玩家单位 `1.80f`、告警僵尸 `0.55~0.85f`、游荡僵尸 `1.25f`）的动态实体按阻尼拉回，并经 `RenderVisualInterpolationPatch.RecordVisualSnapOffset` 在 `600ms`（`τ = 180ms`）内做指数视觉平滑衰减。
 - **控制权差分反向对齐（`docs/11`）**：基于 `_unitOwnership`（`OwnershipLeaseTicks = 300` / `OwnershipIdleGraceTicks = 90`），Client 对自控单位在 `< 3.5` 格内免受 Host 拉回，并随 `StateChecksumReport` 捎带自控活跃单位坐标由 Host 反向对齐。
 - **血量与零星补杀（`2s` 周期）**：通过 `LifeFixes` 在同 Epoch Tick 上对齐 `CLife.Life` 差值（保留自校验点后的本地增减），并在 `missingOnHost <= 8 && missingOnClient <= 4` 时由 Client 补杀残留动态僵尸。
 - **容差吸收**：对裸 `DXEntity`（血迹/弹花）与 `Raven`（环境飞鸟）跳过哈希；对瞬时投射物差（`projDiff`）和网格内轻度仇恨波动（`softAggroDrift`）不立即中断对局。
 
 ### 1.2 仍触发全量快照重载（`Auto-resync`）的 5 条路径
-每次 `Auto-resync` 需经历「Host 导出 `.zxsav` + Host 自重载 + 分片传输 + Client 重载」，会带来 **8 ~ 15 秒全屏黑屏与交互中断**。目前 [`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs) 中仍有以下 **5 条路径** 会强行触发全量重载：
+每次 `Auto-resync` 需经历「Host 导出 `.zxsav` + Host 自重载 + 分片传输 + Client 重载」，会带来 **8 ~ 15 秒全屏黑屏与交互中断**。在 `v0.1.8` 基线中，[`CoopSessionManager.05_PacketRouterAndChecksum.cs`](../src/TABCoopMod/Sync/CoopSessionManager.05_PacketRouterAndChecksum.cs) 中仍有以下 **5 条路径** 会强行触发全量重载：
 
 | 重载触发规则 | 判定逻辑（每 `EpochTicks = 60` ≈ `2s` 检查一次） | 冷却时间 | 实机日志中的常见诱因 |
 | :--- | :--- | :---: | :--- |
@@ -28,8 +31,8 @@
 
 ### 1.3 日志溯源实锤（`TABCoopMod_client_4.log` 与 `TABCoopMod_host_2.log`）
 结合归档实机日志可以清晰看到两类“本可避免”的重载放大器：
-1. **非战斗市民 `Worker_A` 霸占位置漂移榜首**：在 [`logs/TABCoopMod_client_4.log`](../logs/TABCoopMod_client_4.log#L539-L674) 中，有长达一分多钟的周期几乎每次位置漂移最大值都指向基地内走动的 `Worker_A`（`MaxDelta = 3.28 ~ 7.93` 格，`Rms = 1.11 ~ 2.01`），直接把无关表现实体算进了 `Drifted5` 和 `RmsDelta`。
-2. **单边拒建引发连锁 `econ x3` 与 `MissingOnClient`**：同一日志中连续出现 `[CommandExecutor] Rejected PlaceBuilding ZX.Entities.Farm` 与大批量 `[CommandExecutor] Rejected Upgrade ... CanExecute=false`，以及 [`logs/TABCoopMod_host_2.log`](../logs/TABCoopMod_host_2.log#L2105) 出现的 `long-period realign after 301s (Life=True Aggro=True Entity=True Econ=False)`（经济完全一致仍被 5 分钟定时器强制重载）。
+1. **非战斗市民 `Worker_A` 霸占位置漂移榜首**：在 `logs/TABCoopMod_client_4.log`（`L539-L674`）中，有长达一分多钟的周期几乎每次位置漂移最大值都指向基地内走动的 `Worker_A`（`MaxDelta = 3.28 ~ 7.93` 格，`Rms = 1.11 ~ 2.01`），直接把无关表现实体算进了 `Drifted5` 和 `RmsDelta`。
+2. **单边拒建引发连锁 `econ x3` 与 `MissingOnClient`**：同一日志中连续出现 `[CommandExecutor] Rejected PlaceBuilding ZX.Entities.Farm` 与大批量 `[CommandExecutor] Rejected Upgrade ... CanExecute=false`，以及 `logs/TABCoopMod_host_2.log`（`L2105`）出现的 `long-period realign after 301s (Life=True Aggro=True Entity=True Econ=False)`（经济完全一致仍被 5 分钟定时器强制重载）。
 
 ---
 
@@ -44,15 +47,15 @@ Phase 1 不引入任何状态覆盖或网络包扩展，直接清除引擎表现
   - 然而在当前 [`StateHasher.cs`](../src/TABCoopMod/Determinism/StateHasher.cs#L214-L227) 中，`Colonist` 未被忽略，既推高了 `PosDrift` / `RmsDelta`，也在生成/释放时消耗 `_syncedEntityIdCounter` 并波动 `EntityCount`。
 - **详细方案**：
   1. **哈希隔离**：在 `StateHasher.AccumulateEntity` 的类型标志缓存 `_entityTypeFlags` 初始化分支中，识别基类或类型名属于 `ZX.Entities.Colonist`（含 `Worker_A` / `Worker_B` 等子类）的实体，直接标记为 `FlagIgnore`（与 `DXEntity` / `Raven` 同级跳过）。
-  2. **ID 轨道隔离**：在 [`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs) 的 `VisualVfxIsolationPatch`（或独立补丁）中挂钩 `ZX.Entities.Building.#=z0RIVd3YfBl848VD92A==` 的 `Prefix` / `Finalizer`，调用 `EnterVisualVfxContext()` / `ExitVisualVfxContext()`，使其生成的 `Colonist` 统一进入 `0x8000...` 本地视觉 ID 轨道，彻底不触碰同步 ID 计数器与物理/哈希链路。
+  2. **ID 轨道隔离**：在 [`LockstepClock.02_SandboxAndVisualPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs) 的 `VisualVfxIsolationPatch`（或独立补丁）中挂钩 `ZX.Entities.Building.#=z0RIVd3YfBl848VD92A==` 的 `Prefix` / `Finalizer`，调用 `EnterVisualVfxContext()` / `ExitVisualVfxContext()`，使其生成的 `Colonist` 统一进入 `0x8000...` 本地视觉 ID 轨道，彻底不触碰同步 ID 计数器与物理/哈希链路。
   3. **同步排他检查**：确保 `DeterministicReplayVerifier.DumpPositions` 也跳过 `Colonist`，避免干扰回放对比。
 
 ### 2.2 剥离本地建造预览供电圈（`OCellAreaCursor`）对共享电网数组的污染
 - **逆向依据（关键发现）**：
   - 反编译 `ZX.GUI.OCellAreaCursor` 与 `ZXSystemMapLayers`（`#=zJme8KFhmikprnkg_2CDeiQE=`）确认：当本地玩家进入建造模式且选中供电半径 `EnergyTransferRadius > 0` 的建筑（如特斯拉塔、风车、发电厂）时，`OCellAreaCursor.#=zwffgY1s=()` 会直接调用 `ZXSystemMapLayers.#=zuzVFgSx4Gz1THobHGA==(entity, point, radius, #=z4ug3TKTAjguD: true)`，**向全局共享电网计数数组 `#=zVXTH1ahoIxQNg$omKQ==[x, y]` 临时写入 `+1`**（并在光标移开或退出建造时通过 `#=zglihyOZQi982dUVN0g==()` 写 `-1` 还原）。
-  - 在执政官双人联机下，玩家 A 把特斯拉塔悬停在基地外圈时，A 机器的真实电网已向该区域临时供电，而 B 机器的电网没有这段预览加成。若此时双方回放同一回合指令（玩家 B 恰好在边缘拍下屋子，或玩家 A 在预览生效期间发出并发指令），[`GameBridge.CanPlaceBuildingAtTarget`](../src/TABCoopMod/Core/GameBridge.cs#L2434-L2470) 在两台机器上会得出相反的 `CanPlaceAtCell` 结论，导致**单边建出建筑 → 瞬间 `EntityCount` 与 `Gold` 分叉 → 6 秒后 `econ x3` 重载**。
+  - 在执政官双人联机下，玩家 A 把特斯拉塔悬停在基地外圈时，A 机器的真实电网已向该区域临时供电，而 B 机器的电网没有这段预览加成。若此时双方回放同一回合指令（玩家 B 恰好在边缘拍下屋子，或玩家 A 在预览生效期间发出并发指令），`GameBridge.CanPlaceBuildingAtTarget`（现 [`GameBridge.03_CommandsAndAsyncPatching.cs`](../src/TABCoopMod/Core/GameBridge.03_CommandsAndAsyncPatching.cs)）在两台机器上会得出相反的 `CanPlaceAtCell` 结论，导致**单边建出建筑 → 瞬间 `EntityCount` 与 `Gold` 分叉 → 6 秒后 `econ x3` 重载**。
 - **详细方案**：
-  1. 在 [`ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs) 与 [`GameBridge.cs`](../src/TABCoopMod/Core/GameBridge.cs) 补充绑定 `OCellAreaCursor` 的方法：
+  1. 在 [`ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs) 与 [`GameBridge.03_CommandsAndAsyncPatching.cs`](../src/TABCoopMod/Core/GameBridge.03_CommandsAndAsyncPatching.cs) 补充绑定 `OCellAreaCursor` 的方法：
      - `Field_LevelSys_BuildAreaCursor`（已存在：`#=zZ$S0aaS3NQsgmtkOww==`）
      - `OCellAreaCursor.#=zglihyOZQi982dUVN0g==()`（临时撤销预览供电加成，保留当前建造状态，仅清理 `LastCellWithEnergyTransfer` 对电网数组的 `+1`）
      - `OCellAreaCursor.#=zwffgY1s=()`（恢复更新预览框及供电范围渲染）
@@ -66,7 +69,7 @@ Phase 1 不引入任何状态覆盖或网络包扩展，直接清除引擎表现
   - **回放层剥离动态微差否决**：在 `ExecutePlaceBuilding` 校验 `CanPlaceBuildingAtTarget` 期间引入局部线程/作用域标记 `InReplayBuildPlacementCheck`，在 `Structure.HasNearEnemies` 或对应校验路径仅对确定性静态地形与已占位建筑做碰撞冲突拦截，不再因为动态单位 `0.1` 格漂移单边否决建造。
 
 ### 2.4 收紧 5 分钟 `LongPeriodRealignMs` 计时条件
-- **现状问题**：[`CoopSessionManager.cs#L3008`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L3008) 的定义是：
+- **现状问题**：原 `CoopSessionManager.cs#L3008`（现 [`CoopSessionManager.05_PacketRouterAndChecksum.cs`](../src/TABCoopMod/Sync/CoopSessionManager.05_PacketRouterAndChecksum.cs)）的定义是：
   ```csharp
   bool substantiveDiff = econCoreDiff || lifeDiff || absEntityDelta > 2;
   ```
@@ -126,7 +129,7 @@ Phase 1 不引入任何状态覆盖或网络包扩展，直接清除引擎表现
 - **详细方案**：
   1. **增量采样**：在 `StateHasher.EntityPosSample`（或仅在 Host 生成 `PosDriftSyncChunk` 时按需补充）中，对 `isAlerted` 僵尸或处于移动中的动态实体，额外附带：
      - `ulong TargetEntityId`：来自 `BData.#=zP9AEykk6714q`（`ObfuscatedSymbols.Field_BData_TargetRef`）的 `IDEntity`；
-     - `float MoveTargetX, MoveTargetY`（或 `NaN` 表示无移动目标）：来自 `CMovable.#=zx1L3mWRqDcT7`（已验证于 [`GameBridge.cs#L1973`](../src/TABCoopMod/Core/GameBridge.cs#L1973)）。
+     - `float MoveTargetX, MoveTargetY`（或 `NaN` 表示无移动目标）：来自 `CMovable.#=zx1L3mWRqDcT7`（已验证于 [`GameBridge.03_CommandsAndAsyncPatching.cs`](../src/TABCoopMod/Core/GameBridge.03_CommandsAndAsyncPatching.cs)）。
   2. **按偏差门槛精准改写**：在 Client `DrainAsyncQueues` 应用坐标修正时，仅当该实体的位置偏差 `dist >= 1.0f` 格（或目标实体 ID 不一致且在视野外/刚完成位置拉回）时：
      - 若 Host 的 `TargetEntityId != 0`，查本地 `DXGame.Current.GetEntityByID(TargetEntityId)`，若存在且存活，则写回 `BData.#=zP9AEykk6714q`；
      - 若 Host 的 `MoveTarget` 与本地不同，同步更新 `CMovable.#=zx1L3mWRqDcT7` 并标记重寻路，使单位“位置回来、目标也回来”。
@@ -170,9 +173,9 @@ Phase 1 不引入任何状态覆盖或网络包扩展，直接清除引擎表现
 
 | 阶段 | 核心交付物 | 预计改动量 | 涉及代码文件 | 预期收益 |
 | :--- | :--- | :---: | :--- | :--- |
-| **Phase 1**<br>（零副作用治本） | ① `Colonist` 移出 `StateHasher` 与分配 `0x8000...` 本地 ID；<br>② `CommandExecutor` 回放外层剥离 `OCellAreaCursor` 预览供电加成；<br>③ `ExecutePlaceBuilding` 回放期剥离动态近敌微差否决；<br>④ 收紧 `LongPeriodRealignMs` 计时条件 | ~120 ~ 180 行 | [`StateHasher.cs`](../src/TABCoopMod/Determinism/StateHasher.cs)<br>[`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs)<br>[`GameBridge.cs`](../src/TABCoopMod/Core/GameBridge.cs)<br>[`NetCommand.cs`](../src/TABCoopMod/Commands/NetCommand.cs)<br>[`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs) | 彻底清除 `Worker_A` 假位置漂移、预览供电引起的并发拒建与后期 5 分钟必发重载 |
-| **Phase 2**<br>（经济与队列异步化） | ① `PosDriftSyncChunk` 附带同 Tick 五维资源差值同步；<br>② `OrdersQueued` 生产队列异步校准与面板刷新；<br>③ `1..4` 座静态建筑异步补建/补拆与 `Reservation` 重算 | ~300 ~ 450 行 | [`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs)<br>[`GameBridge.cs`](../src/TABCoopMod/Core/GameBridge.cs)<br>[`ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs) | 消除绝大部分因临界资源/并发边界引发的 `econ x3` 与 `Production` 全量重载 |
-| **Phase 3**<br>（深度战斗增量补齐） | ① 大偏差动态单位携带 `BData.TargetRef` 与移动目标修正；<br>② `0 < MissingOnClient <= 32` 带 `300ms` 淡入异步补生；<br>③ 保留大规模分叉（`> 64` 实体）`Auto-resync` 底线 | ~350 ~ 500 行 | [`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs)<br>[`GameBridge.cs`](../src/TABCoopMod/Core/GameBridge.cs)<br>[`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs) | 抑制尸潮混战轨迹雪崩与小规模漏怪累计，将整局长时对局向“几乎 0 黑屏重载”推进 |
+| **Phase 1**<br>（零副作用治本） | ① `Colonist` 移出 `StateHasher` 与分配 `0x8000...` 本地 ID；<br>② `CommandExecutor` 回放外层剥离 `OCellAreaCursor` 预览供电加成；<br>③ `ExecutePlaceBuilding` 回放期剥离动态近敌微差否决；<br>④ 收紧 `LongPeriodRealignMs` 计时条件 | ~120 ~ 180 行 | [`StateHasher.cs`](../src/TABCoopMod/Determinism/StateHasher.cs)<br>`LockstepClock.02/04_*.cs`<br>`GameBridge.03_*.cs`<br>[`NetCommand.cs`](../src/TABCoopMod/Commands/NetCommand.cs)<br>`CoopSessionManager.05_*.cs` | 彻底清除 `Worker_A` 假位置漂移、预览供电引起的并发拒建与后期 5 分钟必发重载 |
+| **Phase 2**<br>（经济与队列异步化） | ① `PosDriftSyncChunk` 附带同 Tick 五维资源差值同步；<br>② `OrdersQueued` 生产队列异步校准与面板刷新；<br>③ `1..4` 座静态建筑异步补建/补拆与 `Reservation` 重算 | ~300 ~ 450 行 | `CoopSessionManager.05..07_*.cs`<br>`GameBridge.03_*.cs`<br>[`ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs) | 消除绝大部分因临界资源/并发边界引发的 `econ x3` 与 `Production` 全量重载 |
+| **Phase 3**<br>（深度战斗增量补齐） | ① 大偏差动态单位携带 `BData.TargetRef` 与移动目标修正；<br>② `0 < MissingOnClient <= 32` 带 `300ms` 淡入异步补生；<br>③ 保留大规模分叉（`> 64` 实体）`Auto-resync` 底线 | ~350 ~ 500 行 | `CoopSessionManager.06/07_*.cs`<br>`GameBridge.03_*.cs`<br>`LockstepClock.01..06_*.cs` | 抑制尸潮混战轨迹雪崩与小规模漏怪累计，将整局长时对局向“几乎 0 黑屏重载”推进 |
 
 ### 6.2 验收门禁与回归测试标准
 每完成一个阶段，必须通过以下全部自动化与实机校验门禁：
@@ -192,9 +195,9 @@ Phase 1 ~ Phase 3 代码已全部实装并通过基线编译与自动化门禁�
 
 | 阶段 | 状态 | 主要代码落点 |
 | :--- | :-: | :--- |
-| **Phase 1（零副作用治本）** | ✅ 已实装 | [`ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs)（Section 17）、[`GameBridge.cs`](../src/TABCoopMod/Core/GameBridge.cs)（`IsColonistType`、`SuspendLocalBuildCursorEnergyPreview` / `RestoreLocalBuildCursorEnergyPreview`）、[`StateHasher.cs`](../src/TABCoopMod/Determinism/StateHasher.cs)、[`DeterministicReplayVerifier.cs`](../src/TABCoopMod/Testing/DeterministicReplayVerifier.cs)、[`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs)（`Building` 生成与 `StructureNearEnemiesReplayPatch`）、[`NetCommand.cs`](../src/TABCoopMod/Commands/NetCommand.cs)、[`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs) |
-| **Phase 2（经济/队列/建筑异步对齐）** | ✅ 已实装 | [`ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs)（Section 18）、[`StateHasher.cs`](../src/TABCoopMod/Determinism/StateHasher.cs)（`FlagStructure`、`ProdQueueSample`）、[`GameBridge.cs`](../src/TABCoopMod/Core/GameBridge.cs)（`AddLevelResourceDelta`、`Read/ApplyOrdersQueuedCommandIds`、`RefreshCommandPanel`、`PlaceSyncedStructure`、`DestroySyncedExtraStructure`）、[`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs)（`AsyncEconFallbackStreak = 6`、`flags` bit 3~5、`[AsyncEconAlign]` / `[AsyncProdAlign]` / `[AsyncStructAlign]`） |
-| **Phase 3（战斗目标/小批量补生）** | ✅ 已实装 | [`GameBridge.cs`](../src/TABCoopMod/Core/GameBridge.cs)（`GetEntityCombatAndMoveTargets`、`TryAlignEntityCombatAndMoveTarget`、`TryCaptureDynamicSpawnMeta`、`SpawnSyncedDynamicEntity` 及 `350ms` `DXClip` 淡入 / 僵尸 `Opacity=0` + `CInvisibleWhenNotWatched`）、[`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs)（`flags` bit 6~7、`1..32` 按 ID 升序补生、`TargetFixes` 保护本地直控单位、`[AsyncSpawnAlign]`） |
+| **Phase 1（零副作用治本）** | ✅ 已实装 | [`ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs)（Section 17）、[`GameBridge.03_CommandsAndAsyncPatching.cs`](../src/TABCoopMod/Core/GameBridge.03_CommandsAndAsyncPatching.cs)（`IsColonistType`、`SuspendLocalBuildCursorEnergyPreview` / `RestoreLocalBuildCursorEnergyPreview`）、[`StateHasher.cs`](../src/TABCoopMod/Determinism/StateHasher.cs)、[`DeterministicReplayVerifier.cs`](../src/TABCoopMod/Testing/DeterministicReplayVerifier.cs)、[`LockstepClock.02_SandboxAndVisualPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs)（`Building` 生成与 `StructureNearEnemiesReplayPatch`）、[`NetCommand.cs`](../src/TABCoopMod/Commands/NetCommand.cs)、[`CoopSessionManager.05_PacketRouterAndChecksum.cs`](../src/TABCoopMod/Sync/CoopSessionManager.05_PacketRouterAndChecksum.cs) |
+| **Phase 2（经济/队列/建筑异步对齐）** | ✅ 已实装 | [`ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs)（Section 18）、[`StateHasher.cs`](../src/TABCoopMod/Determinism/StateHasher.cs)（`FlagStructure`、`ProdQueueSample`）、[`GameBridge.03_CommandsAndAsyncPatching.cs`](../src/TABCoopMod/Core/GameBridge.03_CommandsAndAsyncPatching.cs)（`AddLevelResourceDelta`、`Read/ApplyOrdersQueuedCommandIds`、`RefreshCommandPanel`、`PlaceSyncedStructure`、`DestroySyncedExtraStructure`）、[`CoopSessionManager.06_AsyncAlignDrain.cs`](../src/TABCoopMod/Sync/CoopSessionManager.06_AsyncAlignDrain.cs)（`AsyncEconFallbackStreak = 6`、`flags` bit 3~5、`[AsyncEconAlign]` / `[AsyncProdAlign]` / `[AsyncStructAlign]`） |
+| **Phase 3（战斗目标/小批量补生）** | ✅ 已实装 | [`GameBridge.03_CommandsAndAsyncPatching.cs`](../src/TABCoopMod/Core/GameBridge.03_CommandsAndAsyncPatching.cs)（`GetEntityCombatAndMoveTargets`、`TryAlignEntityCombatAndMoveTarget`、`TryCaptureDynamicSpawnMeta`、`SpawnSyncedDynamicEntity` 及 `350ms` `DXClip` 淡入 / 僵尸 `Opacity=0` + `CInvisibleWhenNotWatched`）、[`CoopSessionManager.06_AsyncAlignDrain.cs`](../src/TABCoopMod/Sync/CoopSessionManager.06_AsyncAlignDrain.cs)（`flags` bit 6~7、`1..32` 按 ID 升序补生、`TargetFixes` 保护本地直控单位、`[AsyncSpawnAlign]`） |
 
 ### 已跑通验证项（2026-11-19）
 - **Release 编译**：`dotnet build src/TABCoopMod/TABCoopMod.csproj -c Release` — `0 警告 0 错误`。

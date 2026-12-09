@@ -1,8 +1,9 @@
 # 09 — 多人执政官模式（Archon Mode）生存新局平衡性设计论证与留档
 
 > **整理日期**: 2026-11-14（2026-11-15 更新实装、IL 边界修正与全图对比结果）
-> **状态**: 已实装并完成双开与 4 场景全图视觉验收（默认 `Co-op Balanced`，可在等候大厅切换 `Vanilla`）
-> **适用范围**: 仅针对多人联机下 **新建生存模式（New Survival Game）**；**现有存档加载（Load Save）** 与 **自定义地图（Custom Map）** 维持 $100\%$ 原版不做改动。
+> **状态**: **✅ 已实装并完成双开与 4 场景全图视觉验收**
+> **时效与演进标识（截至 `v0.3.0+`）**: 本文档推导的 2P `NCells=280` / 3P `NCells=304` 执政官「联机均衡」参数已作为基础实现落地；后续 **`v0.2.20`** 将大厅预设从二档（`Balanced / Vanilla`）扩展为三档（**`Balanced` / `BalancedPlus` / `Vanilla`**）——默认 `Balanced` 采用温和后置波次浓缩，高强度早期+后期精英升格保留在 `BalancedPlus`（执政官 `BalancedPlus` 亦开启 [`docs/25`](25_COOP_TECH_MOBILITY_AND_AOE_BALANCE_DESIGN.md) 联机扩展科技树）。独立基地多阵营模式（`360 / 416` 格）平衡设计详见 [`docs/14`](14_MULTI_FACTION_MODE_DESIGN_AND_ROADMAP.md) 与 [`docs/16`](16_ZOMBIE_PROMOTION_BTK_AND_DENSITY_OPTIMIZATION.md)。
+> **适用范围**: 仅针对多人联机下 **新建生存模式（New Survival Game）**（`IsModCreatedLevel == true`）；**现有存档加载（Load Save）** 与 **自定义地图（Custom Map）** 维持 $100\%$ 原版不做改动。
 
 ---
 
@@ -163,7 +164,7 @@
 ### 5.1 核心实现文件
 - [`Sync/CoopBalanceManager.cs`](../src/TABCoopMod/Sync/CoopBalanceManager.cs)：负责档案计算（2P `NCells=280` / 3P `NCells=304`）、生成期 `ZXMapTheme` 临时改写与 `finally` 还原、按面积缩放的游荡密度/精英/宝箱、半径放大的 `DoomVillagesSize`、`+2R` / `+2R+1S` 分簇出兵、`CommandCenterExtraWorkers/Food` 补偿与前后段 `ZXLevelEvent` 缩放。
 - [`Patches/SurvivalBalancePatch.cs`](../src/TABCoopMod/Patches/SurvivalBalancePatch.cs)：在房主新建生存生成阶段挂载 `Prefix`/`Postfix`/`Finalizer` 驱动，并通过 `[HarmonyTranspiler]`（实机日志 `doom=1, raven=1`）将 `MapGenerator.#=zEzgd90E=` 在 `gridNCells=512` 下的未缩放外环距离上限重写为按 `TargetNCells` 等比缩放的基准值（`GetEffectiveDoomVillageMaxDistBase`：`280 -> 74`、`304 -> 81`；`GetEffectiveQuarterNCells`：`280 -> 70`、`304 -> 76`）。
-- [`UI/CoopLobbyWindow.cs`](../src/TABCoopMod/UI/CoopLobbyWindow.cs) 与 [`Sync/CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs)：等候大厅新增房主可切换、客机只读同步的预设按钮（`Co-op Balanced` / `Vanilla`）。
+- [`UI/CoopLobbyWindow.cs`](../src/TABCoopMod/UI/CoopLobbyWindow.cs) 与 [`Sync/CoopSessionManager.02_LobbyAndSessionSetup.cs`](../src/TABCoopMod/Sync/CoopSessionManager.02_LobbyAndSessionSetup.cs)：等候大厅新增房主可切换、客机只读同步的预设选项（最初为 `Co-op Balanced` / `Vanilla`，`v0.2.20` 起扩展为 `Balanced` / `BalancedPlus` / `Vanilla`）。
 
 ### 5.2 同一种子全图对比实测（`reports/panorama_comparison.html`）
 使用 [`scripts/generate_panorama_comparisons.ps1`](../scripts/generate_panorama_comparisons.ps1) 生成同一种子下 Vanilla 与 Co-op 的全图全景对比与定量指标（见 [`reports/panorama_metrics.json`](../reports/panorama_metrics.json) 与 [`reports/panorama_comparison.html`](../reports/panorama_comparison.html)）：

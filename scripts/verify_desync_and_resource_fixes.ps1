@@ -8,7 +8,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "_resolve_paths.ps1")
 $GameDir = Resolve-TabGameDir $GameDir
 $savesDir = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "My Games\They Are Billions\Saves"
-$backupDir = "D:\TAB_Saves_Backup\20261127_verify"
+$backupDir = "D:\TAB_Saves_Backup"
 
 function Invoke-Control {
     param([int]$Port, [string]$Cmd, [hashtable]$Params = @{}, [int]$TimeoutMs = 15000)
@@ -369,7 +369,7 @@ finally {
     Get-Process *TheyAreBillions* -ErrorAction SilentlyContinue | Stop-Process -Force
     Get-ChildItem -Path $savesDir -Filter "tabcoop_fix_verify*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     if (Test-Path $backupDir) {
-        Get-ChildItem -Path $backupDir | ForEach-Object {
+        Get-ChildItem -Path $backupDir -File -Filter "bench_900_mf3p_sep.*" | ForEach-Object {
             $dst = Join-Path $savesDir $_.Name
             if (-not (Test-Path $dst)) {
                 Copy-Item $_.FullName -Destination $dst -Force

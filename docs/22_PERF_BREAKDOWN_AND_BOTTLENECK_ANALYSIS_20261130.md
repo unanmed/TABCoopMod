@@ -1,6 +1,8 @@
 # 22 — `v0.2.16` 性能退化复盘、全链路计算耗时拆解与当前瓶颈分析（2026-11-30）
 
-> **对应版本基线**：`v0.2.17`（Release 编译 `0 警告 0 错误`，`GameBridge 0 missing (verified=291)`，`Classes OK=166, failed-tolerant=0`）
+> **时效状态（截至 `v0.3.0+`）**：`v0.2.16` 性能退化已于 `v0.2.17` 彻底根除；本文第 2~4 节梳理的大图后期瓶颈随后已由 [`docs/23`](23_ZOMBIE_DORMANCY_AND_TIERED_SIM_LOD_PLAN.md)（Stage 5 休眠与 LOD）、[`docs/24`](24_HETEROGENEOUS_CPU_AUDIT_AND_SWARM_BOTTLENECK_NOTES.md)（`PrecomputedPerceptionManager` 四重门控）与 [`docs/26`](26_SWARM_ALGORITHMIC_OPT_AB_BENCHMARK.md)（`v0.3.0` `M1~M6` 算法替换，且因实测收益为负已默认关闭 `M4-Precomp`）全面攻克。
+>
+> **对应历史基线**：`v0.2.17`（Release 编译 `0 警告 0 错误`，`GameBridge 0 missing (verified=291)`，`Classes OK=166, failed-tolerant=0`；当前 `v0.3.0+` 基线为 `verified=403, Classes OK=220`）
 > **实测对照存档**（单机双开 2 实例同跑，开启 `TABCOOP_PERF_DIAG=1` 连续 60-tick 窗口采样）：
 > - `6666_Backup.zxsav`：基地成形局，总实体 `48,018` / 活跃更新实体 `10,240` / 动态物理刚体 `8,822` / 建筑 `204`
 > - `servivalm2.zxsav`：独立基地高压尸潮局（`512×512` 大图，开启战争迷雾），总实体 `84,823` / 活跃更新实体 `21,434` / 动态物理刚体 `21,020`

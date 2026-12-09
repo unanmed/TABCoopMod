@@ -1317,7 +1317,7 @@ namespace TABCoopMod.Sync
             }
         }
 
-        public static ulong ComputeEconomyHash(bool includeStock = true)
+        public static ulong ComputeEconomyHash(bool includeStock = true, bool includeDerivedSupplyNeed = true)
         {
             if (!IsInitialized) return 0UL;
             FlushActiveOwnerFromLevelState();
@@ -1340,12 +1340,15 @@ namespace TABCoopMod.Sync
                     h = Mix(h, (uint)e.Iron);
                     h = Mix(h, (uint)e.Oil);
                 }
-                h = Mix(h, (uint)e.FoodSupply);
-                h = Mix(h, (uint)e.FoodNeeded);
-                h = Mix(h, (uint)e.WorkersSupply);
-                h = Mix(h, (uint)e.WorkersNeeded);
-                h = Mix(h, (uint)e.EnergySupply);
-                h = Mix(h, (uint)e.EnergyNeeded);
+                if (includeDerivedSupplyNeed)
+                {
+                    h = Mix(h, (uint)e.FoodSupply);
+                    h = Mix(h, (uint)e.FoodNeeded);
+                    h = Mix(h, (uint)e.WorkersSupply);
+                    h = Mix(h, (uint)e.WorkersNeeded);
+                    h = Mix(h, (uint)e.EnergySupply);
+                    h = Mix(h, (uint)e.EnergyNeeded);
+                }
                 h = Mix(h, (uint)e.FoodReserved);
                 h = Mix(h, (uint)e.WorkersReserved);
                 h = Mix(h, (uint)e.EnergyReserved);

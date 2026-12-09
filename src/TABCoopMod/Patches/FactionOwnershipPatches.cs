@@ -638,7 +638,12 @@ namespace TABCoopMod.Patches
             var baseMethod = AccessTools.Method(tEntity, ObfuscatedSymbols.Method_ZXEntity_TransferUpgradeState, new[] { tEntity });
             if (baseMethod != null) yield return baseMethod;
 
-            foreach (Type t in GameBridge.GameAssembly.GetTypes())
+            Type[] types;
+            try { types = GameBridge.GameAssembly.GetTypes(); }
+            catch (ReflectionTypeLoadException rtle) { types = rtle.Types; }
+            if (types == null) yield break;
+
+            foreach (Type t in types)
             {
                 if (t == null || t == tEntity || !t.IsSubclassOf(tEntity)) continue;
                 var m = t.GetMethod(
@@ -790,6 +795,7 @@ namespace TABCoopMod.Patches
             }
 
             CoopTechManager.NotifyEntityDeadOrDisposed(__instance.ID);
+            GameBridge.MarkEnhancersDirty(__instance);
 
             if (!CoopSessionManager.IsMultiFactionActive)
             {
@@ -922,8 +928,14 @@ namespace TABCoopMod.Patches
         public static bool Prefix(DXComponent __instance)
         {
             var cc = __instance?.Entity;
-            if (cc == null || cc.Disposed || !GameBridge.IsCommandCenter(cc))
+            if (cc == null || cc.Disposed)
                 return true;
+
+            if (!GameBridge.IsCommandCenter(cc))
+            {
+                GameBridge.AbortActiveRepairOnBuildingInfection(cc);
+                return true;
+            }
 
             // Client never autonomously infects or ends the match on a CommandCenter: wait for Host's
             // lockstep SyncCommandCenterState (repairable infection) or LevelEnd (final defeat).

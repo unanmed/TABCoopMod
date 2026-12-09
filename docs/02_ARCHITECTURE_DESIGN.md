@@ -95,45 +95,35 @@
    - `ZXBehaviourRunRngScopePatch`（`DynamicMethod TABCoop_GetBehavOwnerEntityId`）将 `ZXBehaviour.Run()` 内的行为随机调用拦截到基于 `(SyncedRandomSeed, SimTick, Entity.ID, drawIdx)` 的无状态 SplitMix64 序列，消除单个游荡僵尸消耗共享 RNG 造成的级联漂移。
    - `LockstepClock` 对 `DXRandom.Global` 按上下文分流（`synced` / `aux` / `render`）；同步重置 `DXLevel.Random`、`SysColonists` 游标与列表、`BHFarmer` 农田选格随机，并隔离音频（`AudioRngIsolationPatch`）、纯视觉特效与告警（`VisualVfxIsolationPatch`）、帧时间冻结（`GameTimeIsolationPatch`）、视口精灵拉取（`CSpritePullIsolationPatch` / `CMovableSpriteProgressSyncPatch`）的污染；同时通过 `SetCameraVisualPassPatch` / `UpdateVisibleCellsVisualPassPatch` 全场景插值（含 `CShadow`、Z 深度与视觉 `GameTime` 余数，位置纠偏残差按 `VisualSnapExpireMs = 600.0`、`VisualSnapTauMs = 180.0` 指数衰减）与 `SmoothCameraPanPatch` 保障渲染帧间移动与平移平滑。
 
-### 3.5 `StateHasher` v3（60-Tick 均摊、顺序无关校验与非对局实体过滤）
-- FNV-1a 64 位校验（`HashVersion = 3`），通过 `IncrementalEpochHasher` 按 `entity.ID % 60` 均摊到连续 60 个 `SimTick` 计算，覆盖资源、预留、实体坐标（精确与粗粒 `CoarsePos`）、生命值、僵尸仇恨签名（`AggroZombieCount` / `ZombieAggroChecksum`）、投射物、生产队列及 16 分桶摘要，输出 `HardHash` 与 `FullHash`。
-- 跳过不参与模拟交互的裸 `DXVision.DXEntity`（受击飙血/弹花等纯视觉特效，依赖视野可见性）与 `Raven` 环境飞鸟。
+### 3.5 `StateHasher` v3（60-Tick 均摊与扩展域校验）
+- `IncrementalEpochHasher` 按 `entity.ID % 60` 分摊计算，输出 `HardHash` 与 `FullHash`，并支持 `StateChecksumDetailRequest/Response` 快速局部比对。
+- 排除裸 `DXVision.DXEntity`、`Raven`、高位 UI ID（`Bit 63`）以及已死亡僵尸（`isZombie && lifeValue <= 0`，消除尸体 6 秒淡出回池计时差导致的实体数误报）；补充 `CommandCenterStateHash`、结构性 `ReservationChecksum` 分离（小额在途自动维修波动交由 `AsyncEconAlign` 静默收敛）、Multi-Faction 账本/奇观摘要及 `CoopTechManager.ComputeHash()`。
 
 ---
 
-## 4. 指令拦截与无状态回放系统（Command Interception & Replay）
+## 4. 指令拦截、多阵营业务与双模式同步（`Patches/`, `Commands/`, `Sync/`）
 
-### 4.1 拦截点（`Patches/`）
-- **`CommandInterceptorPatch.cs`**：拦截 `Build`/`EntityBonusCreation` 建造放置与奖励单位取出、`ZXSystemGameLevel` 群体移动（`#=zQp2M56bpPd9jmiNkVA==` / `#=zgn6bDkSd9MGS3$WvAQ==`）、通用命令 `ZXCommand.#=zfmgzkuw=`、取消当前命令（`#=zWGiN6nrTv8Dp`）与取消队列槽位（`#=z8g7GC7xLrr8j`）。对建造拦截增加 `CanExecuteCommandOnEntity`、`CanPlaceBuildingAtTarget`、本地挂起建造幽灵框与 8 项资源预扣（`CanAffordWithPending`）、`_recentLocalBuilds` 短窗面积去重以及 0ms 单位语音确认（回放期屏蔽重复音效）；针对 `EntityBonusCreation` 与 `ExtractFromUnitHolderSlot` 携带真实 `NSlot`/`EntityTypeName` 实现槽位敏感回放；所有守卫均排除回放期、生产队列自动推进（`#=zrz2EI1A=`）、确定性逻辑帧内部 AI 调用以及非玩家阵营，且严禁对内部类型调用 `HasComponent<T>()`。
-- **`PauseAndSpeedInputPatch.cs`**：从 `ZXSystemGameLevel.OnKeyDown` / `OnKeyUp` 拦截暂停键（通过 `GameBridge.IsKeyBoundToCommand(__0, ZXKeyboardCommand.Pause, DXKeys.Space)` 动态查询玩家当前的 `Standard`/`CameraWASD`/`Custom` 暂停键绑定，不硬编码空格）与 `+`/`-` 倍速键，交由 `PauseSyncController` 与 `CommandInterceptor.Dispatch` 处理。
-- **`MayorSyncPatch.cs`**：Hook `ZXMayor.#=zPTw8CXGE0RqF` 与 `ShowMayorSelection`（`MayorModalTrackerPatch`），弹出前按 `(SyncedRandomSeed, mayorLevel)` 重设 `DXLevel.Current.Random` 确保双端候选池完全一致，带四重守卫与 `mayorLevel` / `MayorStates` 幂等去重；客机收到包含 `MayorVoteOrSelect` 的 `TurnInputBroadcast` 时立即调用 `CloseActiveMayorWindow()` 与 `NotifyRemoteMayorCommitted()` 关闭对端弹窗并抑制未弹出延迟窗口，配合 `OnFrameTick` 在本地模态暂停期主动冲刷已就绪指令。
-- **`LevelEndSyncPatch.cs`**：Hook 房主 `TriggerGameEnd` / `ShowCampaignEnd`（并在 `OnFrameTick` 兜底轮询 `IsLevelEnded()`），权威广播 `PacketType.LevelEnded` 使客机同步进入 `游戏结束` 结算且抑制 `HostPauseKeepalive` / `Tick gate waiting` 误报；`LockstepClock` 在 `Paused` / `!CurrentGameSystem.Enabled` / `IsLevelEnded()` 时停步且 `ReturnToMainMenuPatch` 清理结束画面渐变特效 `#=z40N_lqqB8daJ` 与残留 `WaitCursor`，防止结束界面退出卡死与沙漏光标锁死。
+### 4.1 指令拦截与增强（`Patches/`）
+- **`CommandInterceptorPatch.cs`**：拦截建造（`Build`/`EntityBonusCreation`）、群体移动、`ZXCommand.#=zfmgzkuw=`（无条件抑制组命令后续冗余个体执行，根治 `A` 键攻击移动覆盖）、取消命令与队列槽位；带本地建造幽灵框、8 资源预扣与 0ms 音效；支持 `ExtractFromUnitHolderSlot`（携带目标兵 ID 与阵营双鉴权，配合 [`TowerGarrisonManager`](../src/TABCoopMod/Sync/TowerGarrisonManager.cs) 实现原生确定性一键上塔/撤兵）。
+- **`PauseAndSpeedInputPatch.cs` / `MayorSyncPatch.cs` / `LevelEndSyncPatch.cs`**：分别接管动态键位查询后的暂停/倍速/上塔热键（兼容原版及 `TABHelper` 共存）、市长同池抽样与自动关窗/多阵营按人口比例分配（`100%/ceil(x/2)`）、胜负权威广播与退局清理。
+- **多阵营、平衡与扩展科技补丁**：[`SurvivalBalancePatch.cs`](../src/TABCoopMod/Patches/SurvivalBalancePatch.cs)（`Balanced/BalancedPlus/Vanilla` 与流亡重整）、[`MultiBaseMapGenerator.cs`](../src/TABCoopMod/Sync/MultiBaseMapGenerator.cs)（多基地分叉生成与自定义地图适配）、[`FactionOwnershipPatches.cs`](../src/TABCoopMod/Patches/FactionOwnershipPatches.cs)（阵营归属与视野/告警隔离）、[`FactionEconomyAndWonderPatches.cs`](../src/TABCoopMod/Patches/FactionEconomyAndWonderPatches.cs)、[`EnergyGridMultiBasePatch.cs`](../src/TABCoopMod/Patches/EnergyGridMultiBasePatch.cs)、[`CoopTechPatches.cs`](../src/TABCoopMod/Patches/CoopTechPatches.cs)、[`WorldSpawnSchedulePatches.cs`](../src/TABCoopMod/Patches/WorldSpawnSchedulePatches.cs) 与 [`MultiWaveSwarmPatches.cs`](../src/TABCoopMod/Patches/MultiWaveSwarmPatches.cs)。
 
-### 4.2 无状态回放与暂停微操（`NetCommand.cs` & `CoopSessionManager.cs`）
-- `CommandExecutor` 全量使用 `object` + `GameBridge` 反射，**绝不读取或修改 `CSelectable`**；执行期间临时模拟指令携带的 `IsShiftQueued` 按键状态并带有 `_executionDepth` 递归深度保护。`ExecuteSingleOrBatchCommand` 支持按 `BuildingTypeName + QueueSlotIndex` 精确解析槽位敏感指令并在取出奖励单位后立即 `FlushStartFramePostMethods()`；`ExecutePlaceBuilding` 为 `IsBonusBuilding` 校验剩余次数并调用 `ConsumeBonusEntityByType`，普通建造在执行前复验 `CanExecuteCommandOnEntity` + `CanPlaceBuildingAtTarget` 并在落盘后立即 `FlushStartFramePostMethods()` 刷新网格占位，保证并发建造不重复扣费。
-- **暂停态实时微操**：当 `LockstepClock.PausedBySession == true` 或本地模态弹窗打开时，`UpdateGameLogic` 不触发，由 `CoopSessionManager.OnFrameTick()` 在 `RunInDeterministicContext` 保护下对冻结的当前 `pausedTick` 主动调用 `FlushDueTurnCommands(pausedTick)`，从而在暂停下即时执行建造/拉兵/训练/解暂/市长选择指令并立即渲染上屏。
-
----
-
-## 5. 内存存档流同步、反压流控与 `Auto-resync`
-
-1. **同名 `.zxcheck` 校验、重载屏障锁与乱序分片重组**：
-   - 引擎 `ReadSaveFile` 校验存档时将 `.zxcheck` 与 `.zxsav` 文件名绑定。Host 与 Client 统一读写 **`coop_host_snapshot.zxsav` / `coop_host_snapshot.zxcheck`**。
-   - 客机使用 `Dictionary<int, byte[]>` 按分片索引缓冲重组，容忍传输抖动重排；Host 与 Client 在快照导出、自重载与等待 `SnapshotLoadedAck` 的屏障期内统一锁定 `DXGame.InputEnabled = false` 并在指令拦截层拒绝操作，彻底杜绝等待队友期间建造引发开局即分叉。
-2. **浅调用栈导出/加载与局内本地编队保留**：
-   - `OnLevelLoadComplete`（`ZXSystemGameLevel.#=zwK_pUIeRBpbp`）或收到分片后只设置 `_pendingHostSnapshotExport` / `_pendingClientSnapshotLoadPath` 标志，统一延迟到下一帧 `CoopSessionManager.OnFrameTick()` 顶层浅栈执行 `WriteSaveFile` / `LoadSaveFileAndEnter`。
-   - 为避免局内 `Auto-resync` 替换 `ZXLevelState` 冲掉玩家各自的 `1~8` 本地编队，`CoopSessionManager` 以 `_hasEnteredSyncedLevelInMatch` 门控仅在局内重同步前调用 `GameBridge.CaptureSelectionGroupEntityIds()` 备份，并在 `OnLevelLoadComplete` 调用 `RestoreSelectionGroupEntityIds()` 还原并刷新左下角编队 HUD 槽位。
-3. **无焦点淡入推进与 `CShadow` NRE 修复**：
-   - 客机加载期间强制 `Focused = true` 并每帧调用 `GameBridge.KickLoadingFade()` 推进原生黑屏淡入动画，使 `loadAction` 顺利执行。
-   - 调用读档前执行 `GameBridge.PrepareForProgrammaticLoad()`：显式将旧 `CurrentGameSystem.Enabled = false`、置 `Paused = true` 并调用 `ClearEntities()`，补齐原版 `LoadGameAndEnter` 第 229 行 `== null` 空判写反导致的二次读档 `CShadow` `NullReferenceException`。
-4. **周期校验、自适应延迟、主机反压与 `Auto-resync`**：
-   - Host 通过 `RttPing/RttPong`（优先采用 `DirectFastPath` 线速 RTT 与快降慢升 EWMA `0.40`/`0.14`）动态调整 `InputDelayTicks (1..4)`，并通过 `RttPong` / `AllyCursorAndCamera` / `ClientInputReport` 实时收集 `ClientSimTick`，由 `GetHostPaceAdjustment` 在客机落后 `>=5t`（`1.15x, max=2`）、`>=6t`（`1.38x, max=1`）、`>=9t`（暂停推进，带 `3.5s` 失联保护）实施平滑反压，防止慢机积压数秒操作延迟。
-   - 每 60 逻辑帧比对 `StateHash`；默认 `async_align` 模式下，通过 `TrySendPosDriftSync` / `OnPosDriftSyncChunkReceived` 将高频血量/击杀修正（`2s`）与低频软位置对齐（`8s`、`MinAsyncPosSnapCells = 0.50f`、单实体 `180 tick` 冷却去抖）解耦，并结合 `_unitOwnership` 租约（300t TTL / 90t 闲置）保护客机自控单位免被拉回、由客机随 `StateChecksumReport` 捎带反向轻量对齐；同时仅当 `missingOnHost <= 8 && missingOnClient <= 4` 时执行补杀以防 ID 偏移误杀尸潮，收紧 `entityTol = Clamp(EntityCount/1000, 12..30)` 与 `MissingOnClient >= 10`（连续 4 次，`30s` 结构冷却）触发 `Auto-resync`。
+### 4.2 紧凑指令序列化、多阵营状态机与暂停微操
+- [`NetCommand.cs`](../src/TABCoopMod/Commands/NetCommand.cs) 支持 `NetCommandType 0..19`（含多阵营转账、奇观众筹、实体/物理同步与定时刷怪事件指令），并默认开启 `UseCompactWireFormat = true`（位掩码 + ZigZag Varint + 增量 `ExecutorEntityIds`）削减网络包体积。
+- `CommandExecutor` 全量使用 `object` + `GameBridge` 反射，**绝不读取或修改 `CSelectable`**；暂停期间由 `CoopSessionManager.OnFrameTick()` 在冻结拍即时执行微操并立即渲染上屏。
 
 ---
 
-## 6. 协同 UX 渲染（`UI/`）
+## 5. 双传输升级、快照流与分层纠偏（`Networking/`, `Sync/`）
 
-- **联机等候大厅与菜单生命周期（`CoopLobbyWindow.cs` & `MainMenuPatch.cs`）**：在主菜单注入 `CO-OP MULTIPLAYER` 按钮、`MainMenuOnLoadCompletePatch` 与 `ReturnToMainMenuPatch`，基于原版 `ZXWindow(BigWindow)` 与 `ZXButtonSteam` 构建入口探测视图与 3 槽位等候房间（切换文本/颜色前先清理 `DXTextObject.Image` 避免 `Direct3DEx` 下 `ReLoadInGPU()` 纹理斜切），并在客机全员就绪后通过反射复用单人模式的读档/新建生存/自定义地图弹窗，取消选图或从局内返回主菜单时保留网络连接自动重开大厅。
-- **小地图队友视野框（`AllyOverlayRenderer.cs` → `AllyMiniMapOverlayPatch`）**：Hook `OMiniMap.OnRender` Postfix，为队友创建带 `DXImage.FromColor(Color.Transparent)`、`Z = 1001`、`PixelAligned = true` 与 `2px` 边框的 `DXObject`，通过 `DXHelper_Rectangle.ChangeCoordinates(ally.CameraWorldArea, PlayableArea, miniMap.InnerArea)` 实时更新。
-- **暂停提示与 3 秒恢复倒计时（`PauseSyncController.cs`）**：暂停横幅使用 `durationMs = 0` 确保暂停帧立即 100% 不透明显示；恢复倒计时在 `DXIsometricGridObject.Current` 上挂载顶居中固定像素 `DXTextObject`（`Resume in 3/2/1...`），解冻时立即移除。
+1. **多传输加速架构**：`SteamP2PTransport`（3 通道隔离 + 版本/子模组门控）之上叠加 `DirectFastPathManager`（双栈 UDP 直连 + 64-bit SACK + 退避熔断回退）与 **`LanTcpUpgradeManager`**（`v0.2.21` 局域网/直连高吞吐 TCP 升级通道），并由 **`MultipathCmdSequencer`**（`v0.2.23`）对高频指令通道提供双路序偶保活、去重与乱序平滑重排序。
+2. **浅栈快照流与本地编队保护**：`coop_host_snapshot.zxsav/.zxcheck` 支持高速分片广播与 `SnapshotChunkRequest` 缺片精准重传；屏障期内统一锁定 `InputEnabled = false`；局内重同步仅在 `_hasEnteredSyncedLevelInMatch` 门控下备份并在 `OnLevelLoadComplete` 还原本地 `1~8` 编队，初次加入则主动清零主包自带编队。
+3. **平滑反压与 L1/L2/L3 分层自愈**：Host 结合直连 RTT 与 `ClientSimTick` 实施平滑反压；运行期采用 **L1（`PosDriftSync`、`FactionUnitPosSync 0x38`、`ClientZombieKill 0x39`、`HostBossFastSync 0x3B`、`ZombieMidpointSync 0x37`）→ L2（`L2ManualResyncAdvisory` 非阻断提示）→ L3（`Auto-resync` / `ManualResyncRequest`）** 三层机制在长局大地图与跨机异构 CPU 间保持零卡顿高同步率。
+
+---
+
+## 6. 协同 UX 与原生控件库（`UI/`）
+
+- **[`NativeUiToolkit.cs`](../src/TABCoopMod/UI/NativeUiToolkit.cs) & [`CoopLobbyWindow.cs`](../src/TABCoopMod/UI/CoopLobbyWindow.cs)**：封装与游戏原版完全一致风格的面板、标签、列表与状态指示组件，实现传统 RTS 3 槽位等候大厅（模式切换、三档预设、席位交换、子模组红绿灯审计、Chaos 调试与链路/RTT 实时监控）以及复选菜单生命周期恢复；局内失联时展示 [`DisconnectNoticeOverlay.cs`](../src/TABCoopMod/UI/DisconnectNoticeOverlay.cs)。
+- **[`AllyOverlayRenderer.cs`](../src/TABCoopMod/UI/AllyOverlayRenderer.cs) & [`MultiFactionPanel.cs`](../src/TABCoopMod/UI/MultiFactionPanel.cs)**：渲染小地图队友视野框、地面队友标记与建筑待建幽灵、[`ResumeCountdownToggleButton.cs`](../src/TABCoopMod/UI/ResumeCountdownToggleButton.cs) 与 [`AllyAlertToggleButton.cs`](../src/TABCoopMod/UI/AllyAlertToggleButton.cs) 快捷开关、[`PerfOverlayRenderer.cs`](../src/TABCoopMod/UI/PerfOverlayRenderer.cs) / [`ManualSyncButton.cs`](../src/TABCoopMod/UI/ManualSyncButton.cs) / [`SnapshotProgressOverlay.cs`](../src/TABCoopMod/UI/SnapshotProgressOverlay.cs)，以及按 **`F7`** 唤出的多阵营资源贸易与奇观众筹面板（配合 [`WonderCrowdfundManager.cs`](../src/TABCoopMod/Sync/WonderCrowdfundManager.cs)）。
+- **[`PauseSyncController.cs`](../src/TABCoopMod/Sync/PauseSyncController.cs)**：暂停横幅（`durationMs = 0`）与可开关顶居中 3 秒恢复倒计时悬浮框。

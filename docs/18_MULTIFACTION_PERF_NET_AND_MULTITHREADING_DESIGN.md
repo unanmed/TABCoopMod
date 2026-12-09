@@ -2,6 +2,7 @@
 
 **版本日期**：2026-11-22  
 **适用版本**：`TABCoopMod v0.2.5+`（目标游戏：`They Are Billions v1.0.14.29`, `.NET Framework 4.6 x64`）  
+**时效与演进状态（截至 `v0.3.0+`）**：本文档中的网络二进制压缩、物理/逻辑分流与 Stage 1~3 多线程优化已于 `v0.2.5 ~ v0.2.8` 落地；后续演进为 [`docs/19`](19_DETERMINISTIC_RNG_AND_FORK_JOIN_MULTICORE_PLAN.md)（无状态 RNG + Fork-Join）、[`docs/20`](20_EXTREME_SWARM_SIMPLIFICATION_AND_TASK_SPLITTING_PLAN.md)（Stage 4）、[`docs/23`](23_ZOMBIE_DORMANCY_AND_TIERED_SIM_LOD_PLAN.md)（Stage 5 休眠与 LOD）与 [`docs/26`](26_SWARM_ALGORITHMIC_OPT_AB_BENCHMARK.md)（`v0.3.0` 算法替换 `M1~M6`）。注：后续源码重构已将 `GameBridge.cs`/`LockstepClock.cs`/`CoopSessionManager.cs` 拆分为 partial 分片。  
 **前置参考**：
 - [`docs/08_RTS_SYNC_COMPARISON_AND_FUTURE_OPTIMIZATIONS.md`](08_RTS_SYNC_COMPARISON_AND_FUTURE_OPTIMIZATIONS.md)
 - [`docs/14_MULTI_FACTION_MODE_DESIGN_AND_ROADMAP.md`](14_MULTI_FACTION_MODE_DESIGN_AND_ROADMAP.md)

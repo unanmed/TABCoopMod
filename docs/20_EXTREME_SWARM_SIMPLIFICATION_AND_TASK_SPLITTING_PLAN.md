@@ -3,6 +3,7 @@
 **版本日期**：2026-11-24  
 **适用基线**：`TABCoopMod v0.2.6+`（已完成 `docs/19` Stage 1~3 及反向 Dijkstra 流场 `FlowField` + 连通分量 `CompMap` 优化）  
 **目标游戏**：`They Are Billions v1.0.14.29`（`.NET Framework 4.6 x64`）  
+**时效与演进状态（截至 `v0.3.0+`）**：Stage 4A~4D 已于 `v0.2.6+` 落地；后续 [`docs/23`](23_ZOMBIE_DORMANCY_AND_TIERED_SIM_LOD_PLAN.md)（Stage 5 休眠与 LOD）、[`docs/24`](24_HETEROGENEOUS_CPU_AUDIT_AND_SWARM_BOTTLENECK_NOTES.md)（四重门控预计算感知）与 [`docs/26`](26_SWARM_ALGORITHMIC_OPT_AB_BENCHMARK.md)（`v0.3.0` 算法替换，其中并行感知预计算 `M4-Precomp` 因实测净负收益默认关闭）进一步演进了本层架构。下文第 6.1 节源码链接已同步指向拆片后的文件。  
 **前置参考**：
 - [`docs/02_ARCHITECTURE_DESIGN.md`](02_ARCHITECTURE_DESIGN.md)
 - [`docs/18_MULTIFACTION_PERF_NET_AND_MULTITHREADING_DESIGN.md`](18_MULTIFACTION_PERF_NET_AND_MULTITHREADING_DESIGN.md)
@@ -357,7 +358,7 @@ sequenceDiagram
 
 ### 6.1 实际落地模块与运行时开关
 
-全部代码主要集中于 [`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs)、[`DeterministicTaskPatch.cs`](../src/TABCoopMod/Determinism/DeterministicTaskPatch.cs)、[`TestHarnessConfig.cs`](../src/TABCoopMod/Testing/TestHarnessConfig.cs)，另同步修复了 [`ControlServer.cs`](../src/TABCoopMod/Testing/ControlServer.cs)、[`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs)、[`MultiWaveSwarmPatches.cs`](../src/TABCoopMod/Patches/MultiWaveSwarmPatches.cs) 与 [`TestingLifecyclePatches.cs`](../src/TABCoopMod/Testing/TestingLifecyclePatches.cs) 的逻辑审计缺陷（`GameBridge 0 missing (verified=237)`、`Classes OK=129, failed-tolerant=0`）：
+全部代码主要集中于 `LockstepClock`（[`01_CoreAndWorker`](../src/TABCoopMod/Determinism/LockstepClock.01_CoreAndWorker.cs) / [`05_SpatialGridsAndActiveList`](../src/TABCoopMod/Determinism/LockstepClock.05_SpatialGridsAndActiveList.cs) / [`06_ParallelPerception`](../src/TABCoopMod/Determinism/LockstepClock.06_ParallelPerception.cs)）、[`DeterministicTaskPatch.cs`](../src/TABCoopMod/Determinism/DeterministicTaskPatch.cs)、[`TestHarnessConfig.cs`](../src/TABCoopMod/Testing/TestHarnessConfig.cs)，另同步修复了 [`ControlServer.cs`](../src/TABCoopMod/Testing/ControlServer.cs)、[`CoopSessionManager.06_AsyncAlignDrain.cs`](../src/TABCoopMod/Sync/CoopSessionManager.06_AsyncAlignDrain.cs)、[`MultiWaveSwarmPatches.cs`](../src/TABCoopMod/Patches/MultiWaveSwarmPatches.cs) 与 [`TestingLifecyclePatches.cs`](../src/TABCoopMod/Testing/TestingLifecyclePatches.cs) 的逻辑审计缺陷（`v0.2.6+` 当时为 `GameBridge 0 missing (verified=237)`、`Classes OK=129, failed-tolerant=0`，截至 `v0.3.0+` 已扩增至 `verified=403, Classes OK=220`）：
 
 | 子阶段 | 实际落地实现与核心符号 | 运行时环境开关 |
 | :--- | :--- | :--- |

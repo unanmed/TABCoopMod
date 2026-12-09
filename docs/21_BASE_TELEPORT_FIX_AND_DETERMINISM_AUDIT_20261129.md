@@ -1,6 +1,8 @@
 # 21 — “疑似反盗版家中凭空刷怪”根因复盘、同步加固与剩余非确定性源评估（2026-11-29）
 
-> **对应版本基线**：`v0.2.14` 增量加固（构建 0 警告 0 错误，`GameBridge 0 missing (verified=264)`，`Classes OK=148, failed-tolerant=0`）
+> **时效状态（截至 `v0.3.0+`）**：本文定位的全部同步故障与加固项已自 `v0.2.14` 起陆续落地，后续 `v0.2.15 ~ v0.3.0+` 进一步补充了 `FactionUnitPosSync` / `ClientZombieKill`、因果 GUID 子空间 `0x6000...` 与 `WorldSpawnScheduler` 事件级刷怪调度。注：`logs/` 为当时本地未入库样本日志；后续代码重构中 `GameBridge`/`LockstepClock`/`CoopSessionManager` 已拆分为 partial 分片。
+>
+> **对应历史基线**：`v0.2.14` 增量加固（构建 0 警告 0 错误，`GameBridge 0 missing (verified=264)`，`Classes OK=148, failed-tolerant=0`；当前 `v0.3.0+` 基线为 `verified=403, Classes OK=220`）
 > **分析样本**：
 > - `logs/家中凭空刷怪疑似触发反盗版.log`（客机 `Abuding` 视角，`2560×1440`，第 7 局运行 73 分钟至 Day 46.9）
 > - `logs/家中凭空刷怪疑似触发反盗版2.log`（房主 `Lenovo` 视角，`1920×1080`，与客机 `xing12345` 运行 116 分钟至 Day 49.3）

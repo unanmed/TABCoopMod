@@ -1,9 +1,9 @@
 # 25 — 联机扩展科技树：大图机动性与升格环境 AOE 平衡设计及技术方案
 
-> **整理日期**: 2026-12-03（基于基线 `v0.2.23` 逆向、BTK 测算与实机验证）
-> **状态**: **已实装并通过全链路双开实机验收**（多阵营 `Balanced` + 执政官 `BalancedPlus` + 原版档隔离 + 确定性回放 0 回退；同步修复联机主/客机暂停恢复死锁）
+> **整理日期**: 2026-12-03（基于基线 `v0.2.23` 逆向、BTK 测算与实机验证；**截至 `v0.3.0+` 已正式落地并稳定运行**）
+> **状态**: **已于 `v0.2.24` 实装并通过全链路双开实机验收**（`v0.2.26` 起微调铸造厂「电磁压制」首选槽位 `PreferredPanelPosition = 5` 以避让建筑撤回与高阶单位冲突；`v0.3.0` 进一步补充 `TABModLoader` 双运行时符号适配与 `CoopTechManager` 相关修复）
 > **适用范围**: **仅限 Mod 新建生存地图（`IsModCreatedLevel == true`）** 下的 **多阵营 `Balanced` / `BalancedPlus`** 与 **执政官 `BalancedPlus`** 三档预设；其余预设、单人模式与一切非 Mod 建立地图（原版单人档、自定义 `.zxmap`、创意工坊图、社区挑战）**完全零改动、按钮隐藏、逻辑短路**。
-> **关联文档**: [`14_MULTI_FACTION_MODE_DESIGN_AND_ROADMAP.md`](14_MULTI_FACTION_MODE_DESIGN_AND_ROADMAP.md)、[`16_ZOMBIE_PROMOTION_BTK_AND_DENSITY_OPTIMIZATION.md`](16_ZOMBIE_PROMOTION_BTK_AND_DENSITY_OPTIMIZATION.md)、[`23_ZOMBIE_DORMANCY_AND_TIERED_SIM_LOD_PLAN.md`](23_ZOMBIE_DORMANCY_AND_TIERED_SIM_LOD_PLAN.md)
+> **关联文档**: [`14_MULTI_FACTION_MODE_DESIGN_AND_ROADMAP.md`](14_MULTI_FACTION_MODE_DESIGN_AND_ROADMAP.md)、[`16_ZOMBIE_PROMOTION_BTK_AND_DENSITY_OPTIMIZATION.md`](16_ZOMBIE_PROMOTION_BTK_AND_DENSITY_OPTIMIZATION.md)、[`23_ZOMBIE_DORMANCY_AND_TIERED_SIM_LOD_PLAN.md`](23_ZOMBIE_DORMANCY_AND_TIERED_SIM_LOD_PLAN.md)、[`27_MODLOADER_COMPAT_SUBMOD_AUDITOR_AND_NATIVE_GARRISON.md`](27_MODLOADER_COMPAT_SUBMOD_AUDITOR_AND_NATIVE_GARRISON.md)
 
 ---
 
@@ -244,7 +244,7 @@ flowchart TD
        - `SoldiersCenter`：原版占 `[1,2,3,5,10,11,14,15]` → 分配 **`PanelPosition = 6`**（第 2 行第 1 列）；
        - `AdvancedUnitCenter`：原版占 `[1,2,3,4,5,10,11,14,15]` → 分配 **`PanelPosition = 6`**（第 2 行第 1 列）；
        - `TheTransmutator`：原版占 `[5,10,14,15]` → 分配 **`PanelPosition = 1`**（第 1 行第 1 列）；
-       - `Foundry`：原版 `AvailableCommands` 静态声明了全部 `1..15` 槽（`p1..p4` 经济、`p5:UndoBuilding`、`p6..p9` 防御/奇观、`p10:Repair`、`p11:TechAdvancedUnitCenter/TechMutant`、`p12:TechThanatos`、`p13:TechTitan`、`p14:TechTheTransmutator`、`p15:Destroy`，生存局同时可见不超过 13 个）→ 赋予 **`PanelPosition = 0`**（引擎 `ZXControlCommandsManager` 原生自动顺位填入首个隐藏空槽，实机渲染在第 3 行第 2 列），且在石工坊研出 `TechShockingTower` 前隐藏，**100% 永不撞槽**。
+       - `Foundry`：原版 `AvailableCommands` 静态声明了全部 `1..15` 槽（`p1..p4` 经济、`p5:UndoBuilding`、`p6..p9` 防御/奇观、`p10:Repair`、`p11:TechAdvancedUnitCenter/TechMutant`、`p12:TechThanatos`、`p13:TechTitan`、`p14:TechTheTransmutator`、`p15:Destroy`，生存局同时可见不超过 13 个）→ 最初设计为 `PanelPosition = 0`（自动顺位），**已自 `v0.2.26` 起显式设为 `PreferredPanelPosition = 5`**（见 [`CoopTechManager.cs`](../src/TABCoopMod/Sync/CoopTechManager.cs#L129) 与 `ResolveDynamicPanelPosition` 防撞仲裁），在石工坊研出 `TechShockingTower` 前隐藏，**100% 永不撞槽**。
 
 ---
 
@@ -408,8 +408,8 @@ flowchart TD
 
 - [`src/TABCoopMod/Sync/CoopTechManager.cs`](../src/TABCoopMod/Sync/CoopTechManager.cs)：范围门控（`IsFeatureEnabled`）、4 项科技规格、纯净确定性联合电网镜像（`_realEnergyGrid`）、奇观永久里程碑、`ScriptVariables["TABCoop_CoopTechState"]` 序列化、执政官半油补偿与 `ComputeHash()`。
 - [`src/TABCoopMod/Patches/CoopTechPatches.cs`](../src/TABCoopMod/Patches/CoopTechPatches.cs)：15 个容错 Harmony 补丁类（命令注册、动态防撞槽、`IsVisible`/`CanExecute` 防重、`OnComplete` 永久保留、联合电网同步、`CMovable` 严格加算移速、震荡塔减攻速施加/消费、`CLife` 40% 酸液减伤、`RecalcResources` 多阵营直通 + 执政官半油、训练边际门控与悬停提示）。
-- [`src/TABCoopMod/Core/ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs) & [`src/TABCoopMod/Core/GameBridge.cs`](../src/TABCoopMod/Core/GameBridge.cs)：第 26 节混淆符号、336/336 全绑定自检（`0 missing`）、零反射热路径委托（`_fastMovableDefaultSpeedRatio` / `_fastZombieAddWaitMs`）与静态字段 `GetLevelStateNeedsRecalculateRaw()`。
-- 联动集成：`FactionContextManager.cs`、`WonderCrowdfundManager.cs`、`FactionEconomyAndWonderPatches.cs`、`FactionOwnershipPatches.cs`、`FactionOwnershipTracker.cs`、`CoopSessionManager.cs`、`LockstepClock.cs`、`StateHasher.cs`、`ControlServer.cs`（`coop_tech_diag`）。
+- [`src/TABCoopMod/Core/ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs) & `GameBridge`（[`01_BindingsAndInit`](../src/TABCoopMod/Core/GameBridge.01_BindingsAndInit.cs)、[`06_MultiBaseSwarmAndCoopTech`](../src/TABCoopMod/Core/GameBridge.06_MultiBaseSwarmAndCoopTech.cs)）：第 26 节混淆符号、全绑定自检（`0 missing`，`v0.2.24` 时 `verified=336`，`v0.3.0+` 扩展至 `verified=403`）、零反射热路径委托（`_fastMovableDefaultSpeedRatio` / `_fastZombieAddWaitMs`）与静态字段 `GetLevelStateNeedsRecalculateRaw()`。
+- 联动集成：`FactionContextManager.cs`、`WonderCrowdfundManager.cs`、`FactionEconomyAndWonderPatches.cs`、`FactionOwnershipPatches.cs`、`FactionOwnershipTracker.cs`、`CoopSessionManager`（`01..07_*.cs`）、`LockstepClock`（`01..06_*.cs`）、`StateHasher.cs`、`ControlServer.cs`（`coop_tech_diag`）。
 - 专项自动化回归脚本：[`scripts/verify_coop_tech_tree.ps1`](../scripts/verify_coop_tech_tree.ps1)。
 
 ### 6.2 实机自动化验收结果汇总

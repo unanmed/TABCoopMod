@@ -1,6 +1,6 @@
-# Steam P2P 实测问题与性能瓶颈分析报告（2026-11-21，`v0.2.4`）
+# Steam P2P 实测问题与性能瓶颈分析报告（2026-11-21，`v0.2.4` → `v0.2.5` 修复落地）
 
-> 本文档仅做根因排查与方案设计，**尚未修改任何代码**。待确认各问题优先级与修复方案后再分批实施。
+> **时效状态（截至 `v0.3.0+`）**: **✅ 历史问题排查与阶段性修复归档** —— 本文档第 2~6 节记录 `v0.2.4` Steam P2P 实测问题排查与方案设计；第 8 节记录的 `P0-1/P0-2/P0-3/P1-1/P1-2` 与 `8.3` 奇观工坊前置已于 **`v0.2.5`** 落地并实测通过；后续 `v0.2.6~v0.3.0` 已进一步根治第 6 节最后一波性能瓶颈与多阵营热路径开销（详见 [`18`](18_MULTIFACTION_PERF_NET_AND_MULTITHREADING_DESIGN.md)、[`19`](19_DETERMINISTIC_RNG_AND_FORK_JOIN_MULTICORE_PLAN.md)、[`20`](20_EXTREME_SWARM_SIMPLIFICATION_AND_TASK_SPLITTING_PLAN.md)、[`23`](23_ZOMBIE_DORMANCY_AND_TIERED_SIM_LOD_PLAN.md)、[`26`](26_SWARM_ALGORITHMIC_OPT_AB_BENCHMARK.md)）。
 
 ---
 
@@ -343,6 +343,6 @@
 - **奇观众筹新档位与研究读条全链路实测**：闪电尖塔研究众筹集齐（`12000G/225S/300I/150O`）后双端同步进入 `WonderPhase.Researching`，进度条实时推进并在倒计时结束后双端同步进入 `BuildFunding`（`researchUnlocked=true`，主客机 `wonderHash=0xED7A3EA7C3E437F7` 完全一致）。
 - **UI 实机截图目视核验**：大厅 4 个原生 `ZXComboBox` 下拉栏、奇观众筹 `500/1000` & `50/100` 按钮、研究读条进度条与单位阵营光环均清晰无遮挡、无渲染毛边。
 
-### 8.3 ����о�����ǰ�ã�v0.2.5 �����ύ��
-- ������������о��ڳ��������һδ�������ӵ���ѽ��ɵĶ�Ӧ��������������Զ����ľ�Ĺ�����WoodWorkshop����������ѧԺ��ʯ�Ĺ�����StoneWorkshop����������������쳧��Foundry����δ����ʱ TryContribute/TryWithdraw �ܾ����о�������ͣ�������ʾ [��] �������ʾ��
-- ʵ�⣨1_Backup ˫��������Զ���ѽ����� P2 �ɳ��� +1000G��������������쳧��˫�����أ�GameBridge 0 missing (verified=236)��Classes OK=105��
+### 8.3 奇观研究工坊前置（v0.2.5 后续提交）
+- 三座功能奇观研究众筹需队伍任一未沦陷玩家拥有已建成的对应工坊：观星者望远镜需木材工坊（WoodWorkshop）、不朽者学院需石材工坊（StoneWorkshop）、闪电尖塔需铸造厂（Foundry）；未满足时 TryContribute/TryWithdraw 拒绝，研究读条暂停，面板显示 [锁] 与解锁提示。
+- 实测（1_Backup 双开）：望远镜已解锁且 P2 可出资 +1000G，闪电尖塔无铸造厂被双端拦截，GameBridge 0 missing (verified=236)，Classes OK=105。

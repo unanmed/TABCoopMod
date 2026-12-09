@@ -1,7 +1,7 @@
 # 12 — Steam P2P 实测 Bug 排查与修复记录（2026-11-16，`v0.1.2` / `v0.1.3`）
 
-> **状态**: 本文档记录的 6 项问题已在 `v0.1.2` / `v0.1.3` 修复并实机验证通过；`v0.1.4` ~ `v0.1.7` 的后续修复（市长赠送单位取出与槽位碰撞、客机追帧与主机反压、视口 `ZXMapEvent` ID 漂移、局内重同步保留本地 `1~8` 编队与读取原版暂停快捷键）见 [`06_PROJECT_STATUS.md`](06_PROJECT_STATUS.md) §0 与 §1。
-> **参考日志**: [`logs/TABCoopMod_host_2.log`](../logs/TABCoopMod_host_2.log)、[`logs/TABCoopMod_client_2.log`](../logs/TABCoopMod_client_2.log)、[`logs/TABCoopMod_host_3.log`](../logs/TABCoopMod_host_3.log)、[`logs/TABCoopMod_client_3.log`](../logs/TABCoopMod_client_3.log)
+> **历史修复归档（截至 `v0.3.0+`）**: 本文档记录的 6 项问题已于 `v0.1.2` / `v0.1.3` 修复并经多轮版本持续巩固（截至 `v0.3.0+` 全演进记录见 [`06_PROJECT_STATUS.md`](06_PROJECT_STATUS.md) §0 与 §1）。后续代码重构中 `GameBridge.cs` / `LockstepClock.cs` / `CoopSessionManager.cs` 已拆分为 partial 分片，下文源码链接已重定向至当前对应分片。
+> **参考日志（本地历史归档，`logs/` 目录未入库）**: `logs/TABCoopMod_host_2.log`、`logs/TABCoopMod_client_2.log`、`logs/TABCoopMod_host_3.log`、`logs/TABCoopMod_client_3.log`
 
 ---
 
@@ -27,7 +27,7 @@
      ZXMayor male = ZXMayor.#=zoTuFkHI=.Values.Where(m => m.Level == num && m.Gender == ZXGenderType.Male).RandomElement(DXLevel.Current.Random);
      ZXMayor female = ZXMayor.#=zoTuFkHI=.Values.Where(m => m.Level == num && m.Gender == ZXGenderType.Female).RandomElement(DXLevel.Current.Random);
      ```
-  3. 然而 [`LockstepClock.ReanchorSimulationRngForTick`](../src/TABCoopMod/Determinism/LockstepClock.cs#L500-L516) 会在每个仿真 tick 重新设置 `DXLevel.Current.Random` 的种子（`MixTickSeed(baseSeed, tick, 0x243F6A88u)`）。由于两端墙钟延迟、网络 RTT 或界面模态时机不同，Host 与 Client 执行 `ShowMayorSelection` 时所处的仿真 tick 与 `DXLevel.Current.Random` 序列状态完全不同，导致抽取到的男女市长不同。
+  3. 然而 [`LockstepClock.ReanchorSimulationRngForTick`](../src/TABCoopMod/Determinism/LockstepClock.01_CoreAndWorker.cs#L996) 会在每个仿真 tick 重新设置 `DXLevel.Current.Random` 的种子（`MixTickSeed(baseSeed, tick, 0x243F6A88u)`）。由于两端墙钟延迟、网络 RTT 或界面模态时机不同，Host 与 Client 执行 `ShowMayorSelection` 时所处的仿真 tick 与 `DXLevel.Current.Random` 序列状态完全不同，导致抽取到的男女市长不同。
 
 ### 1.2 修复方案
 - 在 [`MayorModalTrackerPatch.Prefix`](../src/TABCoopMod/Patches/MayorSyncPatch.cs#L142-L154) 中，当即将真正打开弹窗（`!DXModalScreen.IsInModal` 且处于确定性同步模式且 `DXLevel.Current?.Random != null`）时：
@@ -40,16 +40,16 @@
 
 ### 2.1 现象与日志证据
 - 对局中（尤其是战败结算点击退出，或开场/切屏阶段退出）经 `ZXGame.ReturnToMainMenu` 返回主菜单并自动重新打开 [`CoopLobbyWindow`](../src/TABCoopMod/UI/CoopLobbyWindow.cs) 后，鼠标指针保持沙漏（`Wait`）且无法随悬停复原。
-- 在 [`logs/TABCoopMod_client_2.log`](../logs/TABCoopMod_client_2.log#L296-L305) 与 [`logs/TABCoopMod_host_2.log`](../logs/TABCoopMod_host_2.log#L3384) 中可见：
+- 在 `logs/TABCoopMod_client_2.log`（`L296-305`）与 `logs/TABCoopMod_host_2.log`（`L3384`）中可见：
   - 对局内或开局阶段 `WaitCursorCount` 经常处于未归零状态（例如新开局 `EnterGameView` 在播放开场镜头动画时调用 `BeginWaitCursor()` `#=zUA5kFV81YScB()`，日志多次出现 `Cleared stuck WaitCursor (prevCount=1..2, wasLocked=True)`）。
   - 反编译 `ZXGame.#=z9DPDdq9qP9lZ`（异步切屏过渡）与 `ZXGame.#=zIB5ucfBCe7G8`（`EndWaitCursor`）显示：
     1. `ReturnToMainMenu`（`#=zqF2tlklT$8RE`）调用 `#=z9DPDdq9qP9lZ(..., true)` 时先执行 `BeginWaitCursor()`（`WaitCursorCount++`、`Cursor = Wait`、`CursorLocked = true`）。
-    2. 在主菜单加载完成回调 `ZXSystemMainMenu.#=zwK_pUIeRBpbp()` 中，[`MainMenuOnLoadCompletePatch`](../src/TABCoopMod/Patches/MainMenuPatch.cs#L118-L142) 立即调用 `CoopLobbyWindow.OnMainMenuLoadComplete()` 打开等待房间；而引擎的 `EndWaitCursor()` 直到后续黑幕淡出动画结束才调用。
+    2. 在主菜单加载完成回调 `ZXSystemMainMenu.#=zwK_pUIeRBpbp()` 中，[`MainMenuOnLoadCompletePatch`](../src/TABCoopMod/Patches/MainMenuPatch.cs) 立即调用 `CoopLobbyWindow.OnMainMenuLoadComplete()` 打开等待房间；而引擎的 `EndWaitCursor()` 直到后续黑幕淡出动画结束才调用。
     3. 若退局前 `WaitCursorCount` 已 `>= 1`（例如战败弹窗冻结 `UpdateGameLogic`、或开场 6s 动画未走完即结束/退出、或淡出遮罩曾被清理），`WaitCursorCount` 会升至 `>= 2`；而引擎 `EndWaitCursor()` 在 `WaitCursorCount > 1` 时仅做 `WaitCursorCount--` 并直接 `return`，不会将 `CursorLocked` 置回 `false` 或把 `Cursor` 设为 `Normal`。
-    4. 目前仅有 [`LockstepClock.UpdateGameLogic_Prefix`](../src/TABCoopMod/Determinism/LockstepClock.cs#L1262-L1263) 在“处于同步关卡场景”内兜底调用 `GameBridge.ClearWaitCursor()`，主菜单与准备大厅完全没有兜底清理。
+    4. 目前仅有 [`LockstepClock.UpdateGameLogic_Prefix`](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs#L543) 在“处于同步关卡场景”内兜底调用 `GameBridge.ClearWaitCursor()`，主菜单与准备大厅完全没有兜底清理。
 
 ### 2.2 修复方案
-1. 在 [`GameBridge.ClearWaitCursor()`](../src/TABCoopMod/Core/GameBridge.cs#L834-L868) 中同时检测 `WaitCursorCount > 0 || CursorLocked`，并强制将 `WaitCursorCount = 0` 后调用 `EndWaitCursor()`，确保重置 `CursorLocked = false` 与 `Cursor = Normal`。
+1. 在 [`GameBridge.ClearWaitCursor()`](../src/TABCoopMod/Core/GameBridge.02_CoreAndDeterminism.cs#L559) 中同时检测 `WaitCursorCount > 0 || CursorLocked`，并强制将 `WaitCursorCount = 0` 后调用 `EndWaitCursor()`，确保重置 `CursorLocked = false` 与 `Cursor = Normal`。
 2. 在 [`ReturnToMainMenuPatch.Prefix`](../src/TABCoopMod/Patches/MainMenuPatch.cs#L157-L171) 先清理残留的 `WaitCursor` 与非加载态黑幕遮罩，避免旧计数叠加到 `ReturnToMainMenu` 过渡。
 3. 在 [`MainMenuOnLoadCompletePatch.Postfix`](../src/TABCoopMod/Patches/MainMenuPatch.cs#L126-L141) 及 [`CoopLobbyWindow.ShowLobbyWindow()`](../src/TABCoopMod/UI/CoopLobbyWindow.cs#L188-L232) / [`CoopLobbyWindow.Tick()`](../src/TABCoopMod/UI/CoopLobbyWindow.cs#L263-L288)（当 `!GameBridge.IsGameLoading()` 且 `CursorLocked` 仍为真时）立即调用 `GameBridge.ClearWaitCursor()`，确保返回主菜单/准备大厅后鼠标立刻复原。
 
@@ -59,7 +59,7 @@
 
 ### 3.1 现象与日志证据
 - 玩家接受 Steam 邀请加入房间后，房间列表中出现 2~3 个同名的该玩家（分别占据 `PlayerId=2, 3, 4`）。
-- 在 [`logs/TABCoopMod_host_2.log`](../logs/TABCoopMod_host_2.log#L207-L273) 中 100% 复现了完整因果链：
+- 在 `logs/TABCoopMod_host_2.log`（`L207-273`）中 100% 复现了完整因果链：
   - **第一轮邀请（2 个相同玩家，`L207-L235`）**：
     - `20:41:08.256` `[SteamP2PTransport] Global Steam Invite accepted! LobbyID=109775244764577313`
     - `20:41:08.257` `[CoopLobbyWindow] Handling Steam Invite for Lobby 109775244764577313...` → 触发第 1 次 `JoinSession`（UDP 端口 `61260`）。
@@ -71,9 +71,9 @@
   - 同理可见 `20:42:46.530`（`L291-L292`）房主建房时 `Steam Lobby created!` 也被旧实例的 `_cbLobbyCreated` 重复触发两次。
 
 ### 3.2 根因拆解
-1. **邀请状态双重消费**：[`SteamP2PTransport.RegisterGlobalInviteListener`](../src/TABCoopMod/Networking/SteamP2PTransport.cs#L42-L48) 先写入 `_pendingInviteLobbyId = lobbyId`，再调用 `_globalInviteHandler?.Invoke(lobbyId)`；而 [`CoopLobbyWindow.HandleSteamInviteAccepted`](../src/TABCoopMod/UI/CoopLobbyWindow.cs#L333-L359) 未清除 `_pendingInviteLobbyId`，导致 [`CoopSessionManager.TryHandlePendingSteamInvite`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L1499-L1517) 在下一帧重复触发 `JoinSession`。
-2. **`SteamP2PTransport.Dispose()` 未注销 Steamworks 回调**：[`SteamP2PTransport.Dispose()`](../src/TABCoopMod/Networking/SteamP2PTransport.cs#L865-L876) 未对 `_cbLobbyCreated`、`_cbLobbyEnter`、`_cbLobbyChatUpdate`、`_cbP2PSessionRequest`、`_cbP2PConnectFail` 调用 `Dispose()`（反编译 `Steamworks.Callback<T>` 确认其通过 `Dispose()` -> `Unregister()` 解除原生 `GCHandle` 与 `SteamAPI` 注册），且各回调处理函数未检查 `_disposed || !IsActive`。
-3. **Host 端 `HandshakeRequest` 未按 `CSteamID` 幂等去重**：[`SteamP2PTransport.HandleSteamPacket`](../src/TABCoopMod/Networking/SteamP2PTransport.cs#L507-L546) 收到 `HandshakeRequest` 时无条件执行 `byte assignedId = _nextPlayerId++`，未检查该 `remoteSteamId` 是否已存在于 `_playerToSteamId` / `_peers`；[`CoopSessionManager.BindTransportEvents`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L822-L836) 的 `_lobbyRoster` 亦仅按 `PlayerId` 去重而未按 `SteamId64` 去重。
+1. **邀请状态双重消费**：[`SteamP2PTransport.RegisterGlobalInviteListener`](../src/TABCoopMod/Networking/SteamP2PTransport.cs) 先写入 `_pendingInviteLobbyId = lobbyId`，再调用 `_globalInviteHandler?.Invoke(lobbyId)`；而 [`CoopLobbyWindow.HandleSteamInviteAccepted`](../src/TABCoopMod/UI/CoopLobbyWindow.cs) 未清除 `_pendingInviteLobbyId`，导致 [`CoopSessionManager.TryHandlePendingSteamInvite`](../src/TABCoopMod/Sync/CoopSessionManager.03_SnapshotsAndLevelLifecycle.cs#L2004) 在下一帧重复触发 `JoinSession`。
+2. **`SteamP2PTransport.Dispose()` 未注销 Steamworks 回调**：[`SteamP2PTransport.Dispose()`](../src/TABCoopMod/Networking/SteamP2PTransport.cs) 未对 `_cbLobbyCreated`、`_cbLobbyEnter`、`_cbLobbyChatUpdate`、`_cbP2PSessionRequest`、`_cbP2PConnectFail` 调用 `Dispose()`（反编译 `Steamworks.Callback<T>` 确认其通过 `Dispose()` -> `Unregister()` 解除原生 `GCHandle` 与 `SteamAPI` 注册），且各回调处理函数未检查 `_disposed || !IsActive`。
+3. **Host 端 `HandshakeRequest` 未按 `CSteamID` 幂等去重**：[`SteamP2PTransport.HandleSteamPacket`](../src/TABCoopMod/Networking/SteamP2PTransport.cs) 收到 `HandshakeRequest` 时无条件执行 `byte assignedId = _nextPlayerId++`，未检查该 `remoteSteamId` 是否已存在于 `_playerToSteamId` / `_peers`；[`CoopSessionManager.BindTransportEvents`](../src/TABCoopMod/Sync/CoopSessionManager.02_LobbyAndSessionSetup.cs#L1249) 的 `_lobbyRoster` 亦仅按 `PlayerId` 去重而未按 `SteamId64` 去重。
 
 ### 3.3 修复方案
 1. 在 `CoopLobbyWindow.HandleSteamInviteAccepted` 入口调用 `SteamP2PTransport.ConsumePendingInviteLobbyId()`（消费并清空待处理邀请 ID），杜绝同一邀请二次进房。
@@ -86,7 +86,7 @@
 
 ### 4.1 现象与日志证据
 - 战败退出回到等待房间后，房主重新点击“新建生存游戏”，生成的地图是全新地形与全新初始实体，但右上角天数/游戏时钟直接继承上一局结束时的天数。
-- 在 [`logs/TABCoopMod_host_2.log`](../logs/TABCoopMod_host_2.log#L3350-L3416) 与 [`logs/TABCoopMod_client_2.log`](../logs/TABCoopMod_client_2.log#L273-L287) 中清晰可见时间轴：
+- 在 `logs/TABCoopMod_host_2.log`（`L3350-3416`）与 `logs/TABCoopMod_client_2.log`（`L273-287`）中清晰可见时间轴：
   - 第一局在 `21:15:02.639` 战败结束，此时 `tick=40904`。
   - `21:15:13.786` 房主退回主菜单重开大厅；`21:16:22.112` 新建生存地图并完成生成（新地图实体与种子 `2044302264` 均已更新）。
   - 然而在 `21:16:32.969` Host 打印：`[GameBridge] Simulation clocks aligned at GameTime=1239133.3ms.`，对称重载完成于 **`tick=41304`**（`1,239,133ms / 60s ≈ 第 20 天`），Client 载入快照后也停在 `tick=41304`。
@@ -95,13 +95,13 @@
 1. 反编译 `ZXLevelState.#=zf9PbDap0F6OC`（新局初始化）与 `ZXLevelState.ColonyDays` 确认：
    - 天数直接由 `DXGame.Current.GameTimeInt` 计算：`ColonyDays = GameTimeInSeconds / 60`。
    - 新开生存局时，`ZXLevelState.#=zf9PbDap0F6OC` 会调用 `DXGame.Current.SetGameTime(0.0)`，其内部执行 `GameTime = gameTime; IAIteration = (long)(GameTime / 30.0); IAIterationInt = (int)IAIteration;`。
-2. 然而，战败退回大厅时 [`CoopSessionManager.OnReturningToMainMenu()`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L690-L788) 保留了联机会话与确定性沙盒（`LockstepClock.IsDeterministicModeActive == true`），且“新建生存游戏”走 `RandomMapGenerator` 而非 `LoadGameAndEnter`（因此 `LockstepClock.LoadingLevel` 为 `false`）。
-3. 当新局调用 `DXGame.Current.SetGameTime(0.0)` 时，[`GameTimeIsolationPatch`](../src/TABCoopMod/Determinism/LockstepClock.cs#L3411-L3421) 拦截了 `DXGame.GameTime` 的 `setter`（`IsDeterministicModeActive && !LoadingLevel && !AllowRawGameTimeSet` -> `return false`），导致 **`GameTime = 0.0` 被静默丢弃**！紧接着 `SetGameTime` 读取未变的旧 `GameTime` 算回旧的 `IAIterationInt`（`41304`）。
+2. 然而，战败退回大厅时 [`CoopSessionManager.OnReturningToMainMenu()`](../src/TABCoopMod/Sync/CoopSessionManager.02_LobbyAndSessionSetup.cs#L1043) 保留了联机会话与确定性沙盒（`LockstepClock.IsDeterministicModeActive == true`），且“新建生存游戏”走 `RandomMapGenerator` 而非 `LoadGameAndEnter`（因此 `LockstepClock.LoadingLevel` 为 `false`）。
+3. 当新局调用 `DXGame.Current.SetGameTime(0.0)` 时，[`GameTimeIsolationPatch`](../src/TABCoopMod/Determinism/LockstepClock.04_LifecycleAndRngPatches.cs#L1314) 拦截了 `DXGame.GameTime` 的 `setter`（`IsDeterministicModeActive && !LoadingLevel && !AllowRawGameTimeSet` -> `return false`），导致 **`GameTime = 0.0` 被静默丢弃**！紧接着 `SetGameTime` 读取未变的旧 `GameTime` 算回旧的 `IAIterationInt`（`41304`）。
 4. 同时，`OnReturningToMainMenu()` 与 `NewSurvival` 初始化也未归零 `DXGame.LastGameTimeIAUpdate` 与 `DXPhysicWorld.LastGameTimeUpdatePhysics`。
 
 ### 4.3 修复方案
-1. 在 [`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs) 中新增针对 `DXGame.SetGameTime(double)` 的 `GameSetGameTimePatch`：在 `SetGameTime` 执行期间临时允许 `AllowRawGameTimeSet`（仅引擎在关卡初始化/读档重置时钟时调用 `SetGameTime`，后台 `_TaskGameTime` 线程只写属性不调此方法），并在 Postfix 同步对齐 `DXGame.LastGameTimeIAUpdate = gameTime` 与 `DXPhysicWorld.LastGameTimeUpdatePhysics = gameTime`。
-2. 在 [`CoopSessionManager.OnReturningToMainMenu()`](../src/TABCoopMod/Sync/CoopSessionManager.cs#L692-L750) 与 `StopSession()` 中重置 `DXGame.LastGameTimeIAUpdate = 0.0`、`DXPhysicWorld.LastGameTimeUpdatePhysics = 0.0`，并在 [`MainMenuOnLoadCompletePatch.Postfix`](../src/TABCoopMod/Patches/MainMenuPatch.cs#L127-L146) 无活跃关卡时调用 `DXGame.Current.SetGameTime(0.0)` 归零残留时钟，确保下一局无论是新建生存、自定义地图还是读档都从正确的时间基线启动。
+1. 在 [`LockstepClock.04_LifecycleAndRngPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.04_LifecycleAndRngPatches.cs#L1331) 中新增针对 `DXGame.SetGameTime(double)` 的 `GameSetGameTimePatch`：在 `SetGameTime` 执行期间临时允许 `AllowRawGameTimeSet`（仅引擎在关卡初始化/读档重置时钟时调用 `SetGameTime`，后台 `_TaskGameTime` 线程只写属性不调此方法），并在 Postfix 同步对齐 `DXGame.LastGameTimeIAUpdate = gameTime` 与 `DXPhysicWorld.LastGameTimeUpdatePhysics = gameTime`。
+2. 在 [`CoopSessionManager.OnReturningToMainMenu()`](../src/TABCoopMod/Sync/CoopSessionManager.02_LobbyAndSessionSetup.cs#L1043) 与 `StopSession()` 中重置 `DXGame.LastGameTimeIAUpdate = 0.0`、`DXPhysicWorld.LastGameTimeUpdatePhysics = 0.0`，并在 [`MainMenuOnLoadCompletePatch.Postfix`](../src/TABCoopMod/Patches/MainMenuPatch.cs) 无活跃关卡时调用 `DXGame.Current.SetGameTime(0.0)` 归零残留时钟，确保下一局无论是新建生存、自定义地图还是读档都从正确的时间基线启动。
 3. 同步排查并修复 `LockstepClock.UpdateGameLogic_Prefix` 中对 `DeterministicReplayVerifier.IsRunning` 的 `__instance.Paused` 兼容保护（`EnterGameView` 在读档完成后会向下一帧投递 `Game.Paused = true`，此前导致单机回放验证停滞）。
 
 ---
@@ -122,7 +122,7 @@
 ## 补充排查（`logs/*_3.log` 实测复盘与 `v0.1.3` 修复）
 
 ### 5. 为何会出现"市长仍不一致 / 重开天数保留"且未弹窗警告
-- **实测日志确认**：[`logs/TABCoopMod_host_3.log`](../logs/TABCoopMod_host_3.log) 为 **`v0.1.1`**（`Build=2026-11-16 19:45:50`，尚未合入 `v0.1.2` 的 `MayorModalTrackerPatch` 重锚、`GameSetGameTimePatch`、物理量化 `QuantizePhysicsBodiesPostStep`），而 [`logs/TABCoopMod_client_3.log`](../logs/TABCoopMod_client_3.log) 为 **`v0.1.2`**。
+- **实测日志确认**：`logs/TABCoopMod_host_3.log` 为 **`v0.1.1`**（`Build=2026-11-16 19:45:50`，尚未合入 `v0.1.2` 的 `MayorModalTrackerPatch` 重锚、`GameSetGameTimePatch`、物理量化 `QuantizePhysicsBodiesPostStep`），而 `logs/TABCoopMod_client_3.log` 为 **`v0.1.2`**。
 - **未弹窗原因**：此前 `SteamP2PTransport` 仅在 Host 收到 `HandshakeRequest` 时记录一行 `[WARN] Version mismatch!`，既未把 Host 版本传给 Client（`HandshakeAccept` 无版本字段，Client 也未检查 Lobby 元数据 `tab_coop_ver`），也未向双方 UI 发送警告。
 - **`v0.1.3` 修复**：
   1. `INetworkTransport` 新增 `OnVersionMismatch` 事件；`SteamP2PTransport` 在 `OnLobbyEntered` 读取 `tab_coop_ver`、在 `HandshakeAccept` 末尾写入 `ModInfo.Version`（向后兼容旧版 `<=0.1.1`），`LocalTcpLoopbackTransport` 与 `ChaosTransport` 同步支持。

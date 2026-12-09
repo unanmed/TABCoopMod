@@ -1,0 +1,311 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text.RegularExpressions;
+using HarmonyLib;
+using TABCoopMod.Bootstrap;
+using TABCoopMod.Core;
+using TABCoopMod.Patches;
+using Xunit;
+
+namespace TABCoopMod.Tests
+{
+    public sealed class ReflectionAndHarmonyContractTests
+    {
+        [Fact]
+        public void GameBridge_InitializeAndValidate_HasZeroMissingBindings()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            Assert.True(GameBridge.IsInitialized);
+            Assert.NotNull(GameBridge.GameAssembly);
+            Assert.NotNull(GameBridge.EngineAssembly);
+            Assert.NotNull(GameBridge.TypeZXGame);
+            Assert.NotNull(GameBridge.TypeZXSystem);
+            Assert.NotNull(GameBridge.TypeZXSystemGameLevel);
+            Assert.NotNull(GameBridge.TypeZXSystemMainMenu);
+            Assert.NotNull(GameBridge.TypeZXEntity);
+            Assert.NotNull(GameBridge.TypeZXCommandTarget);
+            Assert.NotNull(GameBridge.TypeStructure);
+            Assert.NotNull(GameBridge.TypeBuilding);
+            Assert.NotNull(GameBridge.TypeZombie);
+            Assert.NotNull(GameBridge.TypeInteract);
+            Assert.NotNull(GameBridge.TypePickableItem);
+        }
+
+        [Fact]
+        public void ObfuscatedSymbols_DualRuntimeProfiles_HaveNoNullOrEmptyEntries()
+        {
+            FieldInfo[] symbolFields = typeof(ObfuscatedSymbols)
+                .GetFields(BindingFlags.Public | BindingFlags.Static)
+                .Where(f => f.FieldType == typeof(string) && !f.IsLiteral)
+                .ToArray();
+
+            Assert.True(symbolFields.Length >= 350, $"Expected >=350 runtime-switchable symbol fields, got {symbolFields.Length}.");
+
+            var vanillaValues = new Dictionary<string, string>(symbolFields.Length, StringComparer.Ordinal);
+            var modLoaderValues = new Dictionary<string, string>(symbolFields.Length, StringComparer.Ordinal);
+
+            try
+            {
+                ObfuscatedSymbols.ApplyRuntimeProfile(false);
+                foreach (FieldInfo f in symbolFields)
+                {
+                    string val = f.GetValue(null) as string;
+                    Assert.False(string.IsNullOrWhiteSpace(val), $"Vanilla symbol '{f.Name}' is null or empty.");
+                    vanillaValues[f.Name] = val;
+                }
+
+                ObfuscatedSymbols.ApplyRuntimeProfile(true);
+                int switchedCount = 0;
+                foreach (FieldInfo f in symbolFields)
+                {
+                    string val = f.GetValue(null) as string;
+                    Assert.False(string.IsNullOrWhiteSpace(val), $"TABModLoader symbol '{f.Name}' is null or empty.");
+                    modLoaderValues[f.Name] = val;
+                    if (!string.Equals(val, vanillaValues[f.Name], StringComparison.Ordinal))
+                        switchedCount++;
+                }
+
+                Assert.True(switchedCount >= 200, $"Expected TABModLoader profile to remap >=200 obfuscated symbols, but only {switchedCount} changed.");
+            }
+            finally
+            {
+                // ApplyRuntimeProfile(true) is a one-way startup switch; restore vanilla field values & flag for subsequent tests.
+                foreach (FieldInfo f in symbolFields)
+                {
+                    if (vanillaValues.TryGetValue(f.Name, out string orig))
+                        f.SetValue(null, orig);
+                }
+                PropertyInfo pApplied = typeof(ObfuscatedSymbols).GetProperty("IsModLoaderProfileApplied", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                pApplied?.GetSetMethod(nonPublic: true)?.Invoke(null, new object[] { false });
+                FieldInfo fApplied = typeof(ObfuscatedSymbols).GetField("IsModLoaderProfileApplied", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                fApplied?.SetValue(null, false);
+            }
+
+            foreach (FieldInfo f in symbolFields)
+            {
+                string restored = f.GetValue(null) as string;
+                Assert.Equal(vanillaValues[f.Name], restored);
+            }
+        }
+
+        [Fact]
+        public void AllHarmonyPatchClasses_ResolveNonNullTargets_AndValidHookMethods()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            Type[] allTypes = typeof(ModEntry).Assembly.GetTypes();
+            Type[] patchTypes = allTypes
+                .Where(t => t.GetCustomAttributes(typeof(HarmonyPatch), inherit: true).Length > 0)
+                .ToArray();
+
+            Assert.True(patchTypes.Length >= 200, $"Expected >=200 [HarmonyPatch] classes, found {patchTypes.Length}.");
+
+            var failures = new List<string>();
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            const BindingFlags InstanceOrStaticAll = StaticAll | BindingFlags.Instance;
+
+            foreach (Type pt in patchTypes)
+            {
+                foreach (MethodInfo m in pt.GetMethods(InstanceOrStaticAll))
+                {
+                    bool isNamedHook = m.Name == "Prefix" || m.Name == "Postfix" || m.Name == "Transpiler" || m.Name == "Finalizer"
+                        || m.Name == "TargetMethod" || m.Name == "TargetMethods" || m.Name == "Prepare";
+                    bool hasHookAttr = m.GetCustomAttributes(typeof(HarmonyPrefix), false).Length > 0
+                        || m.GetCustomAttributes(typeof(HarmonyPostfix), false).Length > 0
+                        || m.GetCustomAttributes(typeof(HarmonyTranspiler), false).Length > 0
+                        || m.GetCustomAttributes(typeof(HarmonyFinalizer), false).Length > 0;
+
+                    if ((isNamedHook || hasHookAttr) && !m.IsStatic)
+                        failures.Add($"{pt.FullName}.{m.Name} must be static for Harmony.");
+                }
+
+                MethodInfo prepare = pt.GetMethod("Prepare", StaticAll, null, Type.EmptyTypes, null);
+                if (prepare != null && prepare.ReturnType == typeof(bool))
+                {
+                    bool shouldApply = (bool)prepare.Invoke(null, null);
+                    if (!shouldApply)
+                        continue;
+                }
+
+                MethodInfo tm = pt.GetMethod("TargetMethod", StaticAll, null, Type.EmptyTypes, null);
+                MethodInfo tms = pt.GetMethod("TargetMethods", StaticAll, null, Type.EmptyTypes, null);
+
+                if (tm != null)
+                {
+                    try
+                    {
+                        var target = tm.Invoke(null, null) as MethodBase;
+                        if (target == null)
+                            failures.Add($"{pt.FullName}.TargetMethod() returned null.");
+                        else
+                            ValidateHookInstanceParameters(pt, target, failures);
+                    }
+                    catch (Exception ex)
+                    {
+                        failures.Add($"{pt.FullName}.TargetMethod() threw {ex.InnerException?.GetType().Name ?? ex.GetType().Name}: {ex.InnerException?.Message ?? ex.Message}");
+                    }
+                }
+                else if (tms != null)
+                {
+                    try
+                    {
+                        var enumerable = tms.Invoke(null, null) as IEnumerable;
+                        var resolvedList = new List<MethodBase>();
+                        if (enumerable != null)
+                        {
+                            foreach (object item in enumerable)
+                            {
+                                if (item is MethodBase mb)
+                                    resolvedList.Add(mb);
+                                else
+                                    failures.Add($"{pt.FullName}.TargetMethods() yielded a null MethodBase element.");
+                            }
+                        }
+                        if (resolvedList.Count == 0)
+                            failures.Add($"{pt.FullName}.TargetMethods() yielded 0 targets.");
+                    }
+                    catch (Exception ex)
+                    {
+                        failures.Add($"{pt.FullName}.TargetMethods() threw {ex.InnerException?.GetType().Name ?? ex.GetType().Name}: {ex.InnerException?.Message ?? ex.Message}");
+                    }
+                }
+            }
+
+            Assert.True(failures.Count == 0, "Harmony contract failures:\n" + string.Join("\n", failures));
+        }
+
+        [Fact]
+        public void MultiHookHarmonyClasses_PreserveDeterministicTypeDefOrder()
+        {
+            Type[] patchTypes = typeof(ModEntry).Assembly.GetTypes()
+                .Where(t => t.GetCustomAttributes(typeof(HarmonyPatch), inherit: true).Length > 0)
+                .ToArray();
+
+            int IndexOfPatch(string simpleName)
+            {
+                for (int i = 0; i < patchTypes.Length; i++)
+                {
+                    if (string.Equals(patchTypes[i].Name, simpleName, StringComparison.Ordinal))
+                        return i;
+                }
+                return -1;
+            }
+
+            void AssertRegisteredBefore(string earlier, string later)
+            {
+                int idxA = IndexOfPatch(earlier);
+                int idxB = IndexOfPatch(later);
+                Assert.True(idxA >= 0, $"Patch class '{earlier}' not found.");
+                Assert.True(idxB >= 0, $"Patch class '{later}' not found.");
+                Assert.True(idxA < idxB, $"Expected '{earlier}' (#{idxA}) to register before '{later}' (#{idxB}).");
+            }
+
+            // Critical co-hooked game methods without explicit HarmonyPriority:
+            AssertRegisteredBefore("Patch_CInfectionNest_GenerateUnits_Scheduled", "ScopedEntityAndComponentRngPatch");
+            AssertRegisteredBefore("ScopedEntityAndComponentRngPatch", "ScopedSpawnerGuidIsolationPatch");
+            AssertRegisteredBefore("LevelEventTriggerPatch", "ScopedLevelEventRngPatch");
+            AssertRegisteredBefore("ScopedLevelEventRngPatch", "FinalSwarmRoamerStaggerPatch");
+            AssertRegisteredBefore("VisualVfxIsolationPatch", "CosmeticColonistSpawnThrottlePatch");
+            AssertRegisteredBefore("DXPhysicWorldClearPatch", "PhysicWorldClear1uPatch");
+        }
+
+        [Fact]
+        public void WorldSpawnScheduler_ResolversAndSourceFiles_UseCentralObfuscatedSymbolsOnly()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            MethodInfo mNoise = WorldSpawnScheduler.ResolveGetNoiseActivityCellMethod();
+            Assert.NotNull(mNoise);
+            Assert.Equal(ObfuscatedSymbols.Method_ZXEntity_DetectCellWithActivity, mNoise.Name);
+
+            MethodInfo mSpawn = WorldSpawnScheduler.ResolveInfectionNestSpawnToSceneMethod();
+            Assert.NotNull(mSpawn);
+            Assert.Equal(ObfuscatedSymbols.Method_CInfectionNest_SpawnToScene, mSpawn.Name);
+
+            string dir = AppContext.BaseDirectory;
+            string srcRoot = null;
+            for (int depth = 0; depth < 8 && !string.IsNullOrEmpty(dir); depth++)
+            {
+                string candidate = Path.Combine(dir, "src", "TABCoopMod");
+                if (File.Exists(Path.Combine(candidate, "Core", "ObfuscatedSymbols.cs")))
+                {
+                    srcRoot = candidate;
+                    break;
+                }
+                dir = Path.GetDirectoryName(dir);
+            }
+            Assert.False(string.IsNullOrEmpty(srcRoot), "Could not locate src/TABCoopMod from test base directory.");
+
+            var rxObfString = new Regex(@"""(?:[^""\\]|\\.)*#=[zq][^""]*""", RegexOptions.Compiled);
+            var violations = new List<string>();
+            foreach (string file in Directory.GetFiles(srcRoot, "*.cs", SearchOption.AllDirectories))
+            {
+                if (file.IndexOf("\\obj\\", StringComparison.OrdinalIgnoreCase) >= 0
+                    || file.IndexOf("\\bin\\", StringComparison.OrdinalIgnoreCase) >= 0
+                    || string.Equals(Path.GetFileName(file), "ObfuscatedSymbols.cs", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string[] lines = File.ReadAllLines(file);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string ln = lines[i];
+                    string trimmed = ln.TrimStart();
+                    if (trimmed.StartsWith("//", StringComparison.Ordinal) || trimmed.StartsWith("*", StringComparison.Ordinal))
+                        continue;
+
+                    int commentIdx = ln.IndexOf("//", StringComparison.Ordinal);
+                    string codePart = commentIdx >= 0 ? ln.Substring(0, commentIdx) : ln;
+                    if (rxObfString.IsMatch(codePart))
+                        violations.Add($"{Path.GetFileName(file)}:{i + 1}: {trimmed}");
+                }
+            }
+
+            Assert.True(violations.Count == 0,
+                "Found hardcoded obfuscated string literal(s) outside ObfuscatedSymbols.cs:\n" + string.Join("\n", violations));
+        }
+
+        private static void ValidateHookInstanceParameters(Type patchType, MethodBase target, List<string> failures)
+        {
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            foreach (MethodInfo hook in patchType.GetMethods(StaticAll))
+            {
+                if (hook.Name != "Prefix" && hook.Name != "Postfix" && hook.Name != "Finalizer")
+                    continue;
+
+                foreach (ParameterInfo p in hook.GetParameters())
+                {
+                    Type pType = p.ParameterType.IsByRef ? p.ParameterType.GetElementType() : p.ParameterType;
+                    if (p.Name == "__instance")
+                    {
+                        if (target.IsStatic)
+                        {
+                            failures.Add($"{patchType.FullName}.{hook.Name} declares __instance, but target {target.DeclaringType?.FullName}.{target.Name} is static.");
+                        }
+                        else if (pType != typeof(object) && target.DeclaringType != null && !pType.IsAssignableFrom(target.DeclaringType))
+                        {
+                            failures.Add($"{patchType.FullName}.{hook.Name} __instance ({pType.FullName}) is not assignable from {target.DeclaringType.FullName}.");
+                        }
+                    }
+                    else if (p.Name == "__result" && target is MethodInfo tmi)
+                    {
+                        if (tmi.ReturnType == typeof(void))
+                        {
+                            failures.Add($"{patchType.FullName}.{hook.Name} declares __result, but target {target.DeclaringType?.FullName}.{target.Name} returns void.");
+                        }
+                        else if (pType != typeof(object) && !pType.IsAssignableFrom(tmi.ReturnType))
+                        {
+                            failures.Add($"{patchType.FullName}.{hook.Name} __result ({pType.FullName}) is not assignable from return type {tmi.ReturnType.FullName}.");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

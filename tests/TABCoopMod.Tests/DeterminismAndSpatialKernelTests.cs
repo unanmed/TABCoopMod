@@ -1,0 +1,1285 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Reflection;
+using TABCoopMod.Determinism;
+using Xunit;
+
+namespace TABCoopMod.Tests
+{
+    public sealed class DeterminismAndSpatialKernelTests
+    {
+        [Fact]
+        public void CausalGuidBuckets_NeverSetLow32SignBit_AndDisambiguateOrdinals()
+        {
+            // Regression guard for v0.2.19: (int)Entity.ID (GetHashCode()) must NEVER be negative,
+            // otherwise DXComponentRandomImage.UpdateImage indexes negative array slots and crashes.
+            for (int i = 0; i < 4000; i++)
+            {
+                ulong spawnerBucket = LockstepClock.FoldSpawnerBucket33((ulong)(i * 7919 + 1));
+                ulong eventBucket = LockstepClock.FoldLevelEventGuidBucket(i, i * 17);
+                ulong sysBucket = LockstepClock.FoldSystemTickGuidBucket(i * 31);
+                ulong cmdBucket0 = LockstepClock.FoldCommandGuidBucket(i, (byte)((i % 3) + 1), 3, 12, new PointF(i * 0.5f, -i * 0.25f), (ulong)(1000 + i), cmdOrdinalInTick: 0);
+                ulong cmdBucket1 = LockstepClock.FoldCommandGuidBucket(i, (byte)((i % 3) + 1), 3, 12, new PointF(i * 0.5f, -i * 0.25f), (ulong)(1000 + i), cmdOrdinalInTick: 1);
+
+                Assert.NotEqual(cmdBucket0, cmdBucket1);
+
+                foreach (ulong b in new[] { spawnerBucket, eventBucket, sysBucket, cmdBucket0, cmdBucket1 })
+                {
+                    Assert.True(b != 0UL && b <= 0x1FFFFFFFFUL);
+                    // Bucket bit 3 corresponds to GUID bit 31 (since bucket is shifted left by 28)
+                    Assert.Equal(0UL, b & 0x8UL);
+                }
+
+                ulong localUiId = LockstepClock.NextLocalUiGuid();
+                Assert.True((localUiId & 0x8000000000000000UL) != 0UL);
+                Assert.True(((int)(localUiId & 0xFFFFFFFFUL)) >= 0, $"NextLocalUiGuid produced negative low-32 int: 0x{localUiId:X16}");
+            }
+
+            // Verify causal GUID allocation, decoding, and monotonic watermark advance
+            ulong testBucket = LockstepClock.FoldCommandGuidBucket(500, 1, 3, 99, new PointF(64f, 64f), 2048UL, 0);
+            ulong id1 = LockstepClock.AllocateCausalGuidInBucket(testBucket);
+            ulong id2 = LockstepClock.AllocateCausalGuidInBucket(testBucket);
+
+            Assert.True(LockstepClock.IsCausalScopedGuid(id1));
+            Assert.True(((int)(id1 & 0xFFFFFFFFUL)) >= 0);
+            Assert.True(((int)(id2 & 0xFFFFFFFFUL)) >= 0);
+            Assert.True(LockstepClock.TryDecodeCausalGuid(id1, out ulong decBucket1, out int seq1));
+            Assert.True(LockstepClock.TryDecodeCausalGuid(id2, out ulong decBucket2, out int seq2));
+            Assert.Equal(testBucket, decBucket1);
+            Assert.Equal(testBucket, decBucket2);
+            Assert.Equal(seq1 + 1, seq2);
+
+            // Fast-forward watermark from a Host-spawned entity ID
+            ulong aheadId = LockstepClock.SpawnerScopedGuidPrefix | (testBucket << 28) | (uint)(seq2 + 50);
+            LockstepClock.AdvanceCausalBucketWatermark(aheadId);
+            Assert.Equal(seq2 + 50, LockstepClock.GetCausalBucketWatermark(testBucket));
+
+            ulong idAfterAdvance = LockstepClock.AllocateCausalGuidInBucket(testBucket);
+            Assert.True(LockstepClock.TryDecodeCausalGuid(idAfterAdvance, out _, out int seqAfter));
+            Assert.Equal(seq2 + 51, seqAfter);
+        }
+
+        [Fact]
+        public void StatelessRngScopeStack_IsolatesEntityStreamFromNestedAndVisualDraws()
+        {
+            LockstepClock.EnableDeterministicSandbox(20261207);
+            try
+            {
+                const ulong EntityA = 0x0000000000042101UL;
+                const ulong EntityB = 0x0000000000099999UL;
+
+                // Baseline pass: EntityA draws 6 random values undisturbed
+                var baseline = new uint[6];
+                LockstepClock.PushRngScope(EntityA, LockstepClock.RngDomainTag.BehaviourRun);
+                try
+                {
+                    for (int i = 0; i < baseline.Length; i++)
+                    {
+                        Assert.True(LockstepClock.TryNextScopedRandomUInt(out baseline[i]));
+                    }
+                }
+                finally
+                {
+                    LockstepClock.PopRngScope();
+                }
+
+                // Perturbed pass: interleave nested EntityB scope + Audio/Visual VFX contexts mid-way
+                var perturbed = new uint[6];
+                LockstepClock.PushRngScope(EntityA, LockstepClock.RngDomainTag.BehaviourRun);
+                try
+                {
+                    for (int i = 0; i < 3; i++)
+                        Assert.True(LockstepClock.TryNextScopedRandomUInt(out perturbed[i]));
+
+                    // Nested damage/entity scope must not mutate parent frame's DrawCounter
+                    LockstepClock.PushRngScope(EntityB, LockstepClock.RngDomainTag.CommandDamage);
+                    try
+                    {
+                        for (int j = 0; j < 19; j++)
+                            Assert.True(LockstepClock.TryNextScopedRandomUInt(out _));
+                    }
+                    finally
+                    {
+                        LockstepClock.PopRngScope();
+                    }
+
+                    // Audio and VisualVfx contexts must suspend scoped simulation draws
+                    LockstepClock.EnterAudioContext();
+                    try
+                    {
+                        Assert.False(LockstepClock.TryNextScopedRandomUInt(out _));
+                    }
+                    finally
+                    {
+                        LockstepClock.ExitAudioContext();
+                    }
+
+                    LockstepClock.EnterVisualVfxContext();
+                    try
+                    {
+                        Assert.False(LockstepClock.TryNextScopedRandomUInt(out _));
+                    }
+                    finally
+                    {
+                        LockstepClock.ExitVisualVfxContext();
+                    }
+
+                    for (int i = 3; i < 6; i++)
+                        Assert.True(LockstepClock.TryNextScopedRandomUInt(out perturbed[i]));
+                }
+                finally
+                {
+                    LockstepClock.PopRngScope();
+                }
+
+                Assert.Equal(baseline, perturbed);
+            }
+            finally
+            {
+                LockstepClock.DisableDeterministicSandbox();
+            }
+        }
+
+        [Fact]
+        public void DeterministicAStarSolver_IsHistoryIndependent_AndForbidsDiagonalCornerCutting()
+        {
+            Type solverType = typeof(DeterministicPathfindingPatch).GetNestedType("DeterministicAStarSolver", BindingFlags.NonPublic);
+            Assert.NotNull(solverType);
+            MethodInfo solveMethod = solverType.GetMethod("SolveSimplified", BindingFlags.Public | BindingFlags.Instance);
+            Assert.NotNull(solveMethod);
+
+            const uint WallMask = 1u;
+            var grid = new uint[24, 24];
+            // Place a diagonal pinch at (10,10) & (11,9) so going from (10,9) -> (11,10) diagonally would cut corners
+            grid[10, 10] = WallMask;
+            for (int y = 0; y < 18; y++)
+            {
+                if (y != 14)
+                    grid[12, y] = WallMask; // Vertical wall with a single gate at (12, 14)
+            }
+
+            object freshSolver = Activator.CreateInstance(solverType, nonPublic: true);
+            object warmedSolver = Activator.CreateInstance(solverType, nonPublic: true);
+
+            // Pollute warmedSolver with 40 prior queries across another grid and the same grid
+            var noiseGrid = new uint[24, 24];
+            for (int q = 0; q < 40; q++)
+            {
+                var g = (q % 2 == 0) ? noiseGrid : grid;
+                solveMethod.Invoke(warmedSolver, new object[] { g, new Point(q % 10, (q * 3) % 20), new Point(22, 22 - (q % 15)), WallMask, true, 4096 });
+            }
+
+            var pathFresh = (List<Point>)solveMethod.Invoke(freshSolver, new object[] { grid, new Point(2, 2), new Point(20, 4), WallMask, false, 8192 });
+            var pathWarmed = (List<Point>)solveMethod.Invoke(warmedSolver, new object[] { grid, new Point(2, 2), new Point(20, 4), WallMask, false, 8192 });
+
+            Assert.NotNull(pathFresh);
+            Assert.NotEmpty(pathFresh);
+            Assert.Equal(pathFresh, pathWarmed); // 100% history-independent output
+
+            // SolveSimplified compresses collinear straight/diagonal runs into corner waypoints;
+            // walk each segment step-by-step to verify zero blocked cells and zero diagonal corner-cutting.
+            Point prev = new Point(2, 2);
+            foreach (Point waypoint in pathFresh)
+            {
+                int dx = waypoint.X - prev.X;
+                int dy = waypoint.Y - prev.Y;
+                Assert.True(dx == 0 || dy == 0 || Math.Abs(dx) == Math.Abs(dy),
+                    $"Expected octile collinear segment from {prev} to {waypoint}, got dx={dx}, dy={dy}.");
+
+                int sx = Math.Sign(dx);
+                int sy = Math.Sign(dy);
+                int steps = Math.Max(Math.Abs(dx), Math.Abs(dy));
+                Point cur = prev;
+                for (int s = 0; s < steps; s++)
+                {
+                    Point next = new Point(cur.X + sx, cur.Y + sy);
+                    Assert.Equal(0u, grid[next.X, next.Y] & WallMask);
+                    if (sx != 0 && sy != 0)
+                    {
+                        Assert.Equal(0u, grid[cur.X + sx, cur.Y] & WallMask);
+                        Assert.Equal(0u, grid[cur.X, cur.Y + sy] & WallMask);
+                    }
+                    cur = next;
+                }
+                prev = waypoint;
+            }
+            Assert.Equal(new Point(20, 4), prev);
+
+            // Sealed destination returns null when nearPath=false, but closest reachable cell when nearPath=true
+            grid[21, 20] = WallMask;
+            grid[23, 20] = WallMask;
+            grid[22, 19] = WallMask;
+            grid[22, 21] = WallMask;
+            var exactBlocked = (List<Point>)solveMethod.Invoke(freshSolver, new object[] { grid, new Point(2, 2), new Point(22, 20), WallMask, false, 8192 });
+            var nearFallback = (List<Point>)solveMethod.Invoke(freshSolver, new object[] { grid, new Point(2, 2), new Point(22, 20), WallMask, true, 8192 });
+            Assert.Null(exactBlocked);
+            Assert.NotNull(nearFallback);
+            Assert.NotEmpty(nearFallback);
+        }
+
+        [Fact]
+        public void CoopBalanceManager_ArchonAndMultiFactionProfiles_HonorThreeTierPresets()
+        {
+            var archonVanilla = TABCoopMod.Sync.CoopBalanceManager.GetProfileForPlayerCount(2, TABCoopMod.Sync.CoopBalancePreset.Vanilla);
+            Assert.False(archonVanilla.IsActive);
+            Assert.Equal(256, archonVanilla.TargetNCells);
+            Assert.Equal(1.0f, archonVanilla.LateSwarmScale);
+
+            var archon2P = TABCoopMod.Sync.CoopBalanceManager.GetProfileForPlayerCount(2, TABCoopMod.Sync.CoopBalancePreset.Balanced);
+            var archon2PPlus = TABCoopMod.Sync.CoopBalanceManager.GetProfileForPlayerCount(2, TABCoopMod.Sync.CoopBalancePreset.BalancedPlus);
+            Assert.True(archon2P.IsActive);
+            Assert.Equal(280, archon2P.TargetNCells);
+            Assert.Equal(archon2P.LateSwarmScale, archon2PPlus.LateSwarmScale);
+
+            var archon3P = TABCoopMod.Sync.CoopBalanceManager.GetProfileForPlayerCount(3, TABCoopMod.Sync.CoopBalancePreset.Balanced);
+            Assert.Equal(304, archon3P.TargetNCells);
+            Assert.True(archon3P.LateSwarmScale > archon2P.LateSwarmScale);
+
+            var mf2P = TABCoopMod.Sync.CoopBalanceManager.GetMultiFactionProfileForPlayerCount(2, TABCoopMod.Sync.CoopBalancePreset.Balanced);
+            var mf3P = TABCoopMod.Sync.CoopBalanceManager.GetMultiFactionProfileForPlayerCount(3, TABCoopMod.Sync.CoopBalancePreset.Balanced);
+            var mf3PVanilla = TABCoopMod.Sync.CoopBalanceManager.GetMultiFactionProfileForPlayerCount(3, TABCoopMod.Sync.CoopBalancePreset.Vanilla);
+            Assert.Equal(360, mf2P.TargetNCells);
+            Assert.Equal(416, mf3P.TargetNCells);
+            Assert.Equal(1.0f / 3.0f, mf3PVanilla.EarlySwarmScale, precision: 5);
+
+            // Archon: Roaming Infected Weak/Medium (ShowCountdown=false, maxReps=10 or 5) and Swarm Easy (maxReps=4)
+            // must all receive EarlySwarmScale (1.10x / 1.20x), reserving LateSwarmScale (1.20x / 1.40x) for Swarm Hard & FinalSwarm.
+            Assert.Equal(1.10f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon2P, isFinalSwarm: false, showCountdown: false, maxReps: 10), precision: 4);
+            Assert.Equal(1.10f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon2P, isFinalSwarm: false, showCountdown: false, maxReps: 5), precision: 4);
+            Assert.Equal(1.10f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon2P, isFinalSwarm: false, showCountdown: true, maxReps: 4), precision: 4);
+            Assert.Equal(1.20f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon2P, isFinalSwarm: false, showCountdown: true, maxReps: 5), precision: 4);
+            Assert.Equal(1.20f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon2P, isFinalSwarm: true, showCountdown: true, maxReps: 1), precision: 4);
+
+            Assert.Equal(1.20f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon3P, isFinalSwarm: false, showCountdown: false, maxReps: 10), precision: 4);
+            Assert.Equal(1.20f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon3P, isFinalSwarm: false, showCountdown: false, maxReps: 5), precision: 4);
+            Assert.Equal(1.20f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon3P, isFinalSwarm: false, showCountdown: true, maxReps: 4), precision: 4);
+            Assert.Equal(1.40f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon3P, isFinalSwarm: false, showCountdown: true, maxReps: 5), precision: 4);
+            Assert.Equal(1.40f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon3P, isFinalSwarm: true, showCountdown: true, maxReps: 1), precision: 4);
+
+            // Multi-Faction contracts preserved.
+            Assert.Equal(1.36f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(true, mf2P, isFinalSwarm: false, showCountdown: false, maxReps: 10), precision: 4);
+            Assert.Equal(1.74f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(true, mf3P, isFinalSwarm: false, showCountdown: false, maxReps: 10), precision: 4);
+            Assert.Equal(0.58f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(true, mf3P, isFinalSwarm: false, showCountdown: true, maxReps: 4), precision: 4);
+            Assert.Equal(0.82f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(true, mf3P, isFinalSwarm: false, showCountdown: true, maxReps: 5), precision: 4);
+            Assert.Equal(1.0f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(true, mf3PVanilla, isFinalSwarm: false, showCountdown: false, maxReps: 10), precision: 4);
+
+            // Periodic pinning applies strictly to announced countdown swarms (ShowCountdown=true), keeping
+            // Roaming Infected Weak/Medium dispersed along the full border width like vanilla.
+            Assert.False(TABCoopMod.Patches.MultiWaveSwarmContext.ShouldPinPeriodicWaveSpawn(isFinalSwarm: false, showCountdown: false, attackCC: true));
+            Assert.True(TABCoopMod.Patches.MultiWaveSwarmContext.ShouldPinPeriodicWaveSpawn(isFinalSwarm: false, showCountdown: true, attackCC: true));
+            Assert.False(TABCoopMod.Patches.MultiWaveSwarmContext.ShouldPinPeriodicWaveSpawn(isFinalSwarm: true, showCountdown: true, attackCC: true));
+            Assert.False(TABCoopMod.Patches.MultiWaveSwarmContext.ShouldPinPeriodicWaveSpawn(isFinalSwarm: false, showCountdown: true, attackCC: false));
+        }
+
+        [Fact]
+        public void EnergyGridMultiBasePatch_ArchonMode_UsesRefCountedRebuildAndSkipsModLoader()
+        {
+            // Archon co-op sessions (IsMultiFactionActive=false) still invoke RebuildEnergyGridNow()
+            // during Client AsyncStructAlign / PlaceSyncedStructure and must bypass the broken vanilla
+            // non-ref-counted BFS that collapses all TeslaTowers within 30 ticks.
+            Assert.True(TABCoopMod.Patches.EnergyGridMultiBasePatch.ShouldUseRefCountedRebuild(
+                isModLoaderRuntime: false,
+                isMultiFactionActive: false,
+                isSessionActive: true,
+                isDeterministicActive: false,
+                isModCreatedLevel: false,
+                isOwnershipInitialized: false));
+
+            // Deterministic solo replay also replaces the broken vanilla rebuild.
+            Assert.True(TABCoopMod.Patches.EnergyGridMultiBasePatch.ShouldUseRefCountedRebuild(
+                isModLoaderRuntime: false,
+                isMultiFactionActive: false,
+                isSessionActive: false,
+                isDeterministicActive: true,
+                isModCreatedLevel: false,
+                isOwnershipInitialized: false));
+
+            // Multi-Faction keeps ref-counted rebuild active.
+            Assert.True(TABCoopMod.Patches.EnergyGridMultiBasePatch.ShouldUseRefCountedRebuild(
+                isModLoaderRuntime: false,
+                isMultiFactionActive: true,
+                isSessionActive: true,
+                isDeterministicActive: true,
+                isModCreatedLevel: true,
+                isOwnershipInitialized: true));
+
+            // Outside co-op/replay in vanilla single-player, keep original vanilla untouched.
+            Assert.False(TABCoopMod.Patches.EnergyGridMultiBasePatch.ShouldUseRefCountedRebuild(
+                isModLoaderRuntime: false,
+                isMultiFactionActive: false,
+                isSessionActive: false,
+                isDeterministicActive: false,
+                isModCreatedLevel: false,
+                isOwnershipInitialized: false));
+
+            // TABModLoader runtime rewrote UpdateEntitiesEnergy; never replace it with vanilla BFS patch.
+            Assert.False(TABCoopMod.Patches.EnergyGridMultiBasePatch.ShouldUseRefCountedRebuild(
+                isModLoaderRuntime: true,
+                isMultiFactionActive: true,
+                isSessionActive: true,
+                isDeterministicActive: true,
+                isModCreatedLevel: true,
+                isOwnershipInitialized: true));
+        }
+
+        [Fact]
+        public void EntityRefListReadinessGuard_ProtectsPendingRefEntitiesWithoutMutatingBackingList()
+        {
+            var e1 = new DXVision.DXEntity { ID = 1001UL };
+            var e2 = new DXVision.DXEntity { ID = 1002UL };
+
+            var refList = new DXVision.DXEntityRefList<DXVision.DXEntity>();
+            var fRefEntites = typeof(DXVision.DXEntityRefList<DXVision.DXEntity>)
+                .GetField("_RefEntites", BindingFlags.NonPublic | BindingFlags.Instance);
+            var fEntities = typeof(DXVision.DXEntityRefList<DXVision.DXEntity>)
+                .GetField("_Entities", BindingFlags.NonPublic | BindingFlags.Instance);
+            var fRefId = typeof(DXVision.DXEntityRef<DXVision.DXEntity>)
+                .GetField("_IDEntity", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(fRefEntites);
+            Assert.NotNull(fEntities);
+            Assert.NotNull(fRefId);
+
+            DXVision.DXEntityRef<DXVision.DXEntity> MakeSerializedRef(ulong id)
+            {
+                object boxed = default(DXVision.DXEntityRef<DXVision.DXEntity>);
+                fRefId.SetValue(boxed, id);
+                return (DXVision.DXEntityRef<DXVision.DXEntity>)boxed;
+            }
+
+            // Empty _RefEntites must fail safely (vanilla RandomElement() returns null -> .Area NRE)
+            fRefEntites.SetValue(refList, new List<DXVision.DXEntityRef<DXVision.DXEntity>>());
+            Assert.False(TABCoopMod.Core.GameBridge.IsEntityRefListResolvedAndNonEmpty(refList, _ => null));
+
+            var rawRefs = new List<DXVision.DXEntityRef<DXVision.DXEntity>>
+            {
+                MakeSerializedRef(e1.ID),
+                MakeSerializedRef(e2.ID)
+            };
+            fRefEntites.SetValue(refList, rawRefs);
+
+            // Simulate mid-DXScene.Init where carriage e1 is registered in DXGame._EntitiesByID,
+            // while trailing carriage e2 has not reached SceneChanged() yet.
+            var registered = new Dictionary<ulong, DXVision.DXEntity> { { e1.ID, e1 } };
+            Assert.False(TABCoopMod.Core.GameBridge.IsEntityRefListResolvedAndNonEmpty(
+                refList,
+                id => registered.TryGetValue(id, out var ent) ? ent : null));
+
+            // Critical invariant: checking readiness MUST NOT invoke .Entities (which clears _RefEntites).
+            Assert.NotNull(fRefEntites.GetValue(refList));
+
+            // Once e2 finishes SceneChanged() and enters _EntitiesByID, readiness passes.
+            registered[e2.ID] = e2;
+            Assert.True(TABCoopMod.Core.GameBridge.IsEntityRefListResolvedAndNonEmpty(
+                refList,
+                id => registered.TryGetValue(id, out var ent) ? ent : null));
+
+            // Simulate already-converted _Entities lists (empty, valid, null element, disposed element).
+            fRefEntites.SetValue(refList, null);
+            var liveEntities = new List<DXVision.DXEntity> { e1, e2 };
+            fEntities.SetValue(refList, liveEntities);
+            Assert.True(TABCoopMod.Core.GameBridge.IsEntityRefListResolvedAndNonEmpty(refList, _ => null));
+
+            liveEntities[1] = null;
+            Assert.False(TABCoopMod.Core.GameBridge.IsEntityRefListResolvedAndNonEmpty(refList, _ => null));
+
+            liveEntities[1] = e2;
+            e2.Dispose();
+            Assert.False(TABCoopMod.Core.GameBridge.IsEntityRefListResolvedAndNonEmpty(refList, _ => null));
+
+            liveEntities.Clear();
+            Assert.False(TABCoopMod.Core.GameBridge.IsEntityRefListResolvedAndNonEmpty(refList, _ => null));
+            Assert.False(TABCoopMod.Core.GameBridge.IsEntityRefListResolvedAndNonEmpty(null, _ => null));
+        }
+
+        [Fact]
+        public void SwarmOptM2AndM6_WorkerGatingAndIncrementalMerge_ScaleCleanly()
+        {
+            // Early/mid game with 900 physics bodies (walls/buildings/sensors) but <512 awake movers stays single-threaded.
+            Assert.Equal(1, SwarmAlgorithmicOptManager.ComputeEffectivePhys1WorkerCount(
+                sliceTotal: 900,
+                activeUpdateCount: 320,
+                hasActiveUpdateCount: true,
+                dormantCount: 140,
+                parkedKinematicCount: 0,
+                configuredWorkers: 4));
+
+            // Mid-size battle (512..1199 awake movers) caps at 2 workers so RenderFrame keeps ThreadPool headroom.
+            Assert.Equal(2, SwarmAlgorithmicOptManager.ComputeEffectivePhys1WorkerCount(
+                sliceTotal: 3200,
+                activeUpdateCount: 2800,
+                hasActiveUpdateCount: true,
+                dormantCount: 1600,
+                parkedKinematicCount: 400,
+                configuredWorkers: 4));
+
+            // Large/late-game swarm (>=1200 awake movers) engages full configured worker count.
+            Assert.Equal(4, SwarmAlgorithmicOptManager.ComputeEffectivePhys1WorkerCount(
+                sliceTotal: 15000,
+                activeUpdateCount: 14500,
+                hasActiveUpdateCount: true,
+                dormantCount: 2000,
+                parkedKinematicCount: 4000,
+                configuredWorkers: 4));
+
+            // Incremental sorted merge preserves ascending ID order on both append fast path and interleaved merge.
+            var existing = new List<DXVision.DXEntity>
+            {
+                new DXVision.DXEntity { ID = 10UL },
+                new DXVision.DXEntity { ID = 30UL },
+                new DXVision.DXEntity { ID = 50UL }
+            };
+            var scratch = new List<DXVision.DXEntity>();
+
+            var interleavedBatch = new List<DXVision.DXEntity>
+            {
+                new DXVision.DXEntity { ID = 40UL },
+                new DXVision.DXEntity { ID = 5UL },
+                new DXVision.DXEntity { ID = 25UL }
+            };
+            SwarmAlgorithmicOptManager.MergeSortedEntitiesById(ref existing, interleavedBatch, ref scratch);
+            Assert.Equal(new[] { 5UL, 10UL, 25UL, 30UL, 40UL, 50UL }, existing.ConvertAll(e => e.ID));
+
+            var appendBatch = new List<DXVision.DXEntity>
+            {
+                new DXVision.DXEntity { ID = 80UL },
+                new DXVision.DXEntity { ID = 60UL }
+            };
+            SwarmAlgorithmicOptManager.MergeSortedEntitiesById(ref existing, appendBatch, ref scratch);
+            Assert.Equal(new[] { 5UL, 10UL, 25UL, 30UL, 40UL, 50UL, 60UL, 80UL }, existing.ConvertAll(e => e.ID));
+        }
+
+        [Fact]
+        public void ClientCushionAndFrameBudget_EliminateSingleTickBrakeStalls()
+        {
+            Assert.Equal(
+                DeterministicSandboxPatches.ClientCushionMode_HoldGate,
+                DeterministicSandboxPatches.EvaluateClientCushionPacing(-1, 2, out int cap0, out _, out bool blocked0));
+            Assert.Equal(0, cap0);
+            Assert.True(blocked0);
+
+            // 1 tick shy of pre-sync cushion with readyAhead >= 1 uses smooth SoftPace instead of 0-tick freeze.
+            Assert.Equal(
+                DeterministicSandboxPatches.ClientCushionMode_SoftPace,
+                DeterministicSandboxPatches.EvaluateClientCushionPacing(1, 2, out int cap1, out double pace1, out bool blocked1));
+            Assert.Equal(1, cap1);
+            Assert.True(pace1 > 1.0 && pace1 < 1.5);
+            Assert.False(blocked1);
+
+            Assert.Equal(
+                DeterministicSandboxPatches.ClientCushionMode_HoldCushion,
+                DeterministicSandboxPatches.EvaluateClientCushionPacing(0, 2, out int cap2, out _, out bool blocked2));
+            Assert.Equal(0, cap2);
+            Assert.False(blocked2);
+
+            Assert.Equal(
+                DeterministicSandboxPatches.ClientCushionMode_Normal,
+                DeterministicSandboxPatches.EvaluateClientCushionPacing(2, 2, out int cap3, out double pace3, out bool blocked3));
+            Assert.Equal(1, cap3);
+            Assert.Equal(1.0, pace3);
+            Assert.False(blocked3);
+
+            // Post-render catchup budget avoids chaining synchronous heavy 1x ticks while supporting >1x speed.
+            Assert.Equal(52.0, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(1.0, 30.0, isClientCatchingUp: false));
+            Assert.Equal(62.0, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(1.0, 12.0, isClientCatchingUp: false));
+            Assert.Equal(76.0, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(1.0, 30.0, isClientCatchingUp: true));
+            Assert.Equal(112.0, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(4.0, 15.0, isClientCatchingUp: false));
+            Assert.Equal(120.0, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(6.0, 15.0, isClientCatchingUp: false));
+        }
+
+        [Fact]
+        public void DeterministicOrderUnitsByLevelThenId_BreaksLevelTiesDeterministically()
+        {
+            var e1 = new DXVision.DXEntity { ID = 300UL };
+            var e2 = new DXVision.DXEntity { ID = 100UL };
+            var e3 = new DXVision.DXEntity { ID = 200UL };
+            var e4 = new DXVision.DXEntity { ID = 50UL };
+
+            var levels = new Dictionary<ulong, int>
+            {
+                { 300UL, 1 },
+                { 100UL, 1 },
+                { 200UL, 0 },
+                { 50UL, 1 }
+            };
+
+            LockstepClock.EnableDeterministicSandbox(12345);
+            try
+            {
+                var orderedA = TABCoopMod.Patches.Patch_ZXLevelState_Determinism_EnhancerCacheReset
+                    .DeterministicOrderUnitsByLevelThenId(new[] { e1, e2, e3, e4 }, e => levels[e.ID]);
+                var orderedB = TABCoopMod.Patches.Patch_ZXLevelState_Determinism_EnhancerCacheReset
+                    .DeterministicOrderUnitsByLevelThenId(new[] { e4, e3, e1, e2 }, e => levels[e.ID]);
+
+                ulong[] expected = { 200UL, 50UL, 100UL, 300UL };
+                Assert.Equal(expected, System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Select(orderedA, e => e.ID)));
+                Assert.Equal(expected, System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Select(orderedB, e => e.ID)));
+            }
+            finally
+            {
+                LockstepClock.DisableDeterministicSandbox();
+            }
+
+            Assert.False(TABCoopMod.Core.GameBridge.TryCancelQueueSlotObject(null, 0));
+            Assert.False(TABCoopMod.Core.GameBridge.TryCancelQueueSlotObject(new object(), -1));
+        }
+
+        [Fact]
+        public void StageB_FireCountdown_And_EntitySpatialSorts_AreDeterministic()
+        {
+            LockstepClock.EnableDeterministicSandbox(24680);
+            try
+            {
+                // 1. Fire 34-tick deterministic fade countdown (replaces SceneObject.Opacity <= 0f check)
+                int ticks = 0;
+                bool dispose = false;
+                for (int i = 0; i < LockstepClock.DeterministicFireFadeTotalTicks - 1; i++)
+                {
+                    float op = LockstepClock.StepDeterministicFireFadeCountdown(ref ticks, 1.0f, out dispose);
+                    Assert.False(dispose);
+                    Assert.True(op > 0f);
+                }
+                float finalOp = LockstepClock.StepDeterministicFireFadeCountdown(ref ticks, 1.0f, out dispose);
+                Assert.True(dispose);
+                Assert.Equal(0f, finalOp);
+
+                // Partial opacity reload resumes deterministically from exact remaining tick count
+                int partialTicks = 0;
+                LockstepClock.StepDeterministicFireFadeCountdown(ref partialTicks, 0.29f, out bool disposePartial);
+                Assert.False(disposePartial);
+                Assert.Equal(9, partialTicks);
+
+                // 2. Entity ascending & descending sorters (AOE / Fire / ZXExplosion / ShockingTower / Zombie.OnAttacked)
+                var eA = new DXVision.DXEntity { ID = 300UL };
+                var eB = new DXVision.DXEntity { ID = 100UL };
+                var eC = new DXVision.DXEntity { ID = 200UL };
+
+                var ascList = new List<DXVision.DXEntity> { eA, eB, eC };
+                TABCoopMod.Core.GameBridge.SortEntityListAscendingById(ascList);
+                Assert.Equal(new[] { 100UL, 200UL, 300UL }, ascList.ConvertAll(e => e.ID));
+
+                var descList = new List<DXVision.DXEntity> { eB, eA, eC };
+                TABCoopMod.Core.GameBridge.SortEntityListDescendingById(descList);
+                Assert.Equal(new[] { 300UL, 200UL, 100UL }, descList.ConvertAll(e => e.ID));
+
+                // 3. FindDefensiveStructure tie-breaking by lowest Entity.ID on identical distance
+                var w1 = new DXVision.DXEntity { ID = 550UL, Position = new System.Drawing.PointF(10f, 10f), Size = new System.Drawing.SizeF(1f, 1f) };
+                var w2 = new DXVision.DXEntity { ID = 220UL, Position = new System.Drawing.PointF(10f, 10f), Size = new System.Drawing.SizeF(1f, 1f) };
+                DXVision.DXEntity bestA = CEntityWatcherDeterministicSortPatch.SelectBestDefensiveCandidate(
+                    new[] { w1, w2 },
+                    new System.Drawing.PointF(8f, 10f),
+                    new System.Drawing.PointF(12f, 10f),
+                    typeof(DXVision.DXEntity));
+                DXVision.DXEntity bestB = CEntityWatcherDeterministicSortPatch.SelectBestDefensiveCandidate(
+                    new[] { w2, w1 },
+                    new System.Drawing.PointF(8f, 10f),
+                    new System.Drawing.PointF(12f, 10f),
+                    typeof(DXVision.DXEntity));
+                Assert.Same(w2, bestA);
+                Assert.Same(w2, bestB);
+
+                // 4. Non-generic CLR-safe IList sort on real internal List<ZXEntity> & SortInfectionNestsEnumerable
+                TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+                var realZxList = (System.Collections.IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(TABCoopMod.Core.GameBridge.TypeZXEntity));
+                Type tRanger = TABCoopMod.Core.GameBridge.GameAssembly.GetType("ZX.Entities.Ranger");
+                var z1 = (DXVision.DXEntity)Activator.CreateInstance(tRanger, nonPublic: true);
+                z1.ID = 300UL;
+                var z2 = (DXVision.DXEntity)Activator.CreateInstance(tRanger, nonPublic: true);
+                z2.ID = 100UL;
+                realZxList.Add(z1);
+                realZxList.Add(z2);
+                TABCoopMod.Core.GameBridge.SortZxEntityIListAscending(realZxList);
+                Assert.Same(z2, realZxList[0]);
+                Assert.Same(z1, realZxList[1]);
+
+                Type tNest = TABCoopMod.Core.GameBridge.GameAssembly.GetType(TABCoopMod.Core.ObfuscatedSymbols.Type_CInfectionNest);
+                var n1 = (DXVision.DXComponent)Activator.CreateInstance(tNest, nonPublic: true);
+                var n2 = (DXVision.DXComponent)Activator.CreateInstance(tNest, nonPublic: true);
+                eA.AddComponent(n1);
+                eB.AddComponent(n2);
+                var rawNests = new DXVision.DXComponent[] { n1, n2 };
+                var sortedObj = TABCoopMod.Patches.WorldSpawnScheduler.SortInfectionNestsEnumerable(rawNests);
+                Assert.True(typeof(IEnumerable<>).MakeGenericType(tNest).IsInstanceOfType(sortedObj));
+                var outList = new List<DXVision.DXComponent>();
+                foreach (object o in (System.Collections.IEnumerable)sortedObj) outList.Add((DXVision.DXComponent)o);
+                Assert.Equal(new[] { 100UL, 300UL }, outList.ConvertAll(c => c.Entity.ID));
+            }
+            finally
+            {
+                LockstepClock.DisableDeterministicSandbox();
+            }
+        }
+
+        [Fact]
+        public void StageC_SavePayloadRoundTrip_Mt19937Restore_And_TieBreakers_AreDeterministic()
+        {
+            LockstepClock.EnableDeterministicSandbox(20261208, 123456L);
+            try
+            {
+                // 1. MT19937 exact mid-stream state capture & restoration (#64)
+                var rngA = new DXVision.DXRandom(77777);
+                for (int i = 0; i < 193; i++) rngA.Next(); // arbitrary unaligned draw index mid-table
+
+                Assert.True(DXRandomCtorPatch.CaptureState(rngA, out uint[] mtSaved, out int mtiSaved));
+                var rngB = new DXVision.DXRandom(99999);
+                Assert.True(DXRandomCtorPatch.RestoreState(rngB, mtSaved, mtiSaved));
+
+                // Draw across boundary (624 wraparound) and verify exact equality
+                for (int i = 0; i < 800; i++)
+                    Assert.Equal(rngA.Next(), rngB.Next());
+
+                // 2. DeterministicSavePayload binary serialize/deserialize round-trip (#66 + #64 + #70)
+                var payload = new DeterministicSavePayload
+                {
+                    IAIteration = 53640L,
+                    IAIterationInt = 53640,
+                    GameTimeBits = BitConverter.DoubleToInt64Bits(53640 * LockstepClock.MsPerLogicTick),
+                    LastGameTimeIAUpdateBits = BitConverter.DoubleToInt64Bits(53640 * LockstepClock.MsPerLogicTick),
+                    PhysicsIteration = 21456u,
+                    PhysicsNUpdates = 21456u,
+                    PhysicsLastGameTimeUpdateBits = BitConverter.DoubleToInt64Bits(53640 * LockstepClock.MsPerLogicTick - 12.5),
+                    PhysicsTimeBodyPositionBits = BitConverter.DoubleToInt64Bits(1787916.6666666667),
+                    PhysicsTimeLastBodyPositionBits = BitConverter.DoubleToInt64Bits(1787833.3333333333),
+                    PhysicsFactorInterpolationBits = BitConverter.DoubleToInt64Bits(0.012),
+                    HasLogicOrigin = true,
+                    LogicOriginIteration = 1000L,
+                    LogicOriginTimeMsBits = BitConverter.DoubleToInt64Bits(33333.333333333336),
+                    SyncedRandomSeed = 20261208,
+                    SyncedEntityIdCounter = 987654L,
+                    SyncedProjectileIdCounter = 456789L,
+                    LastReanchoredSimTick = 53639,
+                    SeedCounter = 4242L,
+                    NonSimSeedCounter = 111L,
+                    SyncedGlobal = new DeterministicSavePayload.RandomStateBlob { Mt = mtSaved, Mti = mtiSaved }
+                };
+                payload.BehaviourRandoms.Add(new DeterministicSavePayload.NamedRandomState
+                {
+                    TypeFullName = "ZX.Behaviours.BZombie",
+                    State = new DeterministicSavePayload.RandomStateBlob { Mt = mtSaved, Mti = 321 }
+                });
+                payload.LevelEventRandoms.Add(new DeterministicSavePayload.EventRandomState
+                {
+                    Index = 2,
+                    EventId = 88,
+                    State = new DeterministicSavePayload.RandomStateBlob { Mt = mtSaved, Mti = 444 }
+                });
+                payload.DynamicPhysicsEntities.Add(new DeterministicSavePayload.DynamicPhysicsEntityState
+                {
+                    EntityId = 792774479010554305UL,
+                    EntityAngle = 180.5f,
+                    PosX = 148.8828f,
+                    PosY = 122.0518f,
+                    PhysPosX = 148.8828f,
+                    PhysPosY = 122.0518f,
+                    LastPosX = 148.4971f,
+                    LastPosY = 122.0039f,
+                    PosCompX = 148.8828f,
+                    PosCompY = 122.0518f,
+                    LastPosCompX = 148.4971f,
+                    LastPosCompY = 122.0039f,
+                    PhysVelX = 4.684f,
+                    PhysVelY = 0.581f,
+                    VelX = 4.684f,
+                    VelY = 0.581f,
+                    PhysForceX = 0.125f,
+                    PhysForceY = -0.25f,
+                    PhysMass = 1.0f,
+                    IdleTime = 0.083f,
+                    CollisionMask = 7u,
+                    HasMovable = true,
+                    MovCurrentSpeed = 5.2f,
+                    MovAppliedMass = 1.0f,
+                    MovBellFactor = 0.3f,
+                    MovPopNext = true,
+                    MovTimeTargetChanged = 955795,
+                    MovTargetAngle = 92.25f,
+                    MovMode = 2,
+                    MovDirectPathFlag = true,
+                    MovWasInPathMode = true,
+                    MovStuckT5 = 954000,
+                    MovStuckP5X = 145.5f,
+                    MovStuckP5Y = 120.25f,
+                    HasMovTargetPos = true,
+                    MovTargetPosX = 152.5f,
+                    MovTargetPosY = 122.25f,
+                    MovPath = new List<System.Drawing.Point> { new System.Drawing.Point(150, 122), new System.Drawing.Point(152, 122) },
+                    MovPendingPath = new List<System.Drawing.Point> { new System.Drawing.Point(151, 122) },
+                    HasSprite = true,
+                    SprAction = 14,
+                    SprSpriteAction = 14,
+                    SprDuration = 2000,
+                    SprFlags = 1,
+                    SprTimeAnimStart = 955795,
+                    SprAnimProgress = 0.66f,
+                    HasFastBehaviour = true,
+                    BehWaitDuration = 1200,
+                    BehTargetPos = new System.Drawing.PointF(152.5f, 122.25f),
+                    BehLastSpecAnimTime = 900100,
+                    BehActionPrepared = true,
+                    BehHasActionTarget = true,
+                    BehActionTargetPos = new System.Drawing.PointF(160.125f, 125.375f),
+                    HasCmdTarget = true,
+                    CmdTargetPos = new System.Drawing.PointF(160.125f, 125.375f),
+                    CmdTargetOrigin = new System.Drawing.PointF(148.8828f, 122.0518f),
+                    CmdTargetSize = new System.Drawing.SizeF(1.5f, 2.5f),
+                    HasProjectile = true,
+                    ProjOrigin = new System.Drawing.PointF(140f, 110f),
+                    ProjDestiny = new System.Drawing.PointF(150f, 115f),
+                    ProjDX = 0.3233f,
+                    ProjDY = -0.2355f,
+                    ProjFactorTime = 0.42f,
+                    RallyPath = new List<System.Drawing.PointF> { new System.Drawing.PointF(159.5f, 124.5f), new System.Drawing.PointF(152.069824f, 122.221436f) },
+                    BehInternal = new DXVision.DXBehaviourData.SerializableData
+                    {
+                        BehaviourModelCheckSum = 42u,
+                        CurrentNode = 7u,
+                        OpenNodes = new List<uint> { 1u, 7u },
+                        RunningNodes = new List<uint> { 7u },
+                        FixedNodes = new List<uint>(),
+                        MemCompositorCurrentChild = new Dictionary<uint, int> { [1u] = 2 },
+                        StartingTimeNodes = new Dictionary<uint, int> { [7u] = 955000 },
+                        NodeStates = new Dictionary<uint, object> { [7u] = 99 }
+                    }
+                });
+
+                payload.FlowCacheSeeds.Add(new DeterministicSavePayload.FlowCacheSeedState
+                {
+                    CellSize = 1, TargetX = 152, TargetY = 122, Mask = 0xFFFFEFFF, NearPath = true, QueryCount = 3, HasFlow = true
+                });
+                payload.PendingFlowQueryKeys.Add(new DeterministicSavePayload.PendingFlowQueryKey
+                {
+                    CellSize = 1, X1 = 158, Y1 = 124, X2 = 140, Y2 = 127, Mask = 0xFFFFEFFF, NearPath = true
+                });
+                byte[] wire = payload.SerializeToBytes();
+                Assert.True(DeterministicSavePayload.TryDeserialize(wire, out var decoded));
+                Assert.Equal(53640, decoded.IAIterationInt);
+                Assert.Equal(21456u, decoded.PhysicsIteration);
+                Assert.Equal(21456u, decoded.PhysicsNUpdates);
+                Assert.Equal(payload.PhysicsLastGameTimeUpdateBits, decoded.PhysicsLastGameTimeUpdateBits);
+                Assert.Equal(payload.GameTimeBits, decoded.GameTimeBits);
+                Assert.Equal(mtiSaved, decoded.SyncedGlobal.Mti);
+                Assert.Equal(mtSaved, decoded.SyncedGlobal.Mt);
+                Assert.Single(decoded.BehaviourRandoms);
+                Assert.Equal("ZX.Behaviours.BZombie", decoded.BehaviourRandoms[0].TypeFullName);
+                Assert.Single(decoded.LevelEventRandoms);
+                Assert.Equal(88, decoded.LevelEventRandoms[0].EventId);
+                Assert.Single(decoded.DynamicPhysicsEntities);
+                var decEnt = decoded.DynamicPhysicsEntities[0];
+                Assert.Equal(792774479010554305UL, decEnt.EntityId);
+                Assert.Equal(180.5f, decEnt.EntityAngle);
+                Assert.Equal(4.684f, decEnt.PhysVelX);
+                Assert.Equal(0.581f, decEnt.PhysVelY);
+                Assert.Equal(5.2f, decEnt.MovCurrentSpeed);
+                Assert.Equal(0.3f, decEnt.MovBellFactor);
+                Assert.Equal(955795, decEnt.MovTimeTargetChanged);
+                Assert.Equal(954000, decEnt.MovStuckT5);
+                Assert.True(decEnt.MovDirectPathFlag);
+                Assert.True(decEnt.HasMovTargetPos);
+                Assert.Equal(152.5f, decEnt.MovTargetPosX);
+                Assert.Equal(2, decEnt.MovPath.Count);
+                Assert.Single(decEnt.MovPendingPath);
+                Assert.Equal(151, decEnt.MovPendingPath[0].X);
+                Assert.True(decEnt.HasSprite);
+                Assert.Equal(2000, decEnt.SprDuration);
+                Assert.Equal(955795, decEnt.SprTimeAnimStart);
+                Assert.True(decEnt.MovPopNext);
+                Assert.True(decEnt.HasFastBehaviour);
+                Assert.Equal(1200, decEnt.BehWaitDuration);
+                Assert.True(decEnt.BehActionPrepared);
+                Assert.True(decEnt.BehHasActionTarget);
+                Assert.Equal(160.125f, decEnt.BehActionTargetPos.X);
+                Assert.True(decEnt.HasCmdTarget);
+                Assert.Equal(160.125f, decEnt.CmdTargetPos.X);
+                Assert.Equal(1.5f, decEnt.CmdTargetSize.Width);
+                Assert.True(decEnt.HasProjectile);
+                Assert.Equal(0.3233f, decEnt.ProjDX);
+                Assert.Equal(0.42f, decEnt.ProjFactorTime);
+                Assert.Equal(2, decEnt.RallyPath.Count);
+                Assert.Equal(152.069824f, decEnt.RallyPath[1].X);
+                Assert.Single(decoded.FlowCacheSeeds);
+                Assert.Equal(152, decoded.FlowCacheSeeds[0].TargetX);
+                Assert.True(decoded.FlowCacheSeeds[0].HasFlow);
+                Assert.Single(decoded.PendingFlowQueryKeys);
+                Assert.Equal(140, decoded.PendingFlowQueryKeys[0].X2);
+                Assert.Equal(7u, decEnt.BehInternal.CurrentNode);
+                Assert.Equal(2, decEnt.BehInternal.MemCompositorCurrentChild[1u]);
+                Assert.Equal(99, decEnt.BehInternal.NodeStates[7u]);
+
+                // 3. Stage C (#51) PickTargetCommandCenter tie-breaker: equal distSq prefers lower PlayerId then Entity.ID
+                var ccP2 = new DXVision.DXEntity { ID = 100UL, CellX = 110, CellY = 100 };
+                var ccP1 = new DXVision.DXEntity { ID = 500UL, CellX = 90, CellY = 100 };
+                byte OwnerOf(ulong id) => id == 100UL ? (byte)2 : (id == 500UL ? (byte)1 : (byte)3);
+
+                int idxOrder1 = TABCoopMod.Sync.FactionOwnershipTracker.SelectNearestCommandCenterIndex(100, 100, new[] { ccP2, ccP1 }, OwnerOf);
+                int idxOrder2 = TABCoopMod.Sync.FactionOwnershipTracker.SelectNearestCommandCenterIndex(100, 100, new[] { ccP1, ccP2 }, OwnerOf);
+                Assert.Equal(1, idxOrder1); // ccP1 (Player 1) chosen despite higher Entity.ID
+                Assert.Equal(0, idxOrder2);
+
+                // Same PlayerId equidistant falls back deterministically to lowest Entity.ID
+                byte SameOwner(ulong id) => 1;
+                int tieId1 = TABCoopMod.Sync.FactionOwnershipTracker.SelectNearestCommandCenterIndex(100, 100, new[] { ccP2, ccP1 }, SameOwner);
+                int tieId2 = TABCoopMod.Sync.FactionOwnershipTracker.SelectNearestCommandCenterIndex(100, 100, new[] { ccP1, ccP2 }, SameOwner);
+                Assert.Equal(0, tieId1);
+                Assert.Equal(1, tieId2);
+
+                // 4. Stage C (#53) PickableItem proximity sort: closer unit first; equidistant breaks by ascending ID
+                var pickable = new DXVision.DXEntity { ID = 999UL, Position = new System.Drawing.PointF(50f, 50f) };
+                var unitFar = new DXVision.DXEntity { ID = 10UL, Position = new System.Drawing.PointF(50.4f, 50.0f) };
+                var unitEqHigh = new DXVision.DXEntity { ID = 80UL, Position = new System.Drawing.PointF(50.2f, 50.0f) };
+                var unitEqLow = new DXVision.DXEntity { ID = 40UL, Position = new System.Drawing.PointF(50.2f, 50.0f) };
+
+                var candidates = new List<DXVision.DXEntity> { unitFar, unitEqHigh, unitEqLow };
+                TABCoopMod.Core.GameBridge.SortPickableCandidatesByDistSqAndId(candidates, pickable);
+                Assert.Equal(new[] { 40UL, 80UL, 10UL }, candidates.ConvertAll(u => u.ID));
+
+                // 5. Stage C (#70) exact multiplication clock helper matches origin + tick * MsPerLogicTick
+                LockstepClock.AnchorLogicTimeOrigin(1000L, 33333.0);
+                double tMul = LockstepClock.ComputeLogicTimeMsForIteration(61000L);
+                Assert.Equal(33333.0 + 60000L * LockstepClock.MsPerLogicTick, tMul, precision: 6);
+            }
+            finally
+            {
+                LockstepClock.DisableDeterministicSandbox();
+            }
+        }
+
+        [Fact]
+        public void PrewarmFlowCache_StaysDeterministicAbove32TargetsAndAcrossWorkers()
+        {
+            DeterministicPathfindingPatch.InvalidateAllCachedData();
+            uint[,] grid = new uint[32, 32];
+            for (int y = 0; y < 32; y++)
+            {
+                for (int x = 0; x < 32; x++)
+                    grid[x, y] = 0u;
+            }
+            grid[10, 10] = 3u;
+            grid[10, 11] = 3u;
+            grid[10, 12] = 2000u;
+
+            // 48 unique targets exceeds old MaxFlowCacheEntries=32; verify all remain retained and
+            // flow paths remain bit-identical across 1-worker vs 4-worker parallel builds.
+            var targets = new System.Drawing.Point[48];
+            int idx = 0;
+            for (int y = 14; y < 22 && idx < targets.Length; y++)
+                for (int x = 14; x < 20 && idx < targets.Length; x++)
+                    targets[idx++] = new System.Drawing.Point(x, y);
+
+            var start = new System.Drawing.Point(6, 8);
+            const uint mask = 0xFFFFEFFFu;
+
+            DeterministicPathfindingPatch.InvalidateAllCachedData();
+            var pW1 = DeterministicPathfindingPatch.TestPrewarmAndLookupFlowSnapshot(
+                grid, 100, start, targets, 5, mask, 1,
+                out int cntW1, out bool retainedW1);
+
+            DeterministicPathfindingPatch.InvalidateAllCachedData();
+            var pW4 = DeterministicPathfindingPatch.TestPrewarmAndLookupFlowSnapshot(
+                grid, 100, start, targets, 5, mask, 4,
+                out int cntW4, out bool retainedW4);
+
+            Assert.True(retainedW1);
+            Assert.True(retainedW4);
+            Assert.Equal(48, cntW1);
+            Assert.Equal(48, cntW4);
+            Assert.NotNull(pW1);
+            Assert.Equal(pW1, pW4);
+        }
+
+        [Fact]
+        public void FactionUnitSnapParams_ResetsPathAndAvoidsHalfNudgeAmplification()
+        {
+            TABCoopMod.Sync.CoopSessionManager.ComputeFactionUnitSnapParams(
+                dist: 0.45f, moveSinceTickSq: 0.01f,
+                out float dampStationary, out bool resetStationary, out bool zeroVelStationary);
+            Assert.Equal(1.0f, dampStationary);
+            Assert.True(resetStationary);
+            Assert.False(zeroVelStationary);
+
+            TABCoopMod.Sync.CoopSessionManager.ComputeFactionUnitSnapParams(
+                dist: 0.65f, moveSinceTickSq: 0.50f,
+                out float dampMoving, out bool resetMoving, out bool zeroVelMoving);
+            Assert.Equal(0.85f, dampMoving);
+            Assert.True(resetMoving);
+            Assert.False(zeroVelMoving);
+
+            TABCoopMod.Sync.CoopSessionManager.ComputeFactionUnitSnapParams(
+                dist: 1.05f, moveSinceTickSq: 0.50f,
+                out float dampHard, out bool resetHard, out bool zeroVelHard);
+            Assert.Equal(1.0f, dampHard);
+            Assert.True(resetHard);
+            Assert.True(zeroVelHard);
+        }
+
+        [Fact]
+        public void AsyncTeleport_ShiftsStuckAnchorsWithoutWipingDisplacement()
+        {
+            var anchor = new PointF(12.5f, 24.25f);
+            bool shifted = TABCoopMod.Core.GameBridge.TryShiftAnchorPoint(anchor, -0.75f, 0.5f, out PointF moved);
+            Assert.True(shifted);
+            Assert.Equal(11.75f, moved.X, precision: 5);
+            Assert.Equal(24.75f, moved.Y, precision: 5);
+
+            // Displacement relative to pre-snap entity pos equals post-snap displacement (no false stuck-abort)
+            var posBefore = new PointF(14.0f, 25.0f);
+            var posAfter = new PointF(posBefore.X - 0.75f, posBefore.Y + 0.5f);
+            Assert.Equal(posBefore.X - anchor.X, posAfter.X - moved.X, precision: 5);
+            Assert.Equal(posBefore.Y - anchor.Y, posAfter.Y - moved.Y, precision: 5);
+
+            // Sentinel / NaN / zero-snap anchors remain untouched
+            Assert.False(TABCoopMod.Core.GameBridge.TryShiftAnchorPoint(PointF.Empty, 1.0f, 1.0f, out _));
+            Assert.False(TABCoopMod.Core.GameBridge.TryShiftAnchorPoint(new PointF(float.NaN, 5f), 1.0f, 1.0f, out _));
+            Assert.False(TABCoopMod.Core.GameBridge.TryShiftAnchorPoint(anchor, 0f, 0f, out _));
+        }
+
+        [Fact]
+        public void PosRealignCooldown_BlocksRapidResnapAndHandlesTickSkew()
+        {
+            int cooldown = TABCoopMod.Sync.CoopSessionManager.PlayerUnitPosRealignCooldownTicks;
+            Assert.True(cooldown >= 30);
+
+            Assert.True(TABCoopMod.Sync.CoopSessionManager.IsElapsedWithinCooldown(1000, 1000, cooldown));
+            Assert.True(TABCoopMod.Sync.CoopSessionManager.IsElapsedWithinCooldown(1000, 1000 + cooldown - 1, cooldown));
+            Assert.False(TABCoopMod.Sync.CoopSessionManager.IsElapsedWithinCooldown(1000, 1000 + cooldown, cooldown));
+            Assert.False(TABCoopMod.Sync.CoopSessionManager.IsElapsedWithinCooldown(1000, 995, cooldown));
+        }
+
+        [Fact]
+        public void ClusteredPathfinding_RetriesExactOriginWhenClusterYieldsShortOrNullPath()
+        {
+            var p1 = new Point(11, 11);
+            var clustered = new Point(10, 10);
+            var p2 = new Point(80, 80);
+
+            Assert.False(DeterministicPathfindingPatch.ShouldRetryUnclusteredOrigin(p1, p1, p2, null));
+            Assert.True(DeterministicPathfindingPatch.ShouldRetryUnclusteredOrigin(p1, clustered, p2, null));
+            Assert.True(DeterministicPathfindingPatch.ShouldRetryUnclusteredOrigin(p1, clustered, p2, new List<Point>()));
+            Assert.True(DeterministicPathfindingPatch.ShouldRetryUnclusteredOrigin(p1, clustered, p2, new List<Point> { clustered }));
+            Assert.True(DeterministicPathfindingPatch.ShouldRetryUnclusteredOrigin(p1, clustered, p2, new List<Point> { clustered, p1 }));
+            Assert.False(DeterministicPathfindingPatch.ShouldRetryUnclusteredOrigin(p1, clustered, p2, new List<Point> { clustered, new Point(11, 11), p2 }));
+            Assert.False(DeterministicPathfindingPatch.ShouldRetryUnclusteredOrigin(p1, clustered, p2, new List<Point> { clustered, p2 }));
+
+            // Enclosed 4x4 room [8..11, 8..11] facing distant target (80,80) with nearPath=true:
+            // retrying from exact unclustered p1=(11,11) must resolve [p1] (stopping cleanly on entity cell)
+            // rather than leaving Path starting at clusteredP1 != p1.
+            DeterministicPathfindingPatch.InvalidateAllCachedData();
+            uint[,] grid = new uint[96, 96];
+            for (int i = 7; i <= 12; i++)
+            {
+                grid[i, 7] = 1u;
+                grid[i, 12] = 1u;
+                grid[7, i] = 1u;
+                grid[12, i] = 1u;
+            }
+
+            List<Point> resolved = DeterministicPathfindingPatch.TestResolveGridPathWithClusterFallback(
+                grid, cellSize: 1, p1: p1, p2: p2, mask: 1u, nearPath: true, maxNodes: null, gridVer: 99123);
+
+            Assert.NotNull(resolved);
+            Assert.NotEmpty(resolved);
+            Assert.Equal(p1, resolved[0]);
+            Assert.Equal(p1, resolved[resolved.Count - 1]);
+        }
+
+        [Fact]
+        public void DiagonalCornerPinch_BlocksShortcutOnlyWhenBothCardinalNeighborsBlocked()
+        {
+            Assert.True(EntityFree1uPathFastPatch.IsDiagonalCornerPinchBlocked(1, 1, cardXAvailable: false, cardYAvailable: false));
+            Assert.True(EntityFree1uPathFastPatch.IsDiagonalCornerPinchBlocked(-1, 1, cardXAvailable: false, cardYAvailable: false));
+            Assert.False(EntityFree1uPathFastPatch.IsDiagonalCornerPinchBlocked(1, 1, cardXAvailable: true, cardYAvailable: false));
+            Assert.False(EntityFree1uPathFastPatch.IsDiagonalCornerPinchBlocked(1, 1, cardXAvailable: false, cardYAvailable: true));
+            Assert.False(EntityFree1uPathFastPatch.IsDiagonalCornerPinchBlocked(1, 0, cardXAvailable: false, cardYAvailable: false));
+            Assert.False(EntityFree1uPathFastPatch.IsDiagonalCornerPinchBlocked(2, 2, cardXAvailable: false, cardYAvailable: false));
+        }
+
+        [Fact]
+        public void DeterministicSavePayload_RoundTripsDeferredRoamerMobilizations_V8()
+        {
+            var payload = new DeterministicSavePayload
+            {
+                IAIterationInt = 61200,
+                PhysicsIteration = 24480u,
+                PhysicsNUpdates = 24480u
+            };
+            payload.DeferredRoamerMobilizations.Add(new DeterministicSavePayload.DeferredRoamerState
+            {
+                DueTick = 61350,
+                HardDeadlineTick = 62100,
+                EntityId = 9001001UL
+            });
+            payload.DeferredRoamerMobilizations.Add(new DeterministicSavePayload.DeferredRoamerState
+            {
+                DueTick = 61800,
+                HardDeadlineTick = 62100,
+                EntityId = 9001002UL
+            });
+
+            byte[] wire = payload.SerializeToBytes();
+            Assert.True(DeterministicSavePayload.TryDeserialize(wire, out var decoded));
+            Assert.Equal(2, decoded.DeferredRoamerMobilizations.Count);
+            Assert.Equal(61350, decoded.DeferredRoamerMobilizations[0].DueTick);
+            Assert.Equal(62100, decoded.DeferredRoamerMobilizations[0].HardDeadlineTick);
+            Assert.Equal(9001001UL, decoded.DeferredRoamerMobilizations[0].EntityId);
+            Assert.Equal(61800, decoded.DeferredRoamerMobilizations[1].DueTick);
+            Assert.Equal(62100, decoded.DeferredRoamerMobilizations[1].HardDeadlineTick);
+            Assert.Equal(9001002UL, decoded.DeferredRoamerMobilizations[1].EntityId);
+
+            var emptyPayload = new DeterministicSavePayload();
+            byte[] emptyWire = emptyPayload.SerializeToBytes();
+            Assert.True(DeterministicSavePayload.TryDeserialize(emptyWire, out var decodedEmpty));
+            Assert.Empty(decodedEmpty.DeferredRoamerMobilizations);
+        }
+
+        [Fact]
+        public void SwarmAlgorithmicOptManager_ImportExportDeferredMobilizations_SortsAndInvalidatesCleanly()
+        {
+            SwarmAlgorithmicOptManager.Invalidate();
+            try
+            {
+                var input = new List<DeterministicSavePayload.DeferredRoamerState>
+                {
+                    new DeterministicSavePayload.DeferredRoamerState { DueTick = 500, HardDeadlineTick = 900, EntityId = 30UL },
+                    new DeterministicSavePayload.DeferredRoamerState { DueTick = 100, HardDeadlineTick = 900, EntityId = 20UL },
+                    new DeterministicSavePayload.DeferredRoamerState { DueTick = 100, HardDeadlineTick = 900, EntityId = 10UL },
+                    new DeterministicSavePayload.DeferredRoamerState { DueTick = 100, HardDeadlineTick = 800, EntityId = 40UL },
+                    new DeterministicSavePayload.DeferredRoamerState { DueTick = 200, HardDeadlineTick = 900, EntityId = 0UL }
+                };
+
+                SwarmAlgorithmicOptManager.ImportDeferredMobilizationsFromSave(input);
+                Assert.Equal(4L, SwarmAlgorithmicOptManager.DiagRoamerStaggerPending);
+
+                var exported = new List<DeterministicSavePayload.DeferredRoamerState>();
+                SwarmAlgorithmicOptManager.ExportDeferredMobilizationsForSave(exported);
+                Assert.Equal(4, exported.Count);
+                Assert.Equal(10UL, exported[0].EntityId);
+                Assert.Equal(20UL, exported[1].EntityId);
+                Assert.Equal(40UL, exported[2].EntityId);
+                Assert.Equal(800, exported[2].HardDeadlineTick);
+                Assert.Equal(30UL, exported[3].EntityId);
+
+                SwarmAlgorithmicOptManager.Invalidate();
+                Assert.Equal(0L, SwarmAlgorithmicOptManager.DiagRoamerStaggerPending);
+
+                exported.Clear();
+                SwarmAlgorithmicOptManager.ExportDeferredMobilizationsForSave(exported);
+                Assert.Empty(exported);
+            }
+            finally
+            {
+                SwarmAlgorithmicOptManager.Invalidate();
+            }
+        }
+
+        private sealed class FakeInteractiveClosureOwner : DXVision.DXEntity
+        {
+            public FakeInteractiveClosureOwner(ulong id)
+            {
+                ID = id;
+            }
+        }
+
+        [Fact]
+        public void DXHelperTaskExecuteOnlyAfterTime_ThrottlesDeterministicallyBySimTimeAndEntity()
+        {
+            DXHelperTaskExecuteOnlyAfterTimePatch.ResetCache();
+            try
+            {
+                var entA = new FakeInteractiveClosureOwner(1001UL);
+                var entB = new FakeInteractiveClosureOwner(1002UL);
+                int countA = 0;
+                int countB = 0;
+
+                // Two distinct entities sharing identical closure MethodInfo must not block each other.
+                Action makeClosure(FakeInteractiveClosureOwner owner, Action onRun) => () =>
+                {
+                    if (owner.ID != 0UL) onRun();
+                };
+
+                Action actA = makeClosure(entA, () => countA++);
+                Action actB = makeClosure(entB, () => countB++);
+
+                Assert.Equal(actA.Method, actB.Method);
+                Assert.Equal(1001UL, DXHelperTaskExecuteOnlyAfterTimePatch.ResolveDeterministicTargetEntityId(actA.Target));
+                Assert.Equal(1002UL, DXHelperTaskExecuteOnlyAfterTimePatch.ResolveDeterministicTargetEntityId(actB.Target));
+
+                Assert.True(DXHelperTaskExecuteOnlyAfterTimePatch.ShouldExecuteAndRecordDeterministic(actA, 500, 1000));
+                Assert.True(DXHelperTaskExecuteOnlyAfterTimePatch.ShouldExecuteAndRecordDeterministic(actB, 500, 1033));
+
+                // Same entity within <= 500ms sim time is throttled; past 500ms executes again.
+                Assert.False(DXHelperTaskExecuteOnlyAfterTimePatch.ShouldExecuteAndRecordDeterministic(actA, 500, 1500));
+                Assert.True(DXHelperTaskExecuteOnlyAfterTimePatch.ShouldExecuteAndRecordDeterministic(actA, 500, 1501));
+
+                // Sim time going backwards (e.g. new level / snapshot reload) or ResetCache() clears block.
+                Assert.True(DXHelperTaskExecuteOnlyAfterTimePatch.ShouldExecuteAndRecordDeterministic(actA, 500, 100));
+                Assert.False(DXHelperTaskExecuteOnlyAfterTimePatch.ShouldExecuteAndRecordDeterministic(actA, 500, 300));
+                DXHelperTaskExecuteOnlyAfterTimePatch.ResetCache();
+                Assert.True(DXHelperTaskExecuteOnlyAfterTimePatch.ShouldExecuteAndRecordDeterministic(actA, 500, 300));
+
+                Assert.Equal(0, countA + countB);
+            }
+            finally
+            {
+                DXHelperTaskExecuteOnlyAfterTimePatch.ResetCache();
+            }
+        }
+
+        [Fact]
+        public void DormantMaskOps_MidMatchRebuildRestoresOrigMask_AndQueueCoalescesLatestIntent()
+        {
+            const BindingFlags StaticNonPub = BindingFlags.NonPublic | BindingFlags.Static;
+            MethodInfo mStage = typeof(ZombieSimulationLodManager).GetMethod("StageDormantBodyMaskOp", StaticNonPub);
+            MethodInfo mClear = typeof(ZombieSimulationLodManager).GetMethod("ClearDormantBucketsOnReset", StaticNonPub);
+            FieldInfo fQueue = typeof(ZombieSimulationLodManager).GetField("_pendingDormantMaskQueue", StaticNonPub);
+            FieldInfo fDesired = typeof(ZombieSimulationLodManager).GetField("_stagedDormantMaskDesired", StaticNonPub);
+            FieldInfo fStripped = typeof(ZombieSimulationLodManager).GetField("_dormantStrippedOrigMask", StaticNonPub);
+
+            Assert.NotNull(mStage);
+            Assert.NotNull(mClear);
+            Assert.NotNull(fQueue);
+            Assert.NotNull(fDesired);
+            Assert.NotNull(fStripped);
+
+            mClear.Invoke(null, new object[] { false });
+            try
+            {
+                var ent = new FakeInteractiveClosureOwner(90001UL);
+                var queue = (IList<DXVision.DXEntity>)fQueue.GetValue(null);
+                var desired = (IDictionary<DXVision.DXEntity, bool>)fDesired.GetValue(null);
+                var stripped = (IDictionary<DXVision.DXEntity, uint>)fStripped.GetValue(null);
+
+                // Park -> Wake -> Park in the same frame before physics drain must coalesce to 1 entry with desired=true.
+                mStage.Invoke(null, new object[] { ent, true });
+                mStage.Invoke(null, new object[] { ent, false });
+                mStage.Invoke(null, new object[] { ent, true });
+
+                Assert.Single(queue);
+                Assert.True(desired.TryGetValue(ent, out bool want) && want);
+
+                // Mid-match rebuild on the same live level (restoreLiveMasks: true) must keep OrigMask and queue a restore op.
+                stripped[ent] = 0x1Fu;
+                mClear.Invoke(null, new object[] { true });
+
+                Assert.True(stripped.ContainsKey(ent));
+                Assert.True(desired.TryGetValue(ent, out bool wantRestore) && !wantRestore);
+                Assert.Single(queue);
+                Assert.True(ZombieSimulationLodManager.HasPendingDormantMaskOps);
+
+                // Full reset (restoreLiveMasks: false) clears all tracking cleanly.
+                mClear.Invoke(null, new object[] { false });
+                Assert.Empty(stripped);
+                Assert.Empty(desired);
+                Assert.Empty(queue);
+                Assert.False(ZombieSimulationLodManager.HasPendingDormantMaskOps);
+            }
+            finally
+            {
+                mClear.Invoke(null, new object[] { false });
+            }
+        }
+
+        [Fact]
+        public void RawIdxCollisionProof_DormancyBucketsAndKinematicArrayResistDuplicateEntityIndex()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            const BindingFlags StaticNonPub = BindingFlags.NonPublic | BindingFlags.Static;
+            const BindingFlags InstAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+
+            FieldInfo fIndex = typeof(DXVision.DXEntity).GetField("_Index", InstAll);
+            Assert.NotNull(fIndex);
+
+            MethodInfo mParkBucket = typeof(ZombieSimulationLodManager).GetMethod("ParkIntoDormantBucket", StaticNonPub);
+            MethodInfo mStampDorm = typeof(ZombieSimulationLodManager).GetMethod("StampDormancyRawIdx", StaticNonPub);
+            MethodInfo mClearBuckets = typeof(ZombieSimulationLodManager).GetMethod("ClearDormantBucketsOnReset", StaticNonPub);
+            FieldInfo fDormIds = typeof(ZombieSimulationLodManager).GetField("_entityDormantIdByRawIdx", StaticNonPub);
+            FieldInfo fDormTicks = typeof(ZombieSimulationLodManager).GetField("_entityDormantSimTick", StaticNonPub);
+
+            SwarmAlgorithmicOptManager.EnsureInitialized();
+            MethodInfo mRegKin = typeof(SwarmAlgorithmicOptManager).GetMethod("RegisterParkedRawIdxOnPhysicsThread", StaticNonPub);
+            MethodInfo mUnregKin = typeof(SwarmAlgorithmicOptManager).GetMethod("UnregisterParkedRawIdxOnPhysicsThread", StaticNonPub);
+            Type tParkedBody = typeof(SwarmAlgorithmicOptManager).GetNestedType("ParkedKinematicBody", BindingFlags.NonPublic);
+            FieldInfo fKinByEnt = typeof(SwarmAlgorithmicOptManager).GetField("_kinematicByEntity", StaticNonPub);
+            FieldInfo fKinCount = typeof(SwarmAlgorithmicOptManager).GetField("_kinematicCount", StaticNonPub);
+            FieldInfo fParkedIds = typeof(SwarmAlgorithmicOptManager).GetField("_parkedEntityIdByRawIdx", StaticNonPub);
+
+            Assert.NotNull(mParkBucket);
+            Assert.NotNull(mStampDorm);
+            Assert.NotNull(mClearBuckets);
+            Assert.NotNull(mRegKin);
+            Assert.NotNull(mUnregKin);
+            Assert.NotNull(tParkedBody);
+            Assert.NotNull(fKinByEnt);
+            Assert.NotNull(fKinCount);
+            Assert.NotNull(fParkedIds);
+
+            mClearBuckets.Invoke(null, new object[] { false });
+            SwarmAlgorithmicOptManager.Invalidate();
+            try
+            {
+                var entA = new FakeInteractiveClosureOwner(1001UL);
+                var entB = new FakeInteractiveClosureOwner(2002UL);
+                var entC = new FakeInteractiveClosureOwner(3003UL);
+                fIndex.SetValue(entA, 42);
+                fIndex.SetValue(entB, 42);
+                fIndex.SetValue(entC, 42);
+
+                // 1. Dormancy bucket & Phys1 ID verification under colliding _Index=42.
+                mParkBucket.Invoke(null, new object[] { entA, -1, 42, 12 });
+                Assert.True(ZombieSimulationLodManager.IsEntityInDormantBucket(entA));
+                Assert.False(ZombieSimulationLodManager.IsEntityInDormantBucket(entB));
+                Assert.Equal(1, ZombieSimulationLodManager.DormantBucketedCount);
+
+                var dormIds = (ulong[])fDormIds.GetValue(null);
+                var dormTicks = (int[])fDormTicks.GetValue(null);
+                Assert.Equal(1001UL, dormIds[42]);
+                Assert.Equal(int.MaxValue, dormTicks[42]);
+
+                // Even after DXGame.RemoveEntityFromList sets entA._Index = -1, removal cleans up by LastRawIdx.
+                fIndex.SetValue(entA, -1);
+                ZombieSimulationLodManager.RemoveFromDormantBucket(entA);
+                Assert.False(ZombieSimulationLodManager.IsEntityInDormantBucket(entA));
+                Assert.Equal(0, ZombieSimulationLodManager.DormantBucketedCount);
+                Assert.Equal(0UL, dormIds[42]);
+                Assert.Equal(0, dormTicks[42]);
+
+                // 2. M6 kinematic parked rawIdx mirror handles multi-occupant _Index=42 collisions cleanly.
+                fIndex.SetValue(entA, 42);
+                var kinDict = (System.Collections.IDictionary)fKinByEnt.GetValue(null);
+
+                int rawA = (int)mRegKin.Invoke(null, new object[] { entA });
+                kinDict[entA] = Activator.CreateInstance(tParkedBody);
+                fKinCount.SetValue(null, kinDict.Count);
+                Assert.True(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entA));
+                Assert.False(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entB));
+
+                // Second colliding occupant triggers MultiOccupantSentinel without breaking lookup for A, B, or non-parked C.
+                int rawB = (int)mRegKin.Invoke(null, new object[] { entB });
+                kinDict[entB] = Activator.CreateInstance(tParkedBody);
+                fKinCount.SetValue(null, kinDict.Count);
+                Assert.True(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entA));
+                Assert.True(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entB));
+                Assert.False(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entC));
+
+                // Unpark A after A._Index became -1: sentinel must remain for B until B unparks too.
+                fIndex.SetValue(entA, -1);
+                kinDict.Remove(entA);
+                fKinCount.SetValue(null, kinDict.Count);
+                mUnregKin.Invoke(null, new object[] { entA, rawA });
+                Assert.False(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entA));
+                Assert.True(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entB));
+                Assert.False(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entC));
+
+                kinDict.Remove(entB);
+                fKinCount.SetValue(null, kinDict.Count);
+                mUnregKin.Invoke(null, new object[] { entB, rawB });
+                var parkedIds = (IntPtr[])fParkedIds.GetValue(null);
+                Assert.Equal(IntPtr.Zero, parkedIds[42]);
+            }
+            finally
+            {
+                mClearBuckets.Invoke(null, new object[] { false });
+                SwarmAlgorithmicOptManager.Invalidate();
+            }
+        }
+    }
+}

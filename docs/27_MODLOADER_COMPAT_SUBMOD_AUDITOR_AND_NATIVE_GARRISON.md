@@ -1,9 +1,11 @@
 # 27 — `TABModLoader` 单包双运行时兼容、子模组同步安全自动审计与原生一键上塔技术文档 (`v0.3.0`)
 
+> **后续演进注记（`v0.3.0+`）**: 本技术方案已随 `v0.3.0` 正式发布。后续 `v0.3.0+` 提交进一步拆分为 `GameBridge.01..06_*.cs`、`LockstepClock.01..06_*.cs` 与 `CoopSessionManager.01..07_*.cs` partial 文件，将反射全校验扩展至 **`verified=403`、`Classes OK=220`**，并新增 `tests/TABCoopMod.Tests/` 离线单元测试套件（覆盖 `ModLoaderSubModAuditor` 与双运行时符号校验）；下文源码链接已同步指向当前分片文件。
+>
 > **关联代码与脚本**：
-> - **双运行时探测与符号适配**：[`ModLoaderCompat.cs`](../src/TABCoopMod/Core/ModLoaderCompat.cs)、[`ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs)、[`ModAppDomainManager.cs`](../src/TABCoopMod/Bootstrap/ModAppDomainManager.cs)、[`EnergyGridMultiBasePatch.cs`](../src/TABCoopMod/Patches/EnergyGridMultiBasePatch.cs)、[`CoopTechPatches.cs`](../src/TABCoopMod/Patches/CoopTechPatches.cs)、[`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs)、[`generate_modloader_symbol_map.ps1`](../scripts/generate_modloader_symbol_map.ps1)
-> - **子模组同步安全静态审计与大厅门控**：[`ModLoaderSubModAuditor.cs`](../src/TABCoopMod/Core/ModLoaderSubModAuditor.cs)、[`ModInfo.cs`](../src/TABCoopMod/Core/ModInfo.cs)、[`INetworkTransport.cs`](../src/TABCoopMod/Networking/INetworkTransport.cs)、[`SteamP2PTransport.cs`](../src/TABCoopMod/Networking/SteamP2PTransport.cs)、[`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs)、[`CoopLobbyWindow.cs`](../src/TABCoopMod/UI/CoopLobbyWindow.cs)
-> - **原生同步一键上塔与多阵营跨塔撤兵**：[`TowerGarrisonManager.cs`](../src/TABCoopMod/Sync/TowerGarrisonManager.cs)、[`GameBridge.cs`](../src/TABCoopMod/Core/GameBridge.cs)、[`NetCommand.cs`](../src/TABCoopMod/Commands/NetCommand.cs)、[`PauseAndSpeedInputPatch.cs`](../src/TABCoopMod/Patches/PauseAndSpeedInputPatch.cs)、[`LocalPreferencesStore.cs`](../src/TABCoopMod/Core/LocalPreferencesStore.cs)、[`ControlServer.cs`](../src/TABCoopMod/Testing/ControlServer.cs)、[`verify_tower_garrison.ps1`](../scripts/verify_tower_garrison.ps1)
+> - **双运行时探测与符号适配**：[`ModLoaderCompat.cs`](../src/TABCoopMod/Core/ModLoaderCompat.cs)、[`ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs)、[`ModAppDomainManager.cs`](../src/TABCoopMod/Bootstrap/ModAppDomainManager.cs)、[`EnergyGridMultiBasePatch.cs`](../src/TABCoopMod/Patches/EnergyGridMultiBasePatch.cs)、[`CoopTechPatches.cs`](../src/TABCoopMod/Patches/CoopTechPatches.cs)、[`LockstepClock.01_CoreAndWorker.cs`](../src/TABCoopMod/Determinism/LockstepClock.01_CoreAndWorker.cs)、[`generate_modloader_symbol_map.ps1`](../scripts/generate_modloader_symbol_map.ps1)
+> - **子模组同步安全静态审计与大厅门控**：[`ModLoaderSubModAuditor.cs`](../src/TABCoopMod/Core/ModLoaderSubModAuditor.cs)、[`ModInfo.cs`](../src/TABCoopMod/Core/ModInfo.cs)、[`INetworkTransport.cs`](../src/TABCoopMod/Networking/INetworkTransport.cs)、[`SteamP2PTransport.cs`](../src/TABCoopMod/Networking/SteamP2PTransport.cs)、[`CoopSessionManager.02_LobbyAndSessionSetup.cs`](../src/TABCoopMod/Sync/CoopSessionManager.02_LobbyAndSessionSetup.cs)、[`CoopLobbyWindow.cs`](../src/TABCoopMod/UI/CoopLobbyWindow.cs)
+> - **原生同步一键上塔与多阵营跨塔撤兵**：[`TowerGarrisonManager.cs`](../src/TABCoopMod/Sync/TowerGarrisonManager.cs)、[`GameBridge.01_BindingsAndInit.cs`](../src/TABCoopMod/Core/GameBridge.01_BindingsAndInit.cs)、[`NetCommand.cs`](../src/TABCoopMod/Commands/NetCommand.cs)、[`PauseAndSpeedInputPatch.cs`](../src/TABCoopMod/Patches/PauseAndSpeedInputPatch.cs)、[`LocalPreferencesStore.cs`](../src/TABCoopMod/Core/LocalPreferencesStore.cs)、[`ControlServer.cs`](../src/TABCoopMod/Testing/ControlServer.cs)、[`verify_tower_garrison.ps1`](../scripts/verify_tower_garrison.ps1)
 
 ---
 
@@ -35,7 +37,7 @@
 2. 当 `AppDomain.CurrentDomain.AssemblyLoad` 捕获到 `TheyAreBillions` 程序集加载时：
    - [`ModLoaderCompat.Initialize(loaded)`](../src/TABCoopMod/Core/ModLoaderCompat.cs) 通过纯反射检查 `loaded.GetType("AX.ModLoader.ModManager", throwOnError: false)`（**零编译期硬引用**，原版环境下绝不触发 `TypeLoadException`）；
    - [`ObfuscatedSymbols.ApplyRuntimeProfile(ModLoaderCompat.IsModLoaderRuntime)`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs) 将全部 `418` 项符号常量一次性切换至 `TABModLoader` 明文符号配置（原版环境下保持默认 `#=z...` 常量，`diffs = 0`）；
-   - [`GameBridge.InitializeAndValidate()`](../src/TABCoopMod/Core/GameBridge.cs) 执行全量反射自检，在原版与 `TABModLoader` 双环境下均达成 **`0 missing (verified=387)`**、Harmony **`failed-tolerant=0`**。
+   - [`GameBridge.InitializeAndValidate()`](../src/TABCoopMod/Core/GameBridge.01_BindingsAndInit.cs) 执行全量反射自检，在原版与 `TABModLoader` 双环境下均达成 **`0 missing`**（`v0.3.0` 时 `verified=387`, `Classes OK=211`；`v0.3.0+` 扩增至 `verified=403`, `Classes OK=220`）、Harmony **`failed-tolerant=0`**。
 
 ### 2.3 重要踩坑备忘：`Lib.Harmony 2.4.2` 触发 `DXEntityTemplate..cctor()` 冷启动异常
 
@@ -121,7 +123,7 @@
   - **多阵营双层优先级**：第 1 优先级仅匹配半径内的**己方防卫塔**；仅当己方塔空位全部填满且仍有剩余未分配步兵时，第 2 优先级自动借用半径内的**队友空位塔**，并在顶部弹出提示 `一键上塔: 己方塔 X 人，借用队友塔 Y 人 (按 V / Alt+F 可撤回)`。
 - **一键下塔撤回己方兵（默认 `V` 或 `Alt+F`）**：
   - **三级目标解析**：① 当前选中的防卫塔 → ② **鼠标悬停指向的防卫塔**（绕过 `CSelectable` 队友建筑禁选限制，通过 `DXWorldGrid` 坐标命中直接定位不可选中的队友塔！）→ ③ 鼠标/当前相机视野中心 `40` 格内的全部防卫塔。
-  - **严格的兵主归属隔离与双重鉴权**：仅提取槽位内属于本人的士兵（同塔混驻的队友士兵完好保留）；指令标签编码为 `"ZX.Commands.ExtractFromUnitHolderSlot|<expectedUnitId>"`，[`CommandExecutor`](../src/TABCoopMod/Commands/NetCommand.cs) 与 [`GameBridge.ResolveReplayCommand`](../src/TABCoopMod/Core/GameBridge.cs) 在锁步执行拍按 `expectedUnitId` 精确定位实时槽位，并校验「执行玩家是塔主 **或** 执行玩家是该槽位士兵主人」，彻底杜绝网络延迟窗口内误踢队友驻兵的竞态。
+  - **严格的兵主归属隔离与双重鉴权**：仅提取槽位内属于本人的士兵（同塔混驻的队友士兵完好保留）；指令标签编码为 `"ZX.Commands.ExtractFromUnitHolderSlot|<expectedUnitId>"`，[`CommandExecutor`](../src/TABCoopMod/Commands/NetCommand.cs) 与 [`GameBridge.ResolveReplayCommand`](../src/TABCoopMod/Core/GameBridge.03_CommandsAndAsyncPatching.cs#L408) 在锁步执行拍按 `expectedUnitId` 精确定位实时槽位，并校验「执行玩家是塔主 **或** 执行玩家是该槽位士兵主人」，彻底杜绝网络延迟窗口内误踢队友驻兵的竞态。
 - **原版键位零冲突与外部小助手兼容**：
   - 未选中可进塔步兵且未选中防卫塔（如选中指挥中心或空选）时按 `F` 直接放行给原版打开「防御建筑栏（`CategoryDeffense`）」；同时通过 `GameBridge.IsKeyBoundToCommand` 动态避让玩家在 `Standard / WASD / Custom` 中绑定的镜头、暂停、编队及当前单位技能热键。
   - `Patch_LevelSys_PauseKey` 标记 `[HarmonyPriority(Priority.High)]`，即使 `TABModLoader` 玩家同时启用了 `TABHelper`，也会由本 Mod 的多阵营同步上塔优先接管 `F` 键，避免双触发。

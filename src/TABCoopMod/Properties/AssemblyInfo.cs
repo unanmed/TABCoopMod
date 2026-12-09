@@ -11,4 +11,5 @@ using TABCoopMod.Core;
 [assembly: AssemblyFileVersion(ModInfo.AssemblyVersion)]
 [assembly: AssemblyInformationalVersion(ModInfo.Version)]
 [assembly: ComVisible(false)]
+[assembly: InternalsVisibleTo("TABCoopMod.Tests")]
 

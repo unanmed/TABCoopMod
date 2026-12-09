@@ -1,7 +1,8 @@
 # 16 — 独立基地模式僵尸升格 BTK 权重模型与密度优化分析
 
-> **整理日期**: 2026-11-21（对应版本 `v0.2.2+`）
-> **相关源码**: [`MultiBaseMapGenerator.cs`](file:///d:/ClaudeCodeProject/TABCoopMod/src/TABCoopMod/Sync/MultiBaseMapGenerator.cs)、[`MultiWaveSwarmPatches.cs`](file:///d:/ClaudeCodeProject/TABCoopMod/src/TABCoopMod/Patches/MultiWaveSwarmPatches.cs)
+> **整理日期**: 2026-11-21（对应版本 `v0.2.2 ~ v0.2.4`）
+> **时效状态（截至 `v0.3.0+`）**: **✅ 已于 `v0.2.3~v0.2.4` 落地实装** —— 后续在 **`v0.2.20`** 纳入三档预设体系：本文档描述的高强度全期升格与 `2.10×/2.70×` 终波比例保留在 **`BalancedPlus`** 档位，而默认 **`Balanced`** 档位改用按波次结构门控的温和后置浓缩与适度终波倍率（2P `1.25×` / 3P `1.55×`），详见 [`docs/06`](06_PROJECT_STATUS.md) §0。
+> **相关源码**: [`MultiBaseMapGenerator.cs`](../src/TABCoopMod/Sync/MultiBaseMapGenerator.cs)、[`MultiWaveSwarmPatches.cs`](../src/TABCoopMod/Patches/MultiWaveSwarmPatches.cs)
 
 ---
 

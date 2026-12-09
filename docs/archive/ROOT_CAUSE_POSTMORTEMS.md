@@ -1,6 +1,6 @@
 # 疑难问题根因复盘档案 (Root Cause Postmortems — Resolved)
 
-> **归档说明**: 本文档整理并浓缩了原 `07_TECHNICAL_HARD_PROBLEMS.md`、`09_AUDIT_AND_WORKPLAN.md`、`10_OPEN_QUESTIONS.md` 与 `11_DEEP_DIAGNOSIS_AND_NEXT_DESIGN.md` 中的全部重大疑难问题与反编译根因结论。**所有下列问题均已解决或明确工程边界**，保留于此供历史追溯与防回退。
+> **归档说明（截至 `v0.3.0+`）**: 本文档整理并浓缩了 Phase 1~3 早期原 `07_TECHNICAL_HARD_PROBLEMS.md`、`09_AUDIT_AND_WORKPLAN.md`、`10_OPEN_QUESTIONS.md` 与 `11_DEEP_DIAGNOSIS_AND_NEXT_DESIGN.md` 中的重大疑难问题与反编译根因结论。**所有下列问题均已解决**，后续重构已将 `LockstepClock.cs` 拆分为 `LockstepClock.01..06_*.cs` partial 分片；最新项目状态与演进文档见 [`docs/06_PROJECT_STATUS.md`](../06_PROJECT_STATUS.md)（索引涵盖至 `docs/27`）。
 
 ---
 

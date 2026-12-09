@@ -1,7 +1,8 @@
 # 24 — 单机异构 CPU 压测、跨机高频重载根治与极限尸潮剩余瓶颈研究记录
 
 **版本日期**：2026-12-01  
-**适用基线**：`TABCoopMod v0.2.17+`（Release 编译 `0 警告 0 错误`，`GameBridge 0 missing (verified=294)`，Harmony `Classes OK=169, failed-tolerant=0`）  
+**适用基线**：`TABCoopMod v0.2.17+`（历史验证：`GameBridge 0 missing (verified=294)`，Harmony `Classes OK=169`）  
+**时效与演进状态（截至 `v0.3.0+`）**：第 1~4 节的异构压测体系、8 项跨机高频重载根治与 `PrecomputedPerceptionManager` 四重门控已于 `v0.2.18+` 落地；**第 5 节留档的极限尸潮剩余瓶颈设计建议已正式实现为 [`docs/26`](26_SWARM_ALGORITHMIC_OPT_AB_BENCHMARK.md) 的 `M1~M6` 模块（`v0.3.0`）**（注：第 4 节并行感知预计算 `M4-Precomp` 在 `v0.3.0` 实测极限尸潮下收益为负，已改为默认关闭、保留环境变量开关）。后续重构中 `LockstepClock.cs` 与 `CoopSessionManager.cs` 已拆分为 partial 分片，下文源码链接已重定向。  
 **前置参考**：
 - [`docs/21_BASE_TELEPORT_FIX_AND_DETERMINISM_AUDIT_20261129.md`](21_BASE_TELEPORT_FIX_AND_DETERMINISM_AUDIT_20261129.md)
 - [`docs/22_PERF_BREAKDOWN_AND_BOTTLENECK_ANALYSIS_20261130.md`](22_PERF_BREAKDOWN_AND_BOTTLENECK_ANALYSIS_20261130.md)
@@ -25,13 +26,13 @@
 
 常规单机双开时，Host 与 Client 运行在同一颗物理 CPU、相同微架构指令集（`AVX2 + FMA`）、相同多核分片数（`workers=4`）、相近渲染帧率与 `0 ms` Loopback 环回网络上。而在真实玩家跨机联机（如 `Intel Core` vs `AMD Ryzen`、台式机高刷屏 vs 轻薄本低帧切后台、跨省 NAT 抖动丢包）时，四类非对称扰动会同时叠加：
 
-| 探针代号 | 模拟的真实跨机差异维度 | 进程内零减速注入机制（见 [`TestHarnessConfig.cs`](../src/TABCoopMod/Testing/TestHarnessConfig.cs) / [`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs)） | 算力开销 |
+| 探针代号 | 模拟的真实跨机差异维度 | 进程内零减速注入机制（见 [`TestHarnessConfig.cs`](../src/TABCoopMod/Testing/TestHarnessConfig.cs) / [`LockstepClock.01_CoreAndWorker.cs`](../src/TABCoopMod/Determinism/LockstepClock.01_CoreAndWorker.cs)） | 算力开销 |
 | :---: | :--- | :--- | :---: |
 | **H1** | JIT 向量化指令集非对称（新架构 `AVX2/FMA` vs 老架构标量路径） | 主机全开硬件 SIMD；客机注入 `COMPlus_EnableAVX=0`、`COMPlus_EnableAVX2=0`、`COMPlus_EnableFMA=0`、`COMPlus_EnableSSE41=0`，强制 RyuJIT 退回纯标量 `SSE2` 代码生成 | `~5%~15%`，支持 `1.0x` 原速 |
 | **H2** | 非托管 `DXPhysicsNative.dll` 跨微架构浮点尾差与 `MXCSR` 非规格化冲刷 | `TABCOOP_HETERO_PHYS_ULP=2`（在 `Space_Step` 原生回读后、`ZombieMidpointCanceller` 采样与 `1/1024` 量化前，按 `SplitMix64(entity.ID ^ simTick)` 注入确定性 `±2 ULP` 尾数微扰）+ `TABCOOP_HETERO_MXCSR=ftz`（置位 SSE `FTZ/DAZ`） | `< 2%`，支持 `1.0x` 原速 |
 | **H3** | 多核任务分片与线程调度节奏非对称 | 主机 `TABCOOP_PARALLEL_WORKERS=4`（绑定前段逻辑核）vs 客机 `TABCOOP_PARALLEL_WORKERS=1`（绑定末端逻辑核 + 可选 `ExtraTickMs` 追帧压迫） | `0` 额外损耗 |
 | **H4** | 渲染帧率悬殊与切后台/GC 瞬时卡顿脉冲 | `TABCOOP_SIM_MIN_FRAME_MS=55`（压低客机至 `~18 FPS`）+ `TABCOOP_SIM_JANK_SPIKE=140:3000`（每 `3s` 注入 `140ms` 主线程渲染停顿） | `0` 逻辑损耗 |
-| **外部扩展** | Intel SDE 跨代 CPU 指令级二进制转译抽检 | 新增 `TABCOOP_TIMEOUT_SCALE` 等比放大 [`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs) 与 [`DirectFastPath.cs`](../src/TABCoopMod/Networking/DirectFastPath.cs) 握手、快照屏障与直连回退超时阈值，防止 `5x~15x` 指令级仿真误判掉线 | 仅外挂 SDE 时慢放 |
+| **外部扩展** | Intel SDE 跨代 CPU 指令级二进制转译抽检 | 新增 `TABCOOP_TIMEOUT_SCALE` 等比放大 [`CoopSessionManager.01_StateAndReset.cs`](../src/TABCoopMod/Sync/CoopSessionManager.01_StateAndReset.cs) 与 [`DirectFastPath.cs`](../src/TABCoopMod/Networking/DirectFastPath.cs) 握手、快照屏障与直连回退超时阈值，防止 `5x~15x` 指令级仿真误判掉线 | 仅外挂 SDE 时慢放 |
 
 ### 1.2 落地的三级自动化回归脚本
 
@@ -50,13 +51,13 @@
 
 | # | 复现症状（修复前） | 根因机制 | 核心修复方案与代码位置 |
 | :---: | :--- | :--- | :--- |
-| **1** | 交火期每 `~90s` 触发 `Auto-resync after IdCollision(2)`（`IdCol=95..182`） | 全图波次刷怪器（`CUnitGenerator`）、恶魔村（`CInfectionNest`）、感染建筑共用单一全局 `_syncedEntityIdCounter`；物理 `±2 ULP` 微差使某一巢穴早/晚 1 拍吐出 1 只怪，后续同拍全图波次僵尸的全局 ID 集体错位 `±2`，引发跨区域同 ID 大位移碰撞误判 | 在 [`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs) 新增 `ScopedSpawnerGuidIsolationPatch`，按所属刷怪源实体 ID 派生独立子空间 `0x6000000000000000UL \| (bucket33 << 28) \| seq28`（纳入哈希/存档/对齐，但与全局计数器彻底隔离） |
-| **2** | 5 万怪混战时仍出现 `ID COUNTER DRIFT (delta = -14)` | ① 近战/飙血特效通过对象池生成裸 `DXEntity`（非子类），以及 `Raven` / `Colonist` 出池走 `DXEntityOnPoolNewPatch` 消耗了同步计数器；② `Proyectile` 派生子类（毒液/箭矢/榴弹）对象池未命中走基类 `.ctor` 漏过单类补丁 | 在 [`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs) 的 `DXEntityOnPoolNewPatch` 与基类构造 `ProjectileCtorGuidIsolationPatch` 统一接入 `ClassifyEntityGuidKind`：全部 `Projectile/Proyectile` 子类入 `0x4000...`，裸 `DXEntity`/`Raven`/`Colonist` 入 `0x8000...`（5 万怪极限混战下全局 ID 漂移压至 `0 ~ -2`） |
+| **1** | 交火期每 `~90s` 触发 `Auto-resync after IdCollision(2)`（`IdCol=95..182`） | 全图波次刷怪器（`CUnitGenerator`）、恶魔村（`CInfectionNest`）、感染建筑共用单一全局 `_syncedEntityIdCounter`；物理 `±2 ULP` 微差使某一巢穴早/晚 1 拍吐出 1 只怪，后续同拍全图波次僵尸的全局 ID 集体错位 `±2`，引发跨区域同 ID 大位移碰撞误判 | 在 [`LockstepClock.04_LifecycleAndRngPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.04_LifecycleAndRngPatches.cs) 新增 `ScopedSpawnerGuidIsolationPatch`，按所属刷怪源实体 ID 派生独立子空间 `0x6000000000000000UL \| (bucket33 << 28) \| seq28`（纳入哈希/存档/对齐，但与全局计数器彻底隔离） |
+| **2** | 5 万怪混战时仍出现 `ID COUNTER DRIFT (delta = -14)` | ① 近战/飙血特效通过对象池生成裸 `DXEntity`（非子类），以及 `Raven` / `Colonist` 出池走 `DXEntityOnPoolNewPatch` 消耗了同步计数器；② `Proyectile` 派生子类（毒液/箭矢/榴弹）对象池未命中走基类 `.ctor` 漏过单类补丁 | 在 [`LockstepClock.04_LifecycleAndRngPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.04_LifecycleAndRngPatches.cs) 的 `DXEntityOnPoolNewPatch` 与基类构造 `ProjectileCtorGuidIsolationPatch` 统一接入 `ClassifyEntityGuidKind`：全部 `Projectile/Proyectile` 子类入 `0x4000...`，裸 `DXEntity`/`Raven`/`Colonist` 入 `0x8000...`（5 万怪极限混战下全局 ID 漂移压至 `0 ~ -2`） |
 | **3** | 玩家狙击手/游侠率先产生 `0.78 -> 3.85` 格位移分叉；万怪尸潮中点抵消丢包饱和 | `ZombieMidpointCanceller` 原先仅覆盖僵尸而排除了玩家动态单位，且每物理步仅发 `3` 包、环形缓冲仅容忍 `6` 步网络延迟 | 在 [`ZombieMidpointCanceller.cs`](../src/TABCoopMod/Determinism/ZombieMidpointCanceller.cs) 纳入非平民玩家作战单位（`TypeUnit`），扩容至 `8` 包/物理步、`16` 槽环形窗口、`10` 物理步延迟容忍 |
-| **4** | `3.7w ~ 5.2w` 终极尸潮中，仅 4 只女妖绕山分路（相距 `>24` 格、`IdCounterDrift=0`）即误触发 `IdCollision` 重载 | `suspectedIdShiftCount >= 3` 为小规模对局固定常数，未按同屏比对实体规模缩放，也未区分已隔离无错位的野外僵尸 | 在 [`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs) 将阈值改为 `Math.Max(16, comparedCount / 80)`，对无 ID 偏移的野外僵尸软对齐上限放宽至 `56` 格，**同时严格保留防线 18 格 `PlayerDefenseCoarseGrid` 防空降安全墙不变** |
-| **5** | 消除 `IdCollision` 后，因 `MissingOnClient=35` 连续 6 轮触发重载死锁 | 任意荒野僵尸 `maxDelta >= 8.0` 置位 `exceededThreshold` 时一刀切清空了 `favorKillZombiesForHost`；而防线 18 格内客机已击杀但主机仍存活的僵尸被防空降墙拦截（`blockedNearBase=28`），既禁止客机补生又无法回传主机判死 | 在 [`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs) 解耦 `favorKillZombiesForHost` 与 `exceededThreshold`（仅在 `idCollisionTrip` 时抑制），并将无 ID 碰撞的 `blockedNearBase` 僵尸直接并入 `FavorKills`（单轮上限 `64`）向玩家有利方向收敛 |
+| **4** | `3.7w ~ 5.2w` 终极尸潮中，仅 4 只女妖绕山分路（相距 `>24` 格、`IdCounterDrift=0`）即误触发 `IdCollision` 重载 | `suspectedIdShiftCount >= 3` 为小规模对局固定常数，未按同屏比对实体规模缩放，也未区分已隔离无错位的野外僵尸 | 在 [`CoopSessionManager.07_PosDriftCaptureAndClientSnapshot.cs`](../src/TABCoopMod/Sync/CoopSessionManager.07_PosDriftCaptureAndClientSnapshot.cs) 将阈值改为 `Math.Max(16, comparedCount / 80)`，对无 ID 偏移的野外僵尸软对齐上限放宽至 `56` 格，**同时严格保留防线 18 格 `PlayerDefenseCoarseGrid` 防空降安全墙不变** |
+| **5** | 消除 `IdCollision` 后，因 `MissingOnClient=35` 连续 6 轮触发重载死锁 | 任意荒野僵尸 `maxDelta >= 8.0` 置位 `exceededThreshold` 时一刀切清空了 `favorKillZombiesForHost`；而防线 18 格内客机已击杀但主机仍存活的僵尸被防空降墙拦截（`blockedNearBase=28`），既禁止客机补生又无法回传主机判死 | 在 [`CoopSessionManager.07_PosDriftCaptureAndClientSnapshot.cs`](../src/TABCoopMod/Sync/CoopSessionManager.07_PosDriftCaptureAndClientSnapshot.cs) 解耦 `favorKillZombiesForHost` 与 `exceededThreshold`（仅在 `idCollisionTrip` 时抑制），并将无 ID 碰撞的 `blockedNearBase` 僵尸直接并入 `FavorKills`（单轮上限 `64`）向玩家有利方向收敛 |
 | **6** | 尸潮批量判死后因 `entityDelta=14 x6` 误触发 `HARD DESYNC` 重载 | 僵尸死亡后尸体仍留在 `DXGame.Entities` 中播放 `6` 秒渐隐动画再回池；旧版 `StateHasher.EntityCount` 将 `life <= 0` 的死尸计入存活实体总数，双端回池时间差虚增 `entityDelta` | 在 [`StateHasher.cs`](../src/TABCoopMod/Determinism/StateHasher.cs) 保留死亡僵尸于 `DynamicPositions` 供秒杀对齐，但从 `EntityCount` 与校验累加器中排除 `isZombie && lifeValue <= 0` |
-| **7** | 尸潮持续撞墙触发自动维修期间，因 `asyncEconFallback x6` 误触发重载 | 双端人口/电力/产能结构性预留（`Resv`）与训练队列（`Prod`）100% 一致，且 `AsyncEconAlign` 每 2 秒正常拉平差值，但持续撞墙每秒产生新的 `±4~24` 木/石自动维修扣费使库存哈希连续 6 轮非零 | 在 [`StateHasher.cs`](../src/TABCoopMod/Determinism/StateHasher.cs)、[`FactionContextManager.cs`](../src/TABCoopMod/Sync/FactionContextManager.cs) 与 [`CoopSessionManager.cs`](../src/TABCoopMod/Sync/CoopSessionManager.cs) 分离不含库存的结构性 `ReservationChecksum` 与小额在途库存波动（金币 `<= 500`、木石铁油 `<= 150` 交由 `AsyncEconAlign` 静默收敛） |
+| **7** | 尸潮持续撞墙触发自动维修期间，因 `asyncEconFallback x6` 误触发重载 | 双端人口/电力/产能结构性预留（`Resv`）与训练队列（`Prod`）100% 一致，且 `AsyncEconAlign` 每 2 秒正常拉平差值，但持续撞墙每秒产生新的 `±4~24` 木/石自动维修扣费使库存哈希连续 6 轮非零 | 在 [`StateHasher.cs`](../src/TABCoopMod/Determinism/StateHasher.cs)、[`FactionContextManager.cs`](../src/TABCoopMod/Sync/FactionContextManager.cs) 与 [`CoopSessionManager.05_PacketRouterAndChecksum.cs`](../src/TABCoopMod/Sync/CoopSessionManager.05_PacketRouterAndChecksum.cs) 分离不含库存的结构性 `ReservationChecksum` 与小额在途库存波动（金币 `<= 500`、木石铁油 `<= 150` 交由 `AsyncEconAlign` 静默收敛） |
 | **8** | 尸潮过阈值时物理求解轮数（`10 <-> 6`）双端各自按本地刚体数切换存在错拍隐患；旧版多阵营存档读取抛 `EndOfStreamException` | ① `AdaptivePhysicsStepPatch` 未经锁步通道对齐切换拍；② `FactionContextManager.ReadState` 缺少流版本头且先置 `IsInitialized=true` 后中断导致 P1 人口/电力归零 | ① [`NetCommand.cs`](../src/TABCoopMod/Commands/NetCommand.cs) 新增 `SyncPhysicsIterations = 16` 由主机发起锁步同拍切档；② [`FactionContextManager.cs`](../src/TABCoopMod/Sync/FactionContextManager.cs) 与 [`FactionOwnershipTracker.cs`](../src/TABCoopMod/Sync/FactionOwnershipTracker.cs) 增加 `v2` 版本头与旧档容错重建 |
 
 ---
@@ -78,7 +79,7 @@
 
 - **为什么原版会因 FPS 分叉**：原版默认 `IsIADeterministic = false`，逻辑跑在后台线程，而 `UpdatePhysics` 与 `PostMethods_OnStartFrame.ExecuteAll()` 绑定在主线程渲染循环上。60 FPS 机器每 1 拍逻辑就排空一次队列，而 15 FPS 机器可能积压 2~3 拍逻辑才拆掉损毁墙体或打开城门刚体，导致贴门单位一边穿门而过、另一边撞门绕路。
 - **Mod 内的零分叉闭环**：
-  1. [`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs) 在模拟副核**每一个逻辑 Tick 内部**按确定性 `ShouldRunPhysicsOnTick` 固定步长调用 `_mUpdatePhysics`，使 `Gate` 的 `DXPhysicWorld.Invoke` 刚体开关严格锚定在相同的 `IAIterationInt`；
+  1. [`LockstepClock.01_CoreAndWorker.cs`](../src/TABCoopMod/Determinism/LockstepClock.01_CoreAndWorker.cs) / [`02_SandboxAndVisualPatches.cs`](../src/TABCoopMod/Determinism/LockstepClock.02_SandboxAndVisualPatches.cs) 在模拟副核**每一个逻辑 Tick 内部**按确定性 `ShouldRunPhysicsOnTick` 固定步长调用 `_mUpdatePhysics`，使 `Gate` 的 `DXPhysicWorld.Invoke` 刚体开关严格锚定在相同的 `IAIterationInt`；
   2. 在主线程 `WaitForGameLogic_Postfix` **每一个逻辑 Tick 结束时**（即使单渲染帧追赶多个逻辑 Tick，也是每推进 1 个逻辑 Tick 立即排空 1 次），按严格 FIFO 顺序依次排空 `PostMethods_OnFinishFrame -> OnSafeLogicAndDrawing -> OnStartFrame`（`drain` 阶段），保证墙体损毁释放网格与刚体的时机在任意 FPS 下与逻辑拍 1:1 绑定。
 - **性能影响**：只是将原本“每渲染帧排空一次”的同一批事件改为“每逻辑 Tick 尾排空一次”，总执行次数守恒（`O(当拍销毁/挂载事件数)`）；实测 5 万僵尸终极尸潮下 `drain` 仅耗时 **`2.8 ~ 3.4 ms/t`**（日常中后期局 **`0.02 ~ 0.20 ms/t`**），对帧率无负面负担。
 
@@ -101,7 +102,7 @@
 
 - **代码位置**：
   - [`ZombieSimulationLodManager.cs`](../src/TABCoopMod/Determinism/ZombieSimulationLodManager.cs)：新增只读线程安全查询 `WillZombieSkipBehaviourInPrecompute(DXEntity entity, Point rawCell, int simTick)`；
-  - [`LockstepClock.cs`](../src/TABCoopMod/Determinism/LockstepClock.cs)（`PrecomputedPerceptionManager`）：扩展 `TABCoop_Perc_Cfg` 读取 `EntityWatchInterval` 与 `ExtraAttackCommand != null`，新增 `TABCoop_Perc_IsWaiting` `DynamicMethod`，并在 `PrecomputeRange` 入口串联四道前置过滤门。
+  - [`LockstepClock.06_ParallelPerception.cs`](../src/TABCoopMod/Determinism/LockstepClock.06_ParallelPerception.cs)（`PrecomputedPerceptionManager`）：扩展 `TABCoop_Perc_Cfg` 读取 `EntityWatchInterval` 与 `ExtraAttackCommand != null`，新增 `TABCoop_Perc_IsWaiting` `DynamicMethod`，并在 `PrecomputeRange` 入口串联四道前置过滤门。
 - **为什么 100% 数学无损**：
   `PrecomputedPerceptionManager` 本质是同拍只读查询结果缓存。对于任何极少数特殊路径未预计算的僵尸，当其真正执行到 `PrecomputedWatcherPatch` 时，`TryApplyPrecomputed` 返回 `false` 并**自动回退执行原版确定性 `CEntityWatcher.UpdateWatch`**，计算结果、目标决胜排序与随机流与优化前 **bit-for-bit 完全一致**。
 - **确定性门禁回归**：`6666_Backup.zxsav` 双进程 180 拍回放校验 **`PASS: 180 ticks identical`（`common=8787, moved(>0.01)=0, maxDx=0, maxDy=0`）**。

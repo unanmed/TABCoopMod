@@ -2,6 +2,7 @@
 
 **版本日期**：2026-11-23  
 **适用基线**：`TABCoopMod v0.2.6+`（目标游戏：`They Are Billions v1.0.14.29`, `.NET Framework 4.6 x64`）  
+**时效与演进状态（截至 `v0.3.0+`）**：本方案设计的 8 层 `RngScopeFrame` 与 Fork-Join 确定性多核架构已于 `v0.2.6` 落地，并经 [`docs/20`](20_EXTREME_SWARM_SIMPLIFICATION_AND_TASK_SPLITTING_PLAN.md)（Stage 4）、[`docs/23`](23_ZOMBIE_DORMANCY_AND_TIERED_SIM_LOD_PLAN.md)（Stage 5）与 [`docs/26`](26_SWARM_ALGORITHMIC_OPT_AB_BENCHMARK.md)（`v0.3.0` `M1~M6` 算法替换）持续演进。注：后续源码重构已将 `GameBridge`/`LockstepClock`/`CoopSessionManager` 拆分为 partial 分片，且 causal GUID 新增了 `0x6000...` 刷怪器子空间。  
 **前置参考**：
 - [`docs/02_ARCHITECTURE_DESIGN.md`](02_ARCHITECTURE_DESIGN.md)
 - [`docs/06_PROJECT_STATUS.md`](06_PROJECT_STATUS.md)

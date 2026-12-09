@@ -1113,6 +1113,20 @@ namespace TABCoopMod.Sync
             return h;
         }
 
+        public static void GetAuthorityState(out byte wonderFlags, out byte m1, out byte m2, out byte m3)
+        {
+            wonderFlags = (byte)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0));
+            m1 = _unlockedMask.Length > 1 ? _unlockedMask[1] : (byte)0;
+            m2 = _unlockedMask.Length > 2 ? _unlockedMask[2] : (byte)0;
+            m3 = _unlockedMask.Length > 3 ? _unlockedMask[3] : (byte)0;
+        }
+
+        public static bool ApplyAuthoritativeStateFromAsync(byte wonderFlags, byte m1, byte m2, byte m3)
+        {
+            ulong packed = (ulong)wonderFlags | ((ulong)m1 << 8) | ((ulong)m2 << 16) | ((ulong)m3 << 24);
+            return ApplyAuthoritativeStateFromPackedAsync(packed);
+        }
+
         public static ulong GetAuthorityDigestU64()
         {
             ulong packed = (ulong)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0));

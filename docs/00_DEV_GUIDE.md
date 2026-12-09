@@ -1,6 +1,6 @@
 # 00 — 开发指南、工程铁律与踩坑手册 (Development Guide)
 
-> **目标游戏版本**: `TheyAreBillions.exe` v1.0.14.29 (x64, .NET Framework 4.6)
+> **当前代码基线**: `TABCoopMod v0.3.0+`（目标游戏：`TheyAreBillions.exe` v1.0.14.29 混淆原版 + `TABModLoader` `AX.ModLoader v1.1.9+` 明文双运行时，x64, .NET Framework 4.6）
 
 本文档为所有人类开发者提供**工程规范与工具链手册**，规定必须遵守的铁律、构建部署方法及实机验证过的 CLR / HarmonyX 避坑要点。
 
@@ -22,17 +22,17 @@
 
 | 环境项 | 实测值 / 路径 | 注意事项 |
 | :--- | :--- | :--- |
-| **操作系统 / Shell** | Windows 11 x64，PowerShell | 命令行脚本优先使用 PowerShell 语法（如 `Select-String`、`Stop-Process`、`Get-Content -Tail 50 -Wait`）。 |
-| **.NET SDK** | `.NET SDK 10.0.100` | Mod 主工程目标框架 `net46` / `x64`（`<AllowUnsafeBlocks>true</AllowUnsafeBlocks>`）；MCP 服务端为 `net10.0`。 |
+| **操作系统 / Shell** | Windows 11 x64，PowerShell 7 (`pwsh`) | 一律显式使用 `pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ...` 执行脚本（禁止使用旧版 `powershell.exe` 5.1，避免无 BOM UTF-8 中文解析乱码），优先使用 PowerShell 语法（如 `Select-String`、`Stop-Process`、`Get-Content -Tail 50 -Wait`）。 |
+| **.NET SDK** | `.NET SDK 10.0.100` | Mod 主工程目标框架 `net46` / `x64`（`<AllowUnsafeBlocks>true</AllowUnsafeBlocks>`，依赖 `Lib.Harmony 2.4.2` 与 `Krafs.Publicizer 2.2.1`）；离线单元测试工程 `tests/TABCoopMod.Tests/` 为 `net472` / `x64`；MCP 服务端为 `net10.0`。 |
 | **游戏存档目录** | `%USERPROFILE%\Documents\My Games\They Are Billions\Saves` | 存档由 `.zxsav`（加密 ZIP）+ `.zxcheck`（校验文本，与 `.zxsav` 文件名绑定，改名拷贝会导致 `ReadSaveFile` 报错无法加载）成对组成。**生存模式测试前必须将主档、`_Backup`、`_Crash` 及对应 `.zxcheck` 原名备份到 `Saves\` 目录外**（详见 §4 坑点）。 |
-| **Mod 运行日志** | `<游戏目录>\TABCoopMod.log` 与 `TABCoopMod_Logs\` | `ModLogger` 路径基于 `typeof(ModLogger).Assembly.Location`；正常启动会自动在 `TABCoopMod_Logs/` 按版本号+时间戳归档（最多保留 30 份）；多开可通过环境变量 `TABCOOP_LOG_NAME` 分离日志。 |
+| **Mod 运行日志与配置备份** | `<游戏目录>\TABCoopMod.log` 与 `TABCoopMod_Logs\` | `ModLogger` 路径基于 `typeof(ModLogger).Assembly.Location`；正常启动会自动在 `TABCoopMod_Logs/` 按版本号+时间戳归档（最多保留 30 份）；`TABCoopMod_Logs/ConfigBackup/TheyAreBillions.exe.config.vanilla` 保存原版 `.config` 备份（历史 `.bak` 会自动迁移清理）；多开可通过环境变量 `TABCOOP_LOG_NAME` 分离日志。 |
 | **依赖库说明** | `lib/`（由 `extract_sdk.ps1` 导出） | `TABCoopMod.csproj` 统一从 `lib/` 引用游戏与引擎程序集（`<Private>False</Private>`，不复制到游戏目录）；运行构建前请先执行 `scripts/extract_sdk.ps1`。 |
 
 ---
 
 ## 3. 常用构建、部署与逆向命令
 
-### 3.1 构建与部署（每次部署前必须先关掉游戏进程）
+### 3.1 构建、离线单测与部署（每次部署前必须先关掉游戏进程）
 
 `0Harmony.dll` 被运行中的游戏进程占用会导致 `Copy-Item` 抛 `IOException`（部署失败最常见原因）：
 
@@ -40,38 +40,41 @@
 # 1. 构建 Mod
 dotnet build src/TABCoopMod/TABCoopMod.csproj -c Release
 
-# 2. 强杀游戏进程
+# 2. 运行免开游戏 L1 离线单元测试（~2s，覆盖反射/Harmony 契约、状态重置、协议与确定性内核）
+dotnet test tests/TABCoopMod.Tests/TABCoopMod.Tests.csproj -c Release --nologo
+
+# 3. 强杀游戏进程
 Get-Process *TheyAreBillions* -ErrorAction SilentlyContinue | Stop-Process -Force
 
-# 3. 部署到游戏目录（自动复制 DLL、配置 AppDomainManager 并写入 steam_appid.txt=644930）
-powershell -ExecutionPolicy Bypass -File scripts/install_mod.ps1
+# 4. 部署到游戏目录（自动复制 TABCoopMod.dll/pdb 与 0Harmony.dll、配置 AppDomainManager 并写入 steam_appid.txt=644930）
+pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/install_mod.ps1
 
-# 4. 打包玩家发行包（输出到 dist/TABCoopMod-vX.Y.Z.zip）
-powershell -ExecutionPolicy Bypass -File scripts/package_release.ps1
+# 5. 打包玩家发行包（输出到 dist/TABCoopMod-vX.Y.Z.zip，含 CustomLevel.TABLevel 与使用说明）
+pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/package_release.ps1
 
-# 5. 卸载恢复原版
-powershell -ExecutionPolicy Bypass -File scripts/uninstall_mod.ps1
+# 6. 卸载恢复原版
+pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/uninstall_mod.ps1
 ```
 
 - 构建/启动健康判定标准（查看 `TABCoopMod.log`）：
-  - `[GameBridge] ALL BINDINGS VERIFIED SUCCESSFULLY (0 missing).`
-  - `[Harmony] All Harmony patches applied. Classes OK=64, failed-tolerant=0.`
+  - `[GameBridge] ALL BINDINGS VERIFIED SUCCESSFULLY (0 missing, verified=403).`
+  - `[Harmony] All Harmony patches applied. Classes OK=220, failed-tolerant=0.`
   - `[MainMenuPatch] Injected 'CO-OP MULTIPLAYER' button into TMenuCategory.Main successfully!`
-- 若 `missing > 0`，立即停止并核对 `src/TABCoopMod/Core/ObfuscatedSymbols.cs`。
+- 若 `missing > 0`，立即停止并核对 [`src/TABCoopMod/Core/ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs)（同时检查 `ApplyRuntimeProfile(bool isModLoader)` 双运行时分支）。
 - **发版版本号 4 处同步铁律**：每次发版必须同步递增 [`ModInfo.cs`](../src/TABCoopMod/Core/ModInfo.cs)、[`scripts/install_mod.ps1`](../scripts/install_mod.ps1)、[`scripts/package_release.ps1`](../scripts/package_release.ps1) 与 [`docs/06_PROJECT_STATUS.md`](06_PROJECT_STATUS.md)（并同步更新 Steam 创意工坊双语标题，详见 `.agents/skills/tab-release-and-workshop/SKILL.md`）。
 
 ### 3.2 提取内嵌 SDK 与反编译游戏类
 
 ```powershell
 # 首次或 lib/ 为空时，从主程序加密 ManifestResource 提取未混淆引擎 DLL 到 lib/
-powershell -ExecutionPolicy Bypass -File scripts/extract_sdk.ps1
+pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/extract_sdk.ps1
 
 # 反编译 TheyAreBillions.exe 中的指定类（混淆名含 $/# 时务必用单引号）
-powershell -ExecutionPolicy Bypass -File scripts/decompile_type.ps1 -TypeName 'ZX.GUI.OMiniMap'
-powershell -ExecutionPolicy Bypass -File scripts/decompile_type.ps1 -TypeName '#=zxRcpu6e7NYzT7tGWqPjpOkc='
+pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/decompile_type.ps1 -TypeName 'ZX.GUI.OMiniMap'
+pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/decompile_type.ps1 -TypeName '#=zxRcpu6e7NYzT7tGWqPjpOkc='
 
 # 反编译 DXVision.dll 中的引擎类
-powershell -ExecutionPolicy Bypass -File scripts/decompile_type.ps1 -AssemblyPath lib/DXVision.dll -TypeName 'DXVision.DXGame'
+pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/decompile_type.ps1 -AssemblyPath lib/DXVision.dll -TypeName 'DXVision.DXGame'
 ```
 
 > 提示：反编译输出可能超过数千行，请配合 `Select-String` 或截取查看，避免撑爆上下文窗口。
@@ -89,7 +92,8 @@ powershell -ExecutionPolicy Bypass -File scripts/decompile_type.ps1 -AssemblyPat
 | **直接 Hook `DXGame.set_Paused`** | 读档期间引擎内部频繁调用 `set_Paused`，拦截 `return false` 导致关卡载入硬退出 | **禁止 Hook `DXGame.set_Paused`**；暂停/倍速只允许从输入层（`ZXSystemGameLevel.OnKeyDown` / `OnKeyUp` + 按钮回调）拦截，且暂停快捷键必须通过 `GameBridge.IsKeyBoundToCommand` 查询玩家当前 `ZXKeyboardCommand.Pause` 绑定（禁止硬编码空格）。 |
 | **局内快照重载丢失本地编队** | 局内 `Auto-resync` 替换 `ZXLevelState` 后本地 `1~8` 编队清空 | 仅在 `_hasEnteredSyncedLevelInMatch` 门控下的局内重同步前按确定性实体 ID 备份并在 `OnLevelLoadComplete` 还原且刷新左下角编队 HUD。 |
 | **RyuJIT 内联短静态方法** | `ZXGame.#=zB3Vhdin5PerfrubjO4AblAA=()`（`IsMultiplayer`）仅 6~8 字节 IL，会被 x64 JIT 内联而绕过 Harmony Prefix | 直接在底层引擎接口（如 `DXWorldGrid.FindPathConcurrent`）实施拦截（`DeterministicPathfindingPatch`）。 |
-| **混淆名标识符 `CS1040`** | 直接在 C# 中写 `#=z...` 会被当作预处理指令编译失败 | 全部混淆常量统一收敛至 `ObfuscatedSymbols.cs`，业务层通过 `GameBridge` 桥接调用。 |
+| **混乱/错乱的底层类型加载** | 通过反射或序列化遇到 `DXProject.GameTypes` 报错 | `ModAppDomainManager` 在 `AssemblyLoad` 阶段为 `DXProject.GameTypes` 做预置解析，`ObfuscatedSymbols.ApplyRuntimeProfile` 自动适配原版与 `TABModLoader` 双运行时。 |
+| **混淆名标识符 `CS1040`** | 直接在 C# 中写 `#=z...` 会被当作预处理指令编译失败 | 全部混淆常量统一收敛至 `ObfuscatedSymbols.cs`，业务层通过 `GameBridge`（`01..06_*.cs`）桥接调用；新增符号必须同步补全 `ApplyRuntimeProfile(true)`。 |
 | **直接运行 EXE 秒退** | `SteamAPI.RestartAppIfNecessary` 拉起 Steam 并杀掉当前进程 | `install_mod.ps1` 自动在游戏目录写 `steam_appid.txt`（内容 `644930`）。 |
 | **生存存档测试后整套消失** | 用生存原档跑长时联机/战斗脚本一旦战败，主档、`_Backup`、`_Crash` 及 `.zxcheck` 全部被清空且云端同步抹除；改名拷贝进 `Saves\` 则无法加载 | 引擎铁人删档逻辑（`ZXGame.#=zvpunKuk5xh_4xlTRbw==`）会调用 `File.Delete`（绕过回收站）连删 6 个相关文件，Steam Cloud 随即 `Forget OK`，且 SSD TRIM 会快速清零释放簇；同时 `.zxcheck` 绑定原文件名，改名即报错。**测试前必须以原文件名将完整存档组备份至 `Saves\` 目录外（如 `D:\TAB_Saves_Backup\`）**，测试战败或结束后按原名还原，禁止裸跑用户生存原档。 |
 

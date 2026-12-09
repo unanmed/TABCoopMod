@@ -1,0 +1,415 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using TABCoopMod.Core;
+using TABCoopMod.Determinism;
+using TABCoopMod.Networking;
+using TABCoopMod.Patches;
+using TABCoopMod.Sync;
+using TABCoopMod.Testing;
+using Xunit;
+
+namespace TABCoopMod.Tests
+{
+    public sealed class SessionStateResetAuditTests
+    {
+        [Fact]
+        public void CoopSessionManager_StopSession_ClearsDirtySessionStateAndSubsystems()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+            // Inject dirty entries into session-scoped collections & flags across CoopSessionManager,
+            // FactionOwnershipTracker, and WorldSpawnScheduler, then verify StopSession() wipes all of them.
+            var roster = (IList)typeof(CoopSessionManager).GetField("_lobbyRoster", StaticAll).GetValue(null);
+            roster.Add(new PeerInfo { PlayerId = 2, PlayerName = "GhostPeer", FactionSlot = 2, IsReady = true });
+
+            CoopSessionManager.AllyStates[2] = new CoopSessionManager.AllyVisualState { PlayerId = 2 };
+
+            var versionKeys = (ICollection<string>)typeof(CoopSessionManager).GetField("_versionMismatchAlertedKeys", StaticAll).GetValue(null);
+            versionKeys.Add("stale-mismatch-key");
+
+            var ackPeers = (ICollection<byte>)typeof(CoopSessionManager).GetField("_clientSnapshotAckPeers", StaticAll).GetValue(null);
+            ackPeers.Add(2);
+
+            var rttMap = (IDictionary)typeof(CoopSessionManager).GetField("_peerSmoothedRttMs", StaticAll).GetValue(null);
+            rttMap[(byte)2] = 88.5;
+
+            var incomingChunks = (IDictionary)typeof(CoopSessionManager).GetField("_incomingChunks", StaticAll).GetValue(null);
+            incomingChunks[0] = new byte[] { 1, 2, 3 };
+
+            FactionOwnershipTracker.SetOwner(999123UL, 2);
+            var bursts = (ICollection<ulong>)typeof(WorldSpawnScheduler).GetField("_scheduledBuildingBursts", StaticAll).GetValue(null);
+            bursts.Add(777888UL);
+
+            CoopSessionManager.SetHostLaunchIntent(HostLaunchKind.NewSurvival);
+
+            // Execute unified session stop/reset
+            CoopSessionManager.StopSession();
+
+            Assert.False(CoopSessionManager.IsSessionActive);
+            Assert.False(CoopSessionManager.IsInSyncedLevel);
+            Assert.Equal(LobbyRoomPhase.Idle, CoopSessionManager.RoomPhase);
+            Assert.Equal(HostLaunchKind.None, CoopSessionManager.HostLaunchIntent);
+            Assert.Equal(CoopBalancePreset.Balanced, CoopSessionManager.BalancePreset);
+            Assert.Equal(CoopGameMode.Archon, CoopSessionManager.GameMode);
+            Assert.Empty(roster);
+            Assert.Empty(CoopSessionManager.AllyStates);
+            Assert.Empty(versionKeys);
+            Assert.Empty(ackPeers);
+            Assert.Empty(rttMap);
+            Assert.Empty(incomingChunks);
+            Assert.Equal((byte)0, FactionOwnershipTracker.GetOwner(999123UL));
+            Assert.Empty(bursts);
+        }
+
+        [Fact]
+        public void ModLoaderSubModAuditor_DistinguishesClientSafeFolderFromDataTableSubMod()
+        {
+            string tempRoot = Path.Combine(Path.GetTempPath(), "TABCoopMod_AuditorTests_" + Guid.NewGuid().ToString("N"));
+            string safeDir = Path.Combine(tempRoot, "PureUiHelperMod");
+            string dataDir = Path.Combine(tempRoot, "CustomUnitsBalanceMod");
+            Directory.CreateDirectory(safeDir);
+            Directory.CreateDirectory(dataDir);
+
+            try
+            {
+                File.WriteAllText(Path.Combine(safeDir, "ModInfo.json"), "{ \"name\": \"UI Helper\" }");
+                SubModAuditRecord safeRec = ModLoaderSubModAuditor.AuditMod(
+                    id: "test.ui.helper",
+                    displayName: "UI Helper",
+                    version: "1.0.0",
+                    isCampaign: false,
+                    modPath: safeDir,
+                    primaryModAssembly: null);
+
+                Assert.Equal(SubModSyncSafety.ClientSafe, safeRec.Safety);
+
+                // Drop a simulation data table file (.dat / .dxprj) into dataDir
+                File.WriteAllBytes(Path.Combine(dataDir, "ZXRules.dat"), new byte[] { 0x50, 0x4B, 0x03, 0x04 });
+                SubModAuditRecord dataRec = ModLoaderSubModAuditor.AuditMod(
+                    id: "test.balance.rules",
+                    displayName: "Balance Rules",
+                    version: "1.0.0",
+                    isCampaign: false,
+                    modPath: dataDir,
+                    primaryModAssembly: null);
+
+                Assert.Equal(SubModSyncSafety.SyncAffecting, dataRec.Safety);
+            }
+            finally
+            {
+                try { Directory.Delete(tempRoot, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ReplayTimeline_JsonRoundTrip_AndComponentDivergencePinpointing()
+        {
+            var run1 = new List<ReplayTickRecord>();
+            var run2 = new List<ReplayTickRecord>();
+
+            for (int t = 100; t < 120; t++)
+            {
+                var rec = new ReplayTickRecord
+                {
+                    Run = 1,
+                    Tick = t,
+                    Hash = 0xCAFEBABE00000000UL | (uint)t,
+                    Gold = 450 + t,
+                    Wood = 30,
+                    Stone = 20,
+                    Iron = 10,
+                    Oil = 5,
+                    EntityCount = 2053,
+                    PosChecksum = -9876543210123L + t,
+                    LifeChecksum = 123456789L,
+                    ProjectileChecksum = 0L,
+                    ProductionChecksum = 42L,
+                    ReservationChecksum = -77L
+                };
+
+                string json = rec.ToJson();
+                ReplayTickRecord parsed = ReplayTickRecord.FromJson(json);
+                Assert.Equal(rec.Tick, parsed.Tick);
+                Assert.Equal(rec.Hash, parsed.Hash);
+                Assert.Equal(rec.Gold, parsed.Gold);
+                Assert.Equal(rec.PosChecksum, parsed.PosChecksum);
+                Assert.Equal(rec.ReservationChecksum, parsed.ReservationChecksum);
+
+                run1.Add(parsed);
+                if (t >= 102) // Slight start-tick offset (18 overlapping ticks >= 10 minimum)
+                {
+                    var copy = parsed;
+                    copy.Run = 2;
+                    run2.Add(copy);
+                }
+            }
+
+            ReplayComparisonResult pass = ReplayTimeline.Compare(run1, run2);
+            Assert.True(pass.Pass, pass.Detail);
+
+            // Introduce a Position + Gold divergence at tick 112
+            int idx = run2.FindIndex(r => r.Tick == 112);
+            ReplayTickRecord mutated = run2[idx];
+            mutated.Hash ^= 0x1UL;
+            mutated.Gold += 10;
+            mutated.PosChecksum += 99;
+            run2[idx] = mutated;
+
+            ReplayComparisonResult fail = ReplayTimeline.Compare(run1, run2);
+            Assert.False(fail.Pass);
+            Assert.Equal(112, fail.Run1TickAtDivergence);
+            Assert.Contains("res(", fail.Detail);
+            Assert.Contains("pos", fail.Detail);
+        }
+
+        [Fact]
+        public void HostBackpressure_AppliesGentleEarlyRateMatchBeforeHardHold()
+        {
+            double baseStep = LockstepClock.MsPerLogicTick;
+
+            // Slow client (45ms MSPT vs 33.3ms step) at lag=2 starts smooth rate matching without waiting for lag=3 burst.
+            CoopSessionManager.ComputeHostBackpressureAdjustment(
+                gameSpeed: 1.0,
+                netLagTicks: 2,
+                slowPeerMspt: 45.0,
+                peerFrameMs: 45.0,
+                slowTickRegime: true,
+                out double earlyPace,
+                out int earlyMaxTicks);
+            Assert.True(earlyPace > 1.25 && earlyPace <= 1.85);
+            Assert.Equal(3, earlyMaxTicks);
+
+            // Fast client at lag=2 sees zero slowdown.
+            CoopSessionManager.ComputeHostBackpressureAdjustment(
+                gameSpeed: 1.0,
+                netLagTicks: 2,
+                slowPeerMspt: baseStep * 0.5,
+                peerFrameMs: 20.0,
+                slowTickRegime: false,
+                out double fastPace,
+                out int fastMaxTicks);
+            Assert.Equal(1.0, fastPace);
+            Assert.Equal(3, fastMaxTicks);
+
+            // Hitting holdNetLag hard-stops simulation until Client drains.
+            CoopSessionManager.ComputeHostBackpressureAdjustment(
+                gameSpeed: 1.0,
+                netLagTicks: 14,
+                slowPeerMspt: 45.0,
+                peerFrameMs: 45.0,
+                slowTickRegime: true,
+                out _,
+                out int holdMaxTicks);
+            Assert.Equal(0, holdMaxTicks);
+        }
+
+        [Fact]
+        public void ModLoaderSubModAuditor_FastCacheHitsRepeatQueries_AndDetectsNewDatFile()
+        {
+            string tempRoot = Path.Combine(Path.GetTempPath(), "TABCoopMod_AuditorCacheTests_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempRoot);
+            try
+            {
+                File.WriteAllText(Path.Combine(tempRoot, "ModInfo.json"), "{ \"name\": \"Fast Cache Probe\" }");
+
+                SubModAuditRecord first = ModLoaderSubModAuditor.AuditMod(
+                    id: "test.fastcache",
+                    displayName: "Fast Cache Probe",
+                    version: "1.0.0",
+                    isCampaign: false,
+                    modPath: tempRoot,
+                    primaryModAssembly: null);
+                Assert.Equal(SubModSyncSafety.ClientSafe, first.Safety);
+
+                SubModAuditRecord second = ModLoaderSubModAuditor.AuditMod(
+                    id: "test.fastcache",
+                    displayName: "Fast Cache Probe",
+                    version: "1.0.0",
+                    isCampaign: false,
+                    modPath: tempRoot,
+                    primaryModAssembly: null);
+                Assert.Same(first, second);
+
+                // Modifying the directory (adding ZXRules.dat) must invalidate fast cache cleanly.
+                File.WriteAllBytes(Path.Combine(tempRoot, "ZXRules.dat"), new byte[] { 0x50, 0x4B, 0x03, 0x04 });
+                Directory.SetLastWriteTimeUtc(tempRoot, DateTime.UtcNow.AddSeconds(2));
+
+                SubModAuditRecord third = ModLoaderSubModAuditor.AuditMod(
+                    id: "test.fastcache",
+                    displayName: "Fast Cache Probe",
+                    version: "1.0.0",
+                    isCampaign: false,
+                    modPath: tempRoot,
+                    primaryModAssembly: null);
+                Assert.Equal(SubModSyncSafety.SyncAffecting, third.Safety);
+            }
+            finally
+            {
+                try { Directory.Delete(tempRoot, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void CampaignHubSyncManager_ConfigRoundTripAndReset_WorkAndClearDirtyState()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            var cfg = new GameBridge.CampaignConfigState
+            {
+                CampaignId = "CampaignHuman",
+                UserName = "TestCommander",
+                DefaultDifficultyType = 2,
+                IDHero = "HB",
+                IsHeroChosen = true,
+                EmpirePoints = 350,
+                ResearchPoints = 180,
+                HeroPerksAvailable = 3,
+                IDLastMissionPlayed = "M01"
+            };
+            cfg.IDResearchUnlocked.Add("Soldier");
+            cfg.IDResearchsRecentUnlocked.Add("Farm");
+            cfg.HeroPerksTaken.Add("PerkHealth1");
+            cfg.HeroPerksTakenNow.Add("PerkAttack1");
+            cfg.NewsWatched.Add(4);
+
+            byte[] raw;
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms))
+            {
+                CampaignHubSyncManager.WriteCampaignConfig(bw, cfg);
+                bw.Flush();
+                raw = ms.ToArray();
+            }
+
+            GameBridge.CampaignConfigState parsed;
+            using (var ms = new MemoryStream(raw))
+            using (var br = new BinaryReader(ms))
+            {
+                parsed = CampaignHubSyncManager.ReadCampaignConfig(br);
+            }
+
+            Assert.Equal("CampaignHuman", parsed.CampaignId);
+            Assert.Equal("TestCommander", parsed.UserName);
+            Assert.Equal(2, parsed.DefaultDifficultyType);
+            Assert.Equal("HB", parsed.IDHero);
+            Assert.True(parsed.IsHeroChosen);
+            Assert.Equal(350, parsed.EmpirePoints);
+            Assert.Equal(180, parsed.ResearchPoints);
+            Assert.Equal(3, parsed.HeroPerksAvailable);
+            Assert.Equal("M01", parsed.IDLastMissionPlayed);
+            Assert.Equal(cfg.IDResearchUnlocked, parsed.IDResearchUnlocked);
+            Assert.Equal(cfg.IDResearchsRecentUnlocked, parsed.IDResearchsRecentUnlocked);
+            Assert.Equal(cfg.HeroPerksTaken, parsed.HeroPerksTaken);
+            Assert.Equal(cfg.HeroPerksTakenNow, parsed.HeroPerksTakenNow);
+            Assert.Equal(cfg.NewsWatched, parsed.NewsWatched);
+
+            // Dirty flags in CampaignHubSyncManager must reset cleanly on StopSession().
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            typeof(CampaignHubSyncManager).GetProperty("HostInCutscene", StaticAll).SetValue(null, true);
+            typeof(CampaignHubSyncManager).GetProperty("ClientAwaitingHostReturnFromMission", StaticAll).SetValue(null, true);
+            typeof(CampaignHubSyncManager).GetProperty("HostSwarmStartWaveDispatchPending", StaticAll).SetValue(null, true);
+            typeof(CampaignHubSyncManager).GetField("_hostConfigDirty", StaticAll).SetValue(null, true);
+            typeof(CoopSessionManager).GetProperty("RoomPhase", StaticAll).SetValue(null, LobbyRoomPhase.InCampaignHub);
+
+            CoopSessionManager.StopSession();
+
+            Assert.False(CampaignHubSyncManager.HostInCutscene);
+            Assert.False(CampaignHubSyncManager.ClientAwaitingHostReturnFromMission);
+            Assert.False(CampaignHubSyncManager.HostSwarmStartWaveDispatchPending);
+            Assert.False((bool)typeof(CampaignHubSyncManager).GetField("_hostConfigDirty", StaticAll).GetValue(null));
+            Assert.Equal(LobbyRoomPhase.Idle, CoopSessionManager.RoomPhase);
+        }
+
+        [Fact]
+        public void TempSnapshotStorage_NeverCollidesWithExistingSaves_AndDeletesImmediately()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            // Populate a dedicated temporary folder mimicking TAB's Saves dir with pre-existing saves
+            // matching the historical hardcoded snapshot names.
+            string mockDir = Path.Combine(Path.GetTempPath(), "TABCoopMod_CollisionAudit_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(mockDir);
+            try
+            {
+                string existingLvlSav = Path.Combine(mockDir, "coop_host_snapshot.zxsav");
+                string existingHubSav = Path.Combine(mockDir, "coop_host_campaign_hub.zxsav");
+                string existingTestSav = Path.Combine(mockDir, "coop_test_campaign_hub.zxsav");
+                File.WriteAllText(existingLvlSav, "USER_SAVE_LVL");
+                File.WriteAllText(existingHubSav, "USER_SAVE_HUB");
+                File.WriteAllText(existingTestSav, "USER_SAVE_TEST");
+
+                string allocLvl = GameBridge.CreateUniqueTempSnapshotSavPath("lvl");
+                string allocHub = GameBridge.CreateUniqueTempSnapshotSavPath("hub");
+                Assert.NotEqual(allocLvl, allocHub);
+                Assert.True(GameBridge.IsTempSnapshotStem(allocLvl));
+                Assert.True(GameBridge.IsTempSnapshotStem(allocHub));
+                Assert.DoesNotContain("coop_host_snapshot", allocLvl, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("coop_host_campaign_hub", allocHub, StringComparison.OrdinalIgnoreCase);
+
+                string sav = GameBridge.GetSnapshotSavPathInSaves("malicious/../outside_name");
+                Assert.True(GameBridge.IsTempSnapshotStem(sav));
+                Assert.StartsWith(GameBridge.TempSnapshotStemPrefix, Path.GetFileNameWithoutExtension(sav));
+
+                // Verify immediate delete + multi-reader .use lease safety
+                string chk = Path.ChangeExtension(allocLvl, ".zxcheck");
+                string fakeOtherUse = allocLvl + ".p999999.use"; // non-existent PID
+                GameBridge.AcquireTempSnapshotUseMarker(allocLvl);
+                File.WriteAllBytes(allocLvl, new byte[] { 1, 2, 3 });
+                File.WriteAllText(chk, "12345");
+                File.WriteAllText(fakeOtherUse, string.Empty);
+
+                GameBridge.ReleaseAndDeleteTempSnapshot(allocLvl);
+                Assert.False(File.Exists(allocLvl));
+                Assert.False(File.Exists(chk));
+                Assert.False(File.Exists(fakeOtherUse));
+
+                // Verify sweep cleans stale dead-PID temp files without touching real user saves
+                string orphanSav = Path.Combine(mockDir, GameBridge.TempSnapshotStemPrefix + "lvl_p999999_1_deadbeef.zxsav");
+                string orphanChk = Path.ChangeExtension(orphanSav, ".zxcheck");
+                File.WriteAllBytes(orphanSav, new byte[] { 9, 8 });
+                File.WriteAllText(orphanChk, "98");
+                GameBridge.SweepOrphanedTempSnapshotsInDirectory(mockDir);
+
+                Assert.False(File.Exists(orphanSav));
+                Assert.False(File.Exists(orphanChk));
+                Assert.Equal("USER_SAVE_LVL", File.ReadAllText(existingLvlSav));
+                Assert.Equal("USER_SAVE_HUB", File.ReadAllText(existingHubSav));
+                Assert.Equal("USER_SAVE_TEST", File.ReadAllText(existingTestSav));
+            }
+            finally
+            {
+                try { if (Directory.Exists(mockDir)) Directory.Delete(mockDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void CampaignHubSkip_ResetClearsOverlayAndPendingSyncQueue_AndFormatsRewards()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            var pendingSkipped = (Queue<string>)typeof(CampaignHubSyncManager)
+                .GetField("_pendingClientSkippedMissions", StaticAll)
+                .GetValue(null);
+            Assert.NotNull(pendingSkipped);
+            pendingSkipped.Enqueue("RS1");
+
+            CoopSessionManager.StopSession();
+
+            Assert.Empty(pendingSkipped);
+            Assert.Empty(UI.CampaignHubMissionSkipOverlay.GetOverlaySnapshot());
+
+            Assert.Equal("帝国点数 +100、科技点数 +50、英雄技能点 +1",
+                GameBridge.FormatCampaignSkipRewardsSummary(100, 50, 1, chinese: true));
+            Assert.Equal("Empire +100, Research +50",
+                GameBridge.FormatCampaignSkipRewardsSummary(100, 50, 0, chinese: false));
+            Assert.Equal("解锁后续关卡路径",
+                GameBridge.FormatCampaignSkipRewardsSummary(0, 0, 0, chinese: true));
+        }
+    }
+}

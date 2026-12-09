@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using HarmonyLib;
 
 namespace TABCoopMod.Core
@@ -73,6 +75,20 @@ namespace TABCoopMod.Core
             "ZX.Systems.ZXSystem_Credits"
         };
 
+        private sealed class FastAuditCacheEntry
+        {
+            public int AssemblyEpoch;
+            public long DirLastWriteUtcTicks;
+            public long CheckedWallMs;
+            public SubModAuditRecord Record;
+        }
+
+        private const long FastCacheTtlMs = 5000L;
+        private static readonly object _auditCacheLock = new object();
+        private static readonly Dictionary<string, FastAuditCacheEntry> FastPreCache =
+            new Dictionary<string, FastAuditCacheEntry>(StringComparer.Ordinal);
+        private static int _assemblyLoadEpoch;
+
         private static readonly Dictionary<string, SubModAuditRecord> Cache =
             new Dictionary<string, SubModAuditRecord>(StringComparer.Ordinal);
         private static readonly HashSet<string> LoggedAuditKeys =
@@ -80,6 +96,12 @@ namespace TABCoopMod.Core
 
         static ModLoaderSubModAuditor()
         {
+            try
+            {
+                AppDomain.CurrentDomain.AssemblyLoad += (_, __) => Interlocked.Increment(ref _assemblyLoadEpoch);
+            }
+            catch { }
+
             foreach (FieldInfo fi in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
             {
                 if (fi.FieldType != typeof(OpCode))
@@ -97,6 +119,20 @@ namespace TABCoopMod.Core
             }
         }
 
+        private static long GetDirectoryWriteTicksSafe(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+                return 0L;
+            try
+            {
+                return Directory.Exists(path) ? Directory.GetLastWriteTimeUtc(path).Ticks : -1L;
+            }
+            catch
+            {
+                return -2L;
+            }
+        }
+
         public static SubModAuditRecord AuditMod(
             string id,
             string displayName,
@@ -110,6 +146,23 @@ namespace TABCoopMod.Core
             string safeVer = version ?? string.Empty;
             string safePath = modPath ?? string.Empty;
 
+            int primaryAsmHash = primaryModAssembly != null ? RuntimeHelpers.GetHashCode(primaryModAssembly) : 0;
+            int asmEpoch = Volatile.Read(ref _assemblyLoadEpoch);
+            long dirWriteTicks = GetDirectoryWriteTicksSafe(safePath);
+            long nowMs = Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
+            string fastKey = $"{safeId}|{safeVer}|{safePath}|{isCampaign}|{primaryAsmHash}";
+
+            lock (_auditCacheLock)
+            {
+                if (FastPreCache.TryGetValue(fastKey, out var fast)
+                    && fast.AssemblyEpoch == asmEpoch
+                    && fast.DirLastWriteUtcTicks == dirWriteTicks
+                    && (nowMs - fast.CheckedWallMs) < FastCacheTtlMs)
+                {
+                    return fast.Record;
+                }
+            }
+
             var modAssemblies = CollectLoadedModAssemblies(safePath, primaryModAssembly, out int diskDllCount);
             var ownedPatchedTargets = CollectOwnedHarmonyTargets(modAssemblies);
 
@@ -117,15 +170,40 @@ namespace TABCoopMod.Core
             for (int i = 0; i < modAssemblies.Count; i++)
                 asmHash = unchecked((asmHash * 397) ^ RuntimeHelpers.GetHashCode(modAssemblies[i]));
 
-            string cacheKey = $"{safeId}|{safeVer}|{safePath}|{diskDllCount}|{asmHash}|{ownedPatchedTargets.Count}";
-            if (Cache.TryGetValue(cacheKey, out var cached))
-                return cached;
+            string cacheKey = $"{safeId}|{safeVer}|{safePath}|{isCampaign}|{dirWriteTicks}|{diskDllCount}|{asmHash}|{ownedPatchedTargets.Count}";
+            SubModAuditRecord record;
+            lock (_auditCacheLock)
+            {
+                if (Cache.TryGetValue(cacheKey, out var cached))
+                {
+                    FastPreCache[fastKey] = new FastAuditCacheEntry
+                    {
+                        AssemblyEpoch = asmEpoch,
+                        DirLastWriteUtcTicks = dirWriteTicks,
+                        CheckedWallMs = nowMs,
+                        Record = cached
+                    };
+                    return cached;
+                }
+            }
 
-            var record = PerformAudit(safeId, safeName, safeVer, isCampaign, safePath, diskDllCount, modAssemblies, ownedPatchedTargets);
-            Cache[cacheKey] = record;
-
+            record = PerformAudit(safeId, safeName, safeVer, isCampaign, safePath, diskDllCount, modAssemblies, ownedPatchedTargets);
+            bool shouldLog;
             string logKey = $"{safeId}|{safeVer}|{record.Safety}|{record.Reason}";
-            if (LoggedAuditKeys.Add(logKey))
+            lock (_auditCacheLock)
+            {
+                Cache[cacheKey] = record;
+                FastPreCache[fastKey] = new FastAuditCacheEntry
+                {
+                    AssemblyEpoch = asmEpoch,
+                    DirLastWriteUtcTicks = dirWriteTicks,
+                    CheckedWallMs = nowMs,
+                    Record = record
+                };
+                shouldLog = LoggedAuditKeys.Add(logKey);
+            }
+
+            if (shouldLog)
             {
                 string tag = record.Safety == SubModSyncSafety.ClientSafe ? "ClientSafe (ALLOWED)" : "SyncAffecting (BLOCKED)";
                 ModLogger.Info($"[SubModAuditor] '{record.Name}' ({record.Id} v{record.Version}) -> {tag}: {record.Reason}");

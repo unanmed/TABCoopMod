@@ -2,9 +2,9 @@
 
 > **目标主程序**: `TheyAreBillions.exe` (Version `1.0.14.29`, 64-bit, `4,804,608` bytes)
 > **目标引擎库**: `DXVision.dll` (Version `1.0.0.0`, 从主程序 ManifestResource 解密提取，`1,233,408` bytes)
-> **代码对应文件**: [`src/TABCoopMod/Core/ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs) & [`GameBridge.cs`](../src/TABCoopMod/Core/GameBridge.cs)
+> **代码对应文件**: [`src/TABCoopMod/Core/ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs) & `GameBridge`（[`01_BindingsAndInit`](../src/TABCoopMod/Core/GameBridge.01_BindingsAndInit.cs) ~ [`06_MultiBaseSwarmAndCoopTech`](../src/TABCoopMod/Core/GameBridge.06_MultiBaseSwarmAndCoopTech.cs)） & [`ModLoaderCompat.cs`](../src/TABCoopMod/Core/ModLoaderCompat.cs)
 
-本文档与 `ObfuscatedSymbols.cs` 保持同步，记录实测提取的混淆符号（`#=z...`）、引擎明文成员与反编译关键陷阱。新增符号**必须同步维护到 `ObfuscatedSymbols.cs`**。
+本文档与 `ObfuscatedSymbols.cs` 保持同步，记录实测提取的混淆符号（`#=z...`）、引擎明文成员、反编译关键陷阱与 **`TABModLoader` 双运行时符号自动切换机制**（截至 `v0.3.0+`，全文件共 `28` 节、`494` 个静态字符串符号字段，`GameBridge.InitializeAndValidate()` 共验证 `403` 项跨程序集反射绑定且 `0 missing`）。新增符号**必须同步维护到 `ObfuscatedSymbols.cs` 的混淆原版区域及 `ApplyRuntimeProfile(bool isModLoader)` 明文分支**。
 
 ---
 
@@ -187,3 +187,19 @@
 | `ZX.ZXLevelState` | `#=zjt55PivoReTlHchOXA==()` | 返回本地 `1~8` 编队（9 槽 `List<ZXEntity>[]`）；存档时经 `RefEntitySelectionGroups`（`List<DXEntityRef>[]`）按 `IDEntity` 序列化，局内重同步必须本地备份/还原以免被房主快照覆盖 |
 | `ZXSystemGameLevel` | `#=zOAZllFnsly4T()` | 清理已阵亡/失效单位并刷新左下角 1~8 编队 HUD 槽位图标与计数 |
 | `#=zyMMweQL9LzVp8ZCJ7w==` | `#=zRtXKxIY=(DXKeys, ZXKeyboardCommand)` | 按当前生效键位方案（`Standard` / `CameraWASD` / `Custom`）判断按键是否绑定到指定 `ZXKeyboardCommand`（原版设置保存在 `我的文档\My Games\They Are Billions\Configuration.txt`） |
+
+### 4.9 扩展子系统章节索引（`ObfuscatedSymbols.cs` §17 ~ §28 & 双运行时切换）
+
+为避免文档重复膨胀，§17 ~ §28 新增符号（对应多阵营、性能多核、扩展科技树、自定义地图与 `TABModLoader`）完整定义以 [`ObfuscatedSymbols.cs`](../src/TABCoopMod/Core/ObfuscatedSymbols.cs) 为唯一权威源，模块分组索引如下：
+
+| 章节区间 | 对应子系统 / 里程碑 | 覆盖的关键游戏符号域 |
+| :--- | :--- | :--- |
+| **§17 ~ §18** | Phase 1~3 异步对齐与增量修正 | 僵尸警戒状态、单位目标与生命周期局部补丁符号 |
+| **§19 ~ §21** | Phase 4 M1~M4 多阵营独立基地与大地图生成 | `Building` / `UnitHolder` / `ZXEntityDefaultParams` 资源成本、经济重算、`Wonder`、`CSpawner` / `CInfectionNest` 波次刷怪器与随机生态生成参数 |
+| **§22 ~ §23** | 迷雾/视野节拍与多阵营经济/电网/拾取隔离 | `ZXSystemMapLayers` 迷雾探索、多基地供电格更新、`Pickable` 地图宝箱/资源拾取与 HUD 数值隔离 |
+| **§24** | Stage 5 僵尸休眠与三段式行为树 LOD | `DXBehaviour`、`CMovable`、`CBehaviour` 与实体行为调度相关成员 |
+| **§25** | 自定义地图（`.zxmap` / 创意工坊）序列化 | 地图加载、自定义关卡与创意工坊参数结构成员 |
+| **§26 ~ §27** | 联机扩展科技树 & 多阵营盟友受击告警 | `ZXControlCommandsManager` 命令面板动态防撞槽、`CBuilder` 研发队列与小地图受击闪烁过滤 |
+| **§28** | 后期极限尸潮算法优化套件（`M1 ~ M6`） | `Physics1u`、`CMovable` 移动头部、人类哨戒/射程目标选取与波次限流核心字段 |
+
+> **`TABModLoader` 双运行时适配说明**：在 `ModAppDomainManager` 检测到 `AX.ModLoader` / 反混淆明文主程序时，`ObfuscatedSymbols.ApplyRuntimeProfile(true)` 会将全部 `#=z...` 符号字段就地切换为明文对应名称（离线单测 `ReflectionAndHarmonyContractTests` 强制约束可切换字段 `>= 350` 且映射生效数 `>= 200`）；必要时可用 `scripts/generate_modloader_symbol_map.ps1` 自动重新校验生成映射表（详见 [`27`](27_MODLOADER_COMPAT_SUBMOD_AUDITOR_AND_NATIVE_GARRISON.md)）。
