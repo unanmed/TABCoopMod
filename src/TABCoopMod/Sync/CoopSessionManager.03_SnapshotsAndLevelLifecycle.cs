@@ -1096,8 +1096,6 @@ namespace TABCoopMod.Sync
                     _localCmdSentTs[cmd.TraceId] = Stopwatch.GetTimestamp();
                 }
             }
-            if (cmd != null)
-                TABCoopMod.Testing.CommandReplayService.Record(cmd);
 
             if (Transport.IsHost)
             {

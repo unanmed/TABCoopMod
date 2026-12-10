@@ -50,7 +50,6 @@ namespace TABCoopMod.Testing
             public long trace;
         }
 
-        private const int InjectionLeadTicks = 2;
         private const int LateToleranceTicks = 60;
 
         private static readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
@@ -306,6 +305,10 @@ namespace TABCoopMod.Testing
             // only appears after InputEnabled=true). Keep the queue; ticks keep advancing.
             if (CoopSessionManager.IsGameplayInputLocked) return;
 
+            int normalLead = (CoopSessionManager.IsSessionActive && CoopSessionManager.IsInSyncedLevel)
+                ? Math.Max(1, CoopSessionManager.InputDelayTicks)
+                : 0;
+
             while (true)
             {
                 ReplayCommandDto dto;
@@ -313,7 +316,8 @@ namespace TABCoopMod.Testing
                 {
                     if (!_replaying || _replay == null || _replayIndex >= _replay.Count) break;
                     dto = _replay[_replayIndex];
-                    if (nextSimTick + InjectionLeadTicks < dto.tick) break;
+                    int lead = dto.type == (int)NetCommandType.MayorVoteOrSelect ? 0 : normalLead;
+                    if (nextSimTick + lead < dto.tick) break;
                     _replayIndex++;
                     _lastReplayTick = nextSimTick;
                 }

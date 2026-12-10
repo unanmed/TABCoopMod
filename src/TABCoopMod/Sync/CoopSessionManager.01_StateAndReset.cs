@@ -1613,6 +1613,16 @@ namespace TABCoopMod.Sync
 
         public static int RollNewGameSeed()
         {
+            string forcedSeed = Environment.GetEnvironmentVariable("TABCOOP_SEED");
+            if (!string.IsNullOrWhiteSpace(forcedSeed) && int.TryParse(forcedSeed.Trim(), out int forced) && forced != 0)
+            {
+                CurrentSessionSeed = forced;
+                LockstepClock.EnableDeterministicSandbox(CurrentSessionSeed);
+                LockstepClock.RequestPostLoadCalibration(CurrentSessionSeed, markLoading: false);
+                LockstepClock.ResetBehaviourRandom(CurrentSessionSeed);
+                ModLogger.Info($"[CoopSessionManager] Forced session seed from TABCOOP_SEED: {CurrentSessionSeed}");
+                return CurrentSessionSeed;
+            }
             if (TestHarnessConfig.Enabled)
             {
                 CurrentSessionSeed = SyncSeed;

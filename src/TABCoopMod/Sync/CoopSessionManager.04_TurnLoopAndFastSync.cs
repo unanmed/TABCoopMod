@@ -667,6 +667,11 @@ namespace TABCoopMod.Sync
             foreach (var c in mayorCmds) c.TargetSimTick = cur;
             if (mayorCmds.Count > 1)
                 mayorCmds.Sort(CompareSymmetricTurnCommand);
+            if (TABCoopMod.Testing.CommandReplayService.IsRecording)
+            {
+                for (int i = 0; i < mayorCmds.Count; i++)
+                    TABCoopMod.Testing.CommandReplayService.Record(mayorCmds[i]);
+            }
 
             lock (_pendingTurnCommands)
             {
@@ -841,6 +846,11 @@ namespace TABCoopMod.Sync
                 foreach (var c in turnCmds) c.TargetSimTick = targetTick;
                 if (turnCmds.Count > 1)
                     turnCmds.Sort(CompareSymmetricTurnCommand);
+                if (TABCoopMod.Testing.CommandReplayService.IsRecording)
+                {
+                    for (int i = 0; i < turnCmds.Count; i++)
+                        TABCoopMod.Testing.CommandReplayService.Record(turnCmds[i]);
+                }
 
                 if (!LockstepClock.PausedBySession)
                 {
