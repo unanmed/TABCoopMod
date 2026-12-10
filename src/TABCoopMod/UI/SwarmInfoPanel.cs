@@ -292,21 +292,21 @@ namespace TABCoopMod.UI
                 fallbackBorder: NativeUiToolkit.BrassBorder, fallbackBorderPx: 1));
 
             AddW(NativeUiToolkit.CreateTransparentLabel(
-                px + 28f * u, py + 12f * u, 200f * u, 26f * u,
+                px + 46f * u, py + 12f * u, pw - 92f * u, 26f * u,
                 Math.Max(10f, 12f * u), FontStyle.Bold, NativeUiToolkit.GoldText,
-                ContentAlignment.MiddleLeft, ZPanel + 5, areaInPixels: true,
+                ContentAlignment.MiddleCenter, ZPanel + 5, areaInPixels: true,
                 initialText: "地图尸潮情报"));
 
             _headerTimeLabel = NativeUiToolkit.CreateTransparentLabel(
-                px + 228f * u, py + 12f * u, pw - 336f * u, 26f * u,
-                Math.Max(9f, 9.8f * u), FontStyle.Regular, NativeUiToolkit.IvoryText,
-                ContentAlignment.MiddleRight, ZPanel + 5, areaInPixels: true,
+                px + 54f * u, py + 12f * u, 210f * u, 26f * u,
+                Math.Max(9f, 9.6f * u), FontStyle.Regular, NativeUiToolkit.IvoryText,
+                ContentAlignment.MiddleLeft, ZPanel + 5, areaInPixels: true,
                 initialText: "");
             AddW(_headerTimeLabel);
 
             var closeBtn = NativeUiToolkit.CreateButton(
                 NativeButtonStyle.BarSmall,
-                px + pw - 98f * u, py + 9f * u, 76f * u, 26f * u,
+                px + pw - 116f * u, py + 9f * u, 76f * u, 26f * u,
                 Math.Max(8f, 9f * u), "关闭", NativeUiToolkit.IvoryText,
                 () => SetOpen(false), ZPanel + 6, areaInPixels: true, hueRotation: -32f);
             AddW(closeBtn);

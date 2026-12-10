@@ -183,7 +183,8 @@ namespace TABCoopMod.UI
         {
             if (ev.FinalSwarm)
                 return SwarmCategory.FinalSwarm;
-            if (ev.ShowCountdown || ev.ShowMiniMapIndicator || ev.ShowAsNextSwarm)
+            // Major swarms always have advance warning & countdown; ShowAsNextSwarm defaults to true on all ZXLevelEvents.
+            if (ev.ShowCountdown && ev.AutoNotifyPlayer && ev.TimeToNotifyInAdvanceH > 0)
                 return SwarmCategory.MajorSwarm;
             return SwarmCategory.MiniRaid;
         }

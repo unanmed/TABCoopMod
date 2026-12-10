@@ -19,7 +19,7 @@ namespace TABCoopMod.Tests
                     StartTimeH = 2400,
                     UnitRanges = new List<GameBridge.RawUnitRangeEntry>()
                 },
-                // Mini-raid: periodic, no countdown, no minimap, no next swarm
+                // Mini-raid: periodic, no advance warning (even though ShowAsNextSwarm defaults to true in TAB)
                 new GameBridge.RawLevelEventEntry
                 {
                     Name = "MiniRaid",
@@ -27,6 +27,10 @@ namespace TABCoopMod.Tests
                     RepeatTimeH = 72,
                     MaxRepetitions = 2,
                     FactorUnitsPerRep = 0.5f,
+                    ShowAsNextSwarm = true,
+                    ShowCountdown = false,
+                    AutoNotifyPlayer = false,
+                    TimeToNotifyInAdvanceH = 0,
                     GeneratorsExpr = "N or S",
                     UnitRanges = new List<GameBridge.RawUnitRangeEntry>
                     {
