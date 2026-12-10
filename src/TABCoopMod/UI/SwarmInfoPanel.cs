@@ -262,8 +262,8 @@ namespace TABCoopMod.UI
 
         private static void BuildPanel(DXObject grid, float u, float sw, float sh)
         {
-            float pw = Math.Min(740f * u, sw - 40f * u);
-            float ph = Math.Min(520f * u, sh - 40f * u);
+            float pw = Math.Min(780f * u, sw - 32f * u);
+            float ph = Math.Min(600f * u, sh - 32f * u);
             float px = (sw - pw) * 0.5f;
             float py = (sh - ph) * 0.5f;
 
@@ -361,9 +361,9 @@ namespace TABCoopMod.UI
                 AddW(card.Bg);
 
                 float padX = 12f * u;
-                float row1H = Math.Max(18f * u, cardH * 0.30f);
-                float row2H = Math.Max(18f * u, cardH * 0.28f);
-                float row3H = Math.Max(20f * u, cardH - row1H - row2H - 8f * u);
+                float row1H = 22f * u;
+                float row2H = 22f * u;
+                float row3H = Math.Max(48f * u, cardH - row1H - row2H - 10f * u);
 
                 card.TitleLine = NativeUiToolkit.CreateTransparentLabel(
                     cardX + padX, cy + 4f * u, cardW - 130f * u, row1H,
@@ -384,9 +384,9 @@ namespace TABCoopMod.UI
                 AddW(card.DirAndTotalLine);
 
                 card.UnitsLine = NativeUiToolkit.CreateTransparentLabel(
-                    cardX + padX, cy + 4f * u + row1H + row2H, cardW - padX * 2f, row3H,
+                    cardX + padX, cy + 6f * u + row1H + row2H, cardW - padX * 2f, row3H,
                     Math.Max(8.5f, 9f * u), FontStyle.Regular, NativeUiToolkit.MintText,
-                    ContentAlignment.MiddleLeft, ZPanel + 6, areaInPixels: true);
+                    ContentAlignment.TopLeft, ZPanel + 6, areaInPixels: true);
                 AddW(card.UnitsLine);
 
                 _cards[i] = card;
