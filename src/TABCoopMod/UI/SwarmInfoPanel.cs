@@ -283,36 +283,36 @@ namespace TABCoopMod.UI
                 px + 2f * u, py + 2f * u, pw - 4f * u, ph - 4f * u,
                 ZPanel + 1, areaInPixels: true, tint: NativeUiToolkit.CrystalPanelTint, borderColor: null, borderPx: 0));
 
-            // Header bar
-            float headerH = 38f * u;
+            // Header bar (WindowBigBar has top ornament padding, so offset it up slightly to center the glass bar)
+            float headerH = 46f * u;
             AddW(NativeUiToolkit.CreateSprite(
-                px + 4f * u, py + 4f * u, pw - 8f * u, headerH,
+                px + 12f * u, py - 2f * u, pw - 24f * u, headerH,
                 "Interface", "WindowBigBar", ZPanel + 3, areaInPixels: true,
                 fallbackBg: Color.FromArgb(245, 22, 36, 30),
                 fallbackBorder: NativeUiToolkit.BrassBorder, fallbackBorderPx: 1));
 
             AddW(NativeUiToolkit.CreateTransparentLabel(
-                px + 16f * u, py + 6f * u, 220f * u, headerH - 4f * u,
-                Math.Max(10f, 12.5f * u), FontStyle.Bold, NativeUiToolkit.GoldText,
+                px + 28f * u, py + 12f * u, 200f * u, 26f * u,
+                Math.Max(10f, 12f * u), FontStyle.Bold, NativeUiToolkit.GoldText,
                 ContentAlignment.MiddleLeft, ZPanel + 5, areaInPixels: true,
                 initialText: "地图尸潮情报"));
 
             _headerTimeLabel = NativeUiToolkit.CreateTransparentLabel(
-                px + 230f * u, py + 6f * u, pw - 340f * u, headerH - 4f * u,
-                Math.Max(9f, 10f * u), FontStyle.Regular, NativeUiToolkit.IvoryText,
+                px + 228f * u, py + 12f * u, pw - 336f * u, 26f * u,
+                Math.Max(9f, 9.8f * u), FontStyle.Regular, NativeUiToolkit.IvoryText,
                 ContentAlignment.MiddleRight, ZPanel + 5, areaInPixels: true,
                 initialText: "");
             AddW(_headerTimeLabel);
 
             var closeBtn = NativeUiToolkit.CreateButton(
                 NativeButtonStyle.BarSmall,
-                px + pw - 96f * u, py + 9f * u, 80f * u, 26f * u,
+                px + pw - 98f * u, py + 9f * u, 76f * u, 26f * u,
                 Math.Max(8f, 9f * u), "关闭", NativeUiToolkit.IvoryText,
                 () => SetOpen(false), ZPanel + 6, areaInPixels: true, hueRotation: -32f);
             AddW(closeBtn);
 
             // 3 Category Tabs: 偷家尸潮 / 大尸潮 / 最终尸潮
-            float tabY = py + headerH + 12f * u;
+            float tabY = py + 48f * u;
             float tabW = (pw - 48f * u) / 3f;
             float tabH = 30f * u;
 
