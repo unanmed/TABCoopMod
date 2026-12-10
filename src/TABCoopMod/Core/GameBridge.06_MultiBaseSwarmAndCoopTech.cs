@@ -2656,5 +2656,157 @@ namespace TABCoopMod.Core
 
             return res;
         }
+
+        public struct RawUnitRangeEntry
+        {
+            public string TemplateName;
+            public string EntityTypeName;
+            public int Min;
+            public int Max;
+        }
+
+        public struct RawLevelEventEntry
+        {
+            public string Name;
+            public int StartTimeH;
+            public int GameTimeH;
+            public int RepeatTimeH;
+            public int MaxRepetitions;
+            public int MaxTimeH;
+            public int NTimesTriggered;
+            public int NTimesNotified;
+            public bool AutoNotifyPlayer;
+            public int TimeToNotifyInAdvanceH;
+            public bool ShowCountdown;
+            public bool ShowMiniMapIndicator;
+            public bool ShowAsNextSwarm;
+            public bool FinalSwarm;
+            public bool AttackCommandCenter;
+            public float FactorUnitsPerRep;
+            public float MaxFactorUnitsPerRep;
+            public string ConditionZXCode;
+            public string GeneratorsExpr;
+            public List<string> ConfirmedGenerators;
+            public List<RawUnitRangeEntry> UnitRanges;
+        }
+
+        public static bool TryGetNativeBottomLeftHudRects(
+            out RectangleF nextSwarmRect,
+            out bool nextSwarmVisible,
+            out RectangleF miniMapRect)
+        {
+            nextSwarmRect = RectangleF.Empty;
+            nextSwarmVisible = false;
+            miniMapRect = RectangleF.Empty;
+            try
+            {
+                var lvlSys = LevelSystemInstance;
+                if (lvlSys == null) return false;
+                if (_fieldLevelSysNextSwarm?.GetValue(lvlSys) is DXObject nextObj)
+                {
+                    nextSwarmRect = nextObj.Area;
+                    nextSwarmVisible = nextObj.Visible;
+                }
+                if (_fieldLevelSysMiniMap?.GetValue(lvlSys) is DXObject mapObj)
+                {
+                    miniMapRect = mapObj.Area;
+                }
+                return miniMapRect.Width > 0f || nextSwarmRect.Width > 0f;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static List<RawLevelEventEntry> GetRawLevelEventEntries(out int colonyHours)
+        {
+            colonyHours = 0;
+            var result = new List<RawLevelEventEntry>();
+            try
+            {
+                var state = CurrentLevelState;
+                if (state != null)
+                {
+                    object ch = GetLevelProperty("ColonyHours")?.GetValue(state);
+                    if (ch is int h) colonyHours = h;
+                }
+
+                IList events = GetCurrentLevelEvents();
+                if (events == null) return result;
+
+                foreach (object ev in events)
+                {
+                    if (ev == null) continue;
+                    var entry = new RawLevelEventEntry
+                    {
+                        Name = _propLevelEventName?.GetValue(ev) as string ?? string.Empty,
+                        StartTimeH = _propLevelEventStartTimeH != null ? (int)_propLevelEventStartTimeH.GetValue(ev) : 0,
+                        GameTimeH = _propLevelEventGameTimeH != null ? (int)_propLevelEventGameTimeH.GetValue(ev) : 0,
+                        RepeatTimeH = _propLevelEventRepeatTimeH != null ? (int)_propLevelEventRepeatTimeH.GetValue(ev) : 0,
+                        MaxRepetitions = _propLevelEventMaxRepetitions != null ? (int)_propLevelEventMaxRepetitions.GetValue(ev) : 0,
+                        MaxTimeH = _propLevelEventMaxTimeH != null ? (int)_propLevelEventMaxTimeH.GetValue(ev) : 0,
+                        NTimesTriggered = _propLevelEventNTimesTriggered != null ? (int)_propLevelEventNTimesTriggered.GetValue(ev) : 0,
+                        NTimesNotified = _propLevelEventNTimesNotified != null ? (int)_propLevelEventNTimesNotified.GetValue(ev) : 0,
+                        AutoNotifyPlayer = _propLevelEventAutoNotifyPlayer != null && (bool)_propLevelEventAutoNotifyPlayer.GetValue(ev),
+                        TimeToNotifyInAdvanceH = _propLevelEventTimeToNotifyInAdvanceH != null ? (int)_propLevelEventTimeToNotifyInAdvanceH.GetValue(ev) : 0,
+                        ShowCountdown = _propLevelEventShowCountdown != null && (bool)_propLevelEventShowCountdown.GetValue(ev),
+                        ShowMiniMapIndicator = _propLevelEventShowMiniMapIndicator != null && (bool)_propLevelEventShowMiniMapIndicator.GetValue(ev),
+                        ShowAsNextSwarm = _propLevelEventShowAsNextSwarm != null && (bool)_propLevelEventShowAsNextSwarm.GetValue(ev),
+                        FinalSwarm = _propLevelEventFinalSwarm != null && (bool)_propLevelEventFinalSwarm.GetValue(ev),
+                        AttackCommandCenter = _propLevelEventAttackCC != null && (bool)_propLevelEventAttackCC.GetValue(ev),
+                        FactorUnitsPerRep = _propLevelEventFactorUnitsPerRep != null ? (float)_propLevelEventFactorUnitsPerRep.GetValue(ev) : 0f,
+                        MaxFactorUnitsPerRep = _propLevelEventMaxFactorUnitsPerRep != null ? (float)_propLevelEventMaxFactorUnitsPerRep.GetValue(ev) : 0f,
+                        ConditionZXCode = _propLevelEventConditionZXCode?.GetValue(ev) as string ?? string.Empty,
+                        GeneratorsExpr = _propLevelEventGenerators?.GetValue(ev) as string ?? string.Empty,
+                        ConfirmedGenerators = new List<string>(),
+                        UnitRanges = new List<RawUnitRangeEntry>()
+                    };
+
+                    // Read backing field directly so we NEVER trigger lazy CurrentUnitGenerators getter (which mutates Random).
+                    if (_fieldLevelEventCachedUnitGenerators?.GetValue(ev) is IList cachedGens)
+                    {
+                        foreach (object g in cachedGens)
+                        {
+                            string gName = GetUnitGeneratorName(g);
+                            if (!string.IsNullOrEmpty(gName))
+                                entry.ConfirmedGenerators.Add(gName);
+                        }
+                    }
+
+                    if (_propLevelEventEntityRanges?.GetValue(ev) is IList ranges)
+                    {
+                        foreach (object tupleObj in ranges)
+                        {
+                            if (tupleObj == null) continue;
+                            var tType = tupleObj.GetType();
+                            var tpl = tType.GetField("Item1")?.GetValue(tupleObj) as DXEntityTemplate;
+                            object pairObj = tType.GetField("Item2")?.GetValue(tupleObj);
+                            if (tpl == null || pairObj == null) continue;
+
+                            var pType = pairObj.GetType();
+                            int minVal = Convert.ToInt32(pType.GetField("A")?.GetValue(pairObj) ?? pType.GetProperty("A")?.GetValue(pairObj) ?? 0);
+                            int maxVal = Convert.ToInt32(pType.GetField("B")?.GetValue(pairObj) ?? pType.GetProperty("B")?.GetValue(pairObj) ?? 0);
+                            if (maxVal <= 0 && minVal <= 0) continue;
+
+                            entry.UnitRanges.Add(new RawUnitRangeEntry
+                            {
+                                TemplateName = tpl.Name ?? string.Empty,
+                                EntityTypeName = tpl.Entity?.GetType()?.Name ?? string.Empty,
+                                Min = minVal,
+                                Max = maxVal
+                            });
+                        }
+                    }
+
+                    result.Add(entry);
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[SwarmInfo] GetRawLevelEventEntries failed: {ex.Message}");
+            }
+            return result;
+        }
     }
 }

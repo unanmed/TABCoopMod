@@ -2199,6 +2199,7 @@ namespace TABCoopMod.Sync
             CommandExecutor.IsReplayingCommand = false;
             PauseSyncController.CancelCountdown();
             LockstepClock.SetSessionPause(false);
+            UI.SwarmInfoPanel.Reset();
             UI.ManualSyncButton.Reset();
             UI.ResumeCountdownToggleButton.Reset();
             UI.AllyAlertToggleButton.Reset();

@@ -436,6 +436,19 @@ namespace TABCoopMod.Core
         private static PropertyInfo _propLevelEventGenerators;
         private static PropertyInfo _propLevelEventCurrentUnitGenerators;
         private static PropertyInfo _propLevelEventCurrentIDGenerators;
+        private static PropertyInfo _propLevelEventName;
+        private static PropertyInfo _propLevelEventRepeatTimeH;
+        private static PropertyInfo _propLevelEventMaxTimeH;
+        private static PropertyInfo _propLevelEventAutoNotifyPlayer;
+        private static PropertyInfo _propLevelEventTimeToNotifyInAdvanceH;
+        private static PropertyInfo _propLevelEventNTimesNotified;
+        private static PropertyInfo _propLevelEventShowMiniMapIndicator;
+        private static PropertyInfo _propLevelEventShowAsNextSwarm;
+        private static PropertyInfo _propLevelEventConditionZXCode;
+        private static PropertyInfo _propLevelEventEntityRanges;
+        private static FieldInfo _fieldLevelEventCachedUnitGenerators;
+        private static FieldInfo _fieldLevelSysMiniMap;
+        private static FieldInfo _fieldLevelSysNextSwarm;
         private static Type _typeCUnitGenerator;
         private static Type _typeGenerationRequest;
         private static PropertyInfo _propUnitGenConfig;
@@ -1058,6 +1071,22 @@ namespace TABCoopMod.Core
                     _propLevelEventGenerators = AccessTools.Property(_typeZXLevelEvent, "Generators");
                     _propLevelEventCurrentUnitGenerators = AccessTools.Property(_typeZXLevelEvent, "CurrentUnitGenerators");
                     _propLevelEventCurrentIDGenerators = AccessTools.Property(_typeZXLevelEvent, "CurrentIDGenerators");
+                    _propLevelEventName = AccessTools.Property(_typeZXLevelEvent, "Name");
+                    _propLevelEventRepeatTimeH = AccessTools.Property(_typeZXLevelEvent, "RepeatTimeH");
+                    _propLevelEventMaxTimeH = AccessTools.Property(_typeZXLevelEvent, "MaxTimeH");
+                    _propLevelEventAutoNotifyPlayer = AccessTools.Property(_typeZXLevelEvent, "AutoNotifyPlayer");
+                    _propLevelEventTimeToNotifyInAdvanceH = AccessTools.Property(_typeZXLevelEvent, "TimeToNotifyInAdvanceH");
+                    _propLevelEventNTimesNotified = AccessTools.Property(_typeZXLevelEvent, "NTimesNotified");
+                    _propLevelEventShowMiniMapIndicator = AccessTools.Property(_typeZXLevelEvent, "ShowMiniMapIndicator");
+                    _propLevelEventShowAsNextSwarm = AccessTools.Property(_typeZXLevelEvent, "ShowAsNextSwarm");
+                    _propLevelEventConditionZXCode = AccessTools.Property(_typeZXLevelEvent, "Condition_ZXCode");
+                    _propLevelEventEntityRanges = AccessTools.Property(_typeZXLevelEvent, "EntityRanges");
+                    _fieldLevelEventCachedUnitGenerators = AccessTools.Field(_typeZXLevelEvent, ObfuscatedSymbols.Field_LevelEvent_CachedUnitGenerators);
+                }
+                if (TypeZXSystemGameLevel != null)
+                {
+                    _fieldLevelSysMiniMap = AccessTools.Field(TypeZXSystemGameLevel, ObfuscatedSymbols.Field_LevelSys_MiniMap);
+                    _fieldLevelSysNextSwarm = AccessTools.Field(TypeZXSystemGameLevel, ObfuscatedSymbols.Field_LevelSys_NextSwarm);
                 }
 
                 _typeCUnitGenerator = GameAssembly.GetType(ObfuscatedSymbols.Type_CUnitGenerator);

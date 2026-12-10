@@ -1231,6 +1231,7 @@ namespace TABCoopMod.Sync
             _pendingTurnCommands.Clear();
             CommandInterceptor.ClearPendingLocalBuilds();
             UI.MultiFactionPanel.Reset();
+            UI.SwarmInfoPanel.Reset();
             UI.ManualSyncButton.Reset();
             UI.ResumeCountdownToggleButton.Reset();
             UI.AllyAlertToggleButton.Reset();
@@ -1369,6 +1370,7 @@ namespace TABCoopMod.Sync
             _pendingTurnCommands.Clear();
             CommandInterceptor.ClearPendingLocalBuilds();
             UI.MultiFactionPanel.Reset();
+            UI.SwarmInfoPanel.Reset();
             UI.ManualSyncButton.Reset();
             UI.ResumeCountdownToggleButton.Reset();
             UI.AllyAlertToggleButton.Reset();

@@ -86,6 +86,8 @@ namespace TABCoopMod.Core
         public static string Field_LevelSys_SelectionManager    = "#=zCJSdEwbGvSqa";
         public static string Field_LevelSys_PauseButton         = "#=z1pCAbqKOgI6v";
         public static string Field_LevelSys_MiniMap             = "#=zFVczThlAAVvq";
+        public static string Field_LevelSys_NextSwarm           = "#=zSu0ntqiF$ChEZMTjbA==";
+        public static string Field_LevelEvent_CachedUnitGenerators = "#=z_1IYreDXwRHE";
         public static string Field_LevelSys_CameraIntroAnim     = "#=zfFXkD0aj1o9gF76ANQ==";
         public static string Field_LevelSys_HudRoot             = "#=zNjT9FdpMLDa2";
         public static string Field_LevelSys_IntroStartTime      = "#=zIOUagVzqxvgnQeV3rA==";
@@ -758,6 +760,8 @@ namespace TABCoopMod.Core
             Field_LevelSys_SelectionManager        = "_SelectionControl";
             Field_LevelSys_PauseButton             = "_OButtonPlay";
             Field_LevelSys_MiniMap                 = "_OMiniMap";
+            Field_LevelSys_NextSwarm               = "_ONextSwarm";
+            Field_LevelEvent_CachedUnitGenerators  = "_CurrentUnitGenerators";
             Field_LevelSys_CameraIntroAnim         = "_ShowNewGameAnimation";
             Field_LevelSys_HudRoot                 = "_OGUI";
             Field_LevelSys_IntroStartTime          = "_NewGameAnimationStartTime";
