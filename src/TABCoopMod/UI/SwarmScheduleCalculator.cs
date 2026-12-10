@@ -125,7 +125,7 @@ namespace TABCoopMod.UI
                         int uMax = perGenMax * multMax;
                         if (uMax <= 0) continue;
 
-                        string disp = GetZombieDisplayName(ur.EntityTypeName, ur.TemplateName);
+                        string disp = GetZombieDisplayName(ur.EntityTypeName, ur.TemplateName, ur.LocalizedName);
                         if (!merged.TryGetValue(disp, out var zc))
                         {
                             zc = new ZombieTypeCount { DisplayName = disp };
@@ -266,33 +266,37 @@ namespace TABCoopMod.UI
             }
         }
 
-        public static string GetZombieDisplayName(string entityTypeName, string templateName)
+        public static string GetZombieDisplayName(string entityTypeName, string templateName, string localizedName = null)
         {
+            if (!string.IsNullOrWhiteSpace(localizedName))
+                return localizedName.Trim();
+
             string key = !string.IsNullOrWhiteSpace(entityTypeName) ? entityTypeName : (templateName ?? string.Empty);
             switch (key)
             {
                 case "ZombieWeakA":
+                    return "衰朽感染者";
                 case "ZombieWeakB":
                 case "ZombieWeakC":
-                    return "普通僵尸";
+                    return "年迈感染者";
                 case "ZombieWorkerA":
                 case "ZombieWorkerB":
-                    return "工人僵尸";
+                    return "被感染的聚居地居民";
                 case "ZombieMediumA":
                 case "ZombieMediumB":
-                    return "奔跑僵尸";
+                    return "新鲜感染者";
                 case "ZombieDressedA":
-                    return "行政僵尸";
+                    return "感染者主管";
                 case "ZombieStrongA":
-                    return "胖子僵尸";
+                    return "肿胀感染者";
                 case "ZombieVenom":
-                    return "毒液僵尸";
+                    return "喷吐感染者";
                 case "ZombieHarpy":
-                    return "女妖";
+                    return "鹰身女妖";
                 case "ZombieMutant":
-                    return "突变体";
+                    return "变异感染者";
                 case "ZombieGiant":
-                    return "巨人";
+                    return "感染者巨人";
                 default:
                     return string.IsNullOrWhiteSpace(templateName) ? key : templateName;
             }

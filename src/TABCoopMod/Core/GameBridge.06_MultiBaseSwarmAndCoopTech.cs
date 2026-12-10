@@ -2661,6 +2661,7 @@ namespace TABCoopMod.Core
         {
             public string TemplateName;
             public string EntityTypeName;
+            public string LocalizedName;
             public int Min;
             public int Max;
         }
@@ -2789,10 +2790,19 @@ namespace TABCoopMod.Core
                             int maxVal = Convert.ToInt32(pType.GetField("B")?.GetValue(pairObj) ?? pType.GetProperty("B")?.GetValue(pairObj) ?? 0);
                             if (maxVal <= 0 && minVal <= 0) continue;
 
+                            string localizedName = string.Empty;
+                            if (tpl.Entity != null && _propDefaultParamsName != null)
+                            {
+                                object dp = GetEntityDefaultParamsBoxed(tpl.Entity);
+                                if (dp != null)
+                                    localizedName = _propDefaultParamsName.GetValue(dp) as string ?? string.Empty;
+                            }
+
                             entry.UnitRanges.Add(new RawUnitRangeEntry
                             {
                                 TemplateName = tpl.Name ?? string.Empty,
                                 EntityTypeName = tpl.Entity?.GetType()?.Name ?? string.Empty,
+                                LocalizedName = localizedName,
                                 Min = minVal,
                                 Max = maxVal
                             });

@@ -315,6 +315,7 @@ namespace TABCoopMod.Core
         private static FieldInfo _fieldLevelSysCurrentCC;
         private static PropertyInfo _propBuildingInfected;
         private static PropertyInfo _propDefaultParamsEnergyRadius;
+        private static PropertyInfo _propDefaultParamsName;
         private static Type _typeBData;
         private static MethodInfo _methodBDataGetOwner;
         private static PropertyInfo _propBDataTargetPos;
@@ -1265,6 +1266,7 @@ namespace TABCoopMod.Core
                 {
                     var defParamsType = _methodEntityGetDefaultParams?.ReturnType;
                     _propDefaultParamsEnergyRadius = defParamsType?.GetProperty("EnergyTransferRadius", BindingFlags.Public | BindingFlags.Instance);
+                    _propDefaultParamsName = defParamsType?.GetProperty("Name", BindingFlags.Public | BindingFlags.Instance);
                 }
                 _typeBData = GameAssembly.GetType("ZX.Behaviours.BData");
                 if (_typeBData != null)

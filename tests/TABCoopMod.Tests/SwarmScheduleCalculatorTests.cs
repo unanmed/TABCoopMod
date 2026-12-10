@@ -82,8 +82,9 @@ namespace TABCoopMod.Tests
             Assert.Equal(120, mini1.TriggerHour);
             Assert.Equal(14, mini1.TotalMin);
             Assert.Equal(20, mini1.TotalMax);
-            Assert.Single(mini1.UnitBreakdown); // WeakA + WeakB merged into 普通僵尸
-            Assert.Equal("普通僵尸", mini1.UnitBreakdown[0].DisplayName);
+            Assert.Equal(2, mini1.UnitBreakdown.Count);
+            Assert.Equal("衰朽感染者", mini1.UnitBreakdown[0].DisplayName);
+            Assert.Equal("年迈感染者", mini1.UnitBreakdown[1].DisplayName);
             Assert.Contains("北(N) / 南(S)", mini1.DirectionsText);
 
             // MiniRaid occurrence 2 (1.5x)
