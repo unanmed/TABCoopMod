@@ -2712,6 +2712,22 @@ namespace TABCoopMod.Core
                 {
                     miniMapRect = mapObj.Area;
                 }
+                if (_fieldLevelSysNextSwarm?.GetValue(lvlSys) is DXObject nextObjRef
+                    && nextSwarmVisible && nextSwarmRect.Width > 1f && miniMapRect.Width > 1f)
+                {
+                    float u = DXScene.Unit > 0f ? DXScene.Unit : 1f;
+                    // On 16:10 resolutions (e.g. 2560x1600), vanilla _OGUI leaves NextSwarm floating far above
+                    // the bottom-docked minimap. Snap it to sit just above the minimap's top brass frame (matching 16:9).
+                    if (nextSwarmRect.Bottom <= miniMapRect.Top + 10f * u && nextSwarmRect.Left < miniMapRect.Right)
+                    {
+                        float desiredBottom = miniMapRect.Top - 28f * u;
+                        if (nextSwarmRect.Bottom < desiredBottom - 16f * u)
+                        {
+                            nextObjRef.Bottom = desiredBottom;
+                            nextSwarmRect = nextObjRef.Area;
+                        }
+                    }
+                }
                 return miniMapRect.Width > 0f || nextSwarmRect.Width > 0f;
             }
             catch
