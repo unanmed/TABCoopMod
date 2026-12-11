@@ -186,6 +186,7 @@ namespace TABCoopMod.Testing
                 throw new ArgumentException($"replay file not found: '{path}'");
 
             var list = new List<ReplayCommandDto>();
+            int skippedPaused = 0;
             foreach (string raw in File.ReadAllLines(full))
             {
                 string line = raw?.Trim();
@@ -193,13 +194,24 @@ namespace TABCoopMod.Testing
                 try
                 {
                     var dto = _json.Deserialize<ReplayCommandDto>(line);
-                    if (dto != null) list.Add(dto);
+                    if (dto == null) continue;
+                    // Ignore SetPaused (type=6) during replay: injecting paused=true stops
+                    // OnBeforeLogicTick from firing so the corresponding unpause never runs,
+                    // and recorded speed=1 overrides test-harness fast-forward.
+                    if (dto.type == (int)NetCommandType.SetPaused)
+                    {
+                        skippedPaused++;
+                        continue;
+                    }
+                    list.Add(dto);
                 }
                 catch (Exception ex)
                 {
                     ModLogger.Warn($"[Replay] bad replay line skipped: {ex.Message}");
                 }
             }
+            if (skippedPaused > 0)
+                ModLogger.Info($"[Replay] skipped {skippedPaused} SetPaused (type=6) command(s) from {full}.");
             // Stable sort by tick (preserve file order within the same tick).
             var indexed = new List<(ReplayCommandDto dto, int idx)>(list.Count);
             for (int i = 0; i < list.Count; i++) indexed.Add((list[i], i));
