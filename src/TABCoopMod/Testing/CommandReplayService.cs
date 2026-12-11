@@ -296,10 +296,74 @@ namespace TABCoopMod.Testing
             return false;
         }
 
+        /// <summary>
+        /// Drains all replay commands whose recorded tick &lt;= targetTick so BroadcastHostTurn
+        /// places them into the exact targetTick turn packet (zero tick-shift).
+        /// </summary>
+        internal static List<NetCommand> DrainDueCommands(int targetTick)
+        {
+            if (!_replaying) return null;
+            if (_stopOnReload && LockstepClock.ReloadGeneration != _replayStartGen)
+            {
+                lock (_stateLock)
+                {
+                    _replaying = false;
+                    _status = "STOPPED_ON_RELOAD";
+                    ModLogger.Warn($"[Replay] STOPPED_ON_RELOAD at turn targetTick {targetTick}: reloadGeneration {_replayStartGen} -> {LockstepClock.ReloadGeneration}, injected={_replayInjected}, index={_replayIndex}/{_replay?.Count ?? 0}. Now idling (no further injection).");
+                }
+                return null;
+            }
+            if (CoopSessionManager.IsGameplayInputLocked) return null;
+
+            List<NetCommand> result = null;
+            while (true)
+            {
+                ReplayCommandDto dto;
+                lock (_stateLock)
+                {
+                    if (!_replaying || _replay == null || _replayIndex >= _replay.Count) break;
+                    dto = _replay[_replayIndex];
+                    if (dto.tick > targetTick) break;
+                    _replayIndex++;
+                    _lastReplayTick = targetTick;
+                }
+
+                try
+                {
+                    if (dto.type == (int)NetCommandType.SetPaused) continue;
+                    if (targetTick - dto.tick > LateToleranceTicks)
+                        ModLogger.Warn($"[Replay] LATE by {targetTick - dto.tick} ticks at turn targetTick {targetTick} (recorded tick {dto.tick}).");
+                    NetCommand cmd = ToNetCommand(dto, targetTick);
+                    if (cmd == null) continue;
+                    (result ?? (result = new List<NetCommand>())).Add(cmd);
+                    lock (_stateLock) _replayInjected++;
+                }
+                catch (Exception ex)
+                {
+                    ModLogger.Warn($"[Replay] drain failed at targetTick {targetTick} (recorded {dto.tick}): {ex.Message}");
+                }
+            }
+
+            lock (_stateLock)
+            {
+                if (_replaying && _replay != null && _replayIndex >= _replay.Count)
+                {
+                    _replaying = false;
+                    _status = "COMPLETED";
+                    ModLogger.Info($"[Replay] COMPLETED: injected {_replayInjected}/{_replay.Count} command(s) by targetTick {targetTick}.");
+                }
+            }
+            return result;
+        }
+
         /// <summary>Called from the per-logic-tick prefix. Injects due commands (tick-exact).</summary>
         public static void OnBeforeLogicTick(int nextSimTick)
         {
             if (!_replaying) return;
+            // In active co-op Host sessions, BroadcastHostTurn pulls commands directly via
+            // DrainDueCommands(targetTick) so every command lands on its exact recorded tick.
+            if (CoopSessionManager.IsSessionActive && CoopSessionManager.IsInSyncedLevel)
+                return;
 
             // Stop immediately on snapshot reload (the whole point of stopOnReload).
             if (_stopOnReload && LockstepClock.ReloadGeneration != _replayStartGen)
