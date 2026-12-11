@@ -187,6 +187,7 @@ namespace TABCoopMod.Testing
 
             var list = new List<ReplayCommandDto>();
             int skippedPaused = 0;
+            int skippedInternal = 0;
             foreach (string raw in File.ReadAllLines(full))
             {
                 string line = raw?.Trim();
@@ -195,12 +196,20 @@ namespace TABCoopMod.Testing
                 {
                     var dto = _json.Deserialize<ReplayCommandDto>(line);
                     if (dto == null) continue;
-                    // Ignore SetPaused (type=6) during replay: injecting paused=true stops
-                    // OnBeforeLogicTick from firing so the corresponding unpause never runs,
-                    // and recorded speed=1 overrides test-harness fast-forward.
-                    if (dto.type == (int)NetCommandType.SetPaused)
+                    // Ignore SetPaused (6) & SetGameSpeed (7) during replay: injecting paused=true stops
+                    // OnBeforeLogicTick/advancing, and recorded speed=1 overrides test-harness fast-forward.
+                    if (dto.type == (int)NetCommandType.SetPaused || dto.type == (int)NetCommandType.SetGameSpeed)
                     {
                         skippedPaused++;
+                        continue;
+                    }
+                    // Ignore simulation-generated internal lockstep commands (14..19: PickupItem,
+                    // SyncEntityIdCounter, SyncPhysicsIterations, SyncCommandCenterState,
+                    // ScheduledWorldSpawn, ScheduledBossIntent) — the live simulation already
+                    // generates them; re-injecting them causes double world spawns!
+                    if (dto.type >= (int)NetCommandType.PickupItem)
+                    {
+                        skippedInternal++;
                         continue;
                     }
                     list.Add(dto);
@@ -210,8 +219,8 @@ namespace TABCoopMod.Testing
                     ModLogger.Warn($"[Replay] bad replay line skipped: {ex.Message}");
                 }
             }
-            if (skippedPaused > 0)
-                ModLogger.Info($"[Replay] skipped {skippedPaused} SetPaused (type=6) command(s) from {full}.");
+            if (skippedPaused > 0 || skippedInternal > 0)
+                ModLogger.Info($"[Replay] skipped {skippedPaused} pause/speed and {skippedInternal} internal-sync (type>=14) command(s) from {full}.");
             // Stable sort by tick (preserve file order within the same tick).
             var indexed = new List<(ReplayCommandDto dto, int idx)>(list.Count);
             for (int i = 0; i < list.Count; i++) indexed.Add((list[i], i));
