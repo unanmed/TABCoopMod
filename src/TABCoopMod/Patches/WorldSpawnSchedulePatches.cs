@@ -116,7 +116,8 @@ namespace TABCoopMod.Patches
         public static int TotalExecutedBossIntents { get; private set; }
 
         public static bool IsInterceptActive =>
-            CoopSessionManager.IsSessionActive
+            Testing.TestHarnessConfig.EnableWorldSpawnScheduler
+            && CoopSessionManager.IsSessionActive
             && CoopSessionManager.IsInSyncedLevel
             && CoopSessionManager.Transport != null
             && CoopSessionManager.EnableAsyncPosAlign
