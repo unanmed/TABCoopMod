@@ -36,6 +36,12 @@ namespace TABCoopMod.Testing
         /// <summary>When > 0, the in-process MCP control server listens on 127.0.0.1:ControlPort.</summary>
         public static int ControlPort { get; private set; }
 
+        /// <summary>Enables WorldSpawnScheduler / ScheduledBossIntent lockstep interception (default OFF; TABCOOP_ENABLE_WORLD_SPAWN_SCHEDULER=1 re-enables).</summary>
+        public static bool EnableWorldSpawnScheduler { get; private set; }
+
+        /// <summary>Suppresses game audio in automated/background test runs (TABCOOP_SILENT=1).</summary>
+        public static bool Silent { get; private set; }
+
         /// <summary>Auto-save a PNG after every mutating control tool (default on; TABCOOP_AUTO_SHOT=0 disables).</summary>
         public static bool AutoShot { get; private set; }
 
@@ -265,6 +271,8 @@ namespace TABCoopMod.Testing
             ReplayCheckpointSave = Env("TABCOOP_REPLAY_CHECKPOINT_SAVE");
             ReplayPreserveSavedState = Env("TABCOOP_REPLAY_PRESERVE_SAVED_STATE") == "1";
             DisableExactMulTime = Env("TABCOOP_DISABLE_EXACT_MUL_TIME") == "1";
+            EnableWorldSpawnScheduler = EnvBool("TABCOOP_ENABLE_WORLD_SPAWN_SCHEDULER", false);
+            Silent = EnvBool("TABCOOP_SILENT", false);
 
             string traceSpec = Env("TABCOOP_TRACE_TICK_WINDOW");
             if (!string.IsNullOrWhiteSpace(traceSpec))

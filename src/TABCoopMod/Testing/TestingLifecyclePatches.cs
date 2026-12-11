@@ -136,6 +136,7 @@ namespace TABCoopMod.Testing
 
         [HarmonyPatch(typeof(DXGame), "UpdateGameLogic")]
         [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
         public static void UpdateGameLogic_Prefix_Verifier(DXGame __instance)
         {
             // Tick-exact NetCommand replay (runs even when the test harness is not enabled; the

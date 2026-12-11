@@ -1228,6 +1228,12 @@ namespace TABCoopMod.Patches
         {
             string mName = __originalMethod?.Name;
 
+            if (Testing.TestHarnessConfig.Silent)
+            {
+                __result = 0;
+                return false;
+            }
+
             if (FactionSpawnContext.ActiveDyingLifeEntity != null)
             {
                 int curSimTick = DXGame.Current?.IAIterationInt ?? -2;
@@ -1289,6 +1295,8 @@ namespace TABCoopMod.Patches
         [HarmonyPriority(Priority.Low)]
         public static bool Prefix(object[] __args)
         {
+            if (Testing.TestHarnessConfig.Silent)
+                return false;
             if (FactionSpawnContext.SuppressAllyCreationVoice
                 && __args != null && __args.Length >= 1
                 && __args[0] is ZXSoundCategory uCat && uCat == ZXSoundCategory.UnitVoices)

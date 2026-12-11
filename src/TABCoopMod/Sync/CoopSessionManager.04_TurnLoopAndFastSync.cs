@@ -843,6 +843,13 @@ namespace TABCoopMod.Sync
                 }
             }
 
+            if (TABCoopMod.Testing.CommandReplayService.IsReplaying)
+            {
+                var replayCmds = TABCoopMod.Testing.CommandReplayService.DrainDueCommands(targetTick);
+                if (replayCmds != null && replayCmds.Count > 0)
+                    (turnCmds ?? (turnCmds = new List<NetCommand>())).AddRange(replayCmds);
+            }
+
             if (turnCmds != null)
             {
                 foreach (var c in turnCmds) c.TargetSimTick = targetTick;
