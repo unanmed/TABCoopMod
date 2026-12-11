@@ -19,6 +19,9 @@ namespace TABCoopMod.Core
         private static volatile DXKeys _towerGarrisonKey = DXKeys.F;
         private static volatile DXKeys _towerUngarrisonKey = DXKeys.V;
         private static float _towerGarrisonRadius = 40f;
+        private static volatile DXKeys _chatKeyStandard = DXKeys.F8;
+        private static volatile DXKeys _chatKeyWasd = DXKeys.F8;
+        private static volatile DXKeys _chatKeyCustom = DXKeys.F8;
 
         // Local-only diagnostic counters for automated verification (never read by simulation logic).
         private static long _suppressedAttackAlerts;
@@ -125,6 +128,21 @@ namespace TABCoopMod.Core
                             if (float.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float parsedRadius))
                                 _towerGarrisonRadius = Math.Max(0f, Math.Min(512f, parsedRadius));
                         }
+                        else if (key.Equals("chat_key_standard", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (Enum.TryParse<DXKeys>(value, true, out var k) && k != DXKeys.None)
+                                _chatKeyStandard = k;
+                        }
+                        else if (key.Equals("chat_key_wasd", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (Enum.TryParse<DXKeys>(value, true, out var k) && k != DXKeys.None)
+                                _chatKeyWasd = k;
+                        }
+                        else if (key.Equals("chat_key_custom", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (Enum.TryParse<DXKeys>(value, true, out var k) && k != DXKeys.None)
+                                _chatKeyCustom = k;
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -196,6 +214,63 @@ namespace TABCoopMod.Core
             return owner >= 1 && owner <= CoopLimits.MaxFactions && owner != CommandInterceptor.LocalPlayerId;
         }
 
+        public static DXKeys GetChatOpenKey()
+        {
+            if (!_loaded) EnsureLoaded();
+            switch (GameBridge.GetActiveKeyboardLayout())
+            {
+                case "CameraWASD": return _chatKeyWasd;
+                case "Custom": return _chatKeyCustom;
+                default: return _chatKeyStandard;
+            }
+        }
+
+        public static string GetActiveChatPresetLabel()
+        {
+            switch (GameBridge.GetActiveKeyboardLayout())
+            {
+                case "CameraWASD": return "WASD预设";
+                case "Custom": return "自定义预设";
+                default: return "标准预设";
+            }
+        }
+
+        public static void SetChatOpenKeyForActivePreset(DXKeys key)
+        {
+            if (key == DXKeys.None || key == DXKeys.Escape) return;
+            EnsureLoaded();
+            string layout = GameBridge.GetActiveKeyboardLayout();
+            bool changed = false;
+            switch (layout)
+            {
+                case "CameraWASD":
+                    if (_chatKeyWasd != key) { _chatKeyWasd = key; changed = true; }
+                    break;
+                case "Custom":
+                    if (_chatKeyCustom != key) { _chatKeyCustom = key; changed = true; }
+                    break;
+                default:
+                    if (_chatKeyStandard != key) { _chatKeyStandard = key; changed = true; }
+                    break;
+            }
+            if (changed)
+            {
+                Save();
+                ModLogger.Info($"[LocalPreferencesStore] Chat key for {layout} set to {key}");
+            }
+        }
+
+        public static string FormatKeyLabel(DXKeys key)
+        {
+            switch (key)
+            {
+                case DXKeys.Oemtilde: return "~";
+                case DXKeys.OemQuestion: return "/";
+                case DXKeys.Enter: return "Enter";
+                default: return key.ToString();
+            }
+        }
+
         private static void Save()
         {
             lock (_ioLock)
@@ -214,6 +289,10 @@ namespace TABCoopMod.Core
                     sb.AppendLine("tower_garrison_key=" + _towerGarrisonKey);
                     sb.AppendLine("tower_ungarrison_key=" + _towerUngarrisonKey);
                     sb.AppendLine("tower_garrison_radius=" + _towerGarrisonRadius.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture));
+                    sb.AppendLine("# In-game chat hotkey per keyboard preset (Standard / CameraWASD / Custom)");
+                    sb.AppendLine("chat_key_standard=" + _chatKeyStandard);
+                    sb.AppendLine("chat_key_wasd=" + _chatKeyWasd);
+                    sb.AppendLine("chat_key_custom=" + _chatKeyCustom);
                     File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
                 }
                 catch (Exception ex)

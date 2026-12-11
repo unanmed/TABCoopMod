@@ -1404,6 +1404,27 @@ namespace TABCoopMod.Sync
                     break;
                 }
 
+                case PacketType.ChatMessage:
+                {
+                    byte pid = r.ReadByte();
+                    string senderName = r.ReadString();
+                    string text = r.ReadString();
+                    if (Transport != null && pid == CommandInterceptor.LocalPlayerId) break;
+
+                    UI.InGameChatOverlay.AddMessage(pid, senderName, text);
+
+                    if (Transport != null && Transport.IsHost && Transport.ConnectedPeers.Count > 2)
+                    {
+                        Transport.Broadcast(Networking.SendChannel.ReliableCommand, PacketType.ChatMessage, w =>
+                        {
+                            w.Write(pid);
+                            w.Write(senderName ?? string.Empty);
+                            w.Write(text ?? string.Empty);
+                        });
+                    }
+                    break;
+                }
+
                 case PacketType.RttPing:
                 {
                     if (Transport == null || Transport.IsHost) break;
@@ -2608,6 +2629,28 @@ namespace TABCoopMod.Sync
             }
             int curTick = DXGame.Current?.IAIterationInt ?? 0;
             return TryGetActiveUnitOwner(ent.ID, curTick, ent, out byte ownerId) && ownerId == localPid;
+        }
+
+        public static void SendChatMessage(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text) || !IsSessionActive || Transport == null)
+                return;
+
+            string clean = text.Trim();
+            if (clean.Length > 200) clean = clean.Substring(0, 200);
+
+            byte pid = CommandInterceptor.LocalPlayerId;
+            string name = LocalPeer?.PlayerName;
+            if (string.IsNullOrWhiteSpace(name)) name = $"P{pid}";
+
+            UI.InGameChatOverlay.AddMessage(pid, name, clean);
+
+            Transport.Broadcast(Networking.SendChannel.ReliableCommand, PacketType.ChatMessage, w =>
+            {
+                w.Write(pid);
+                w.Write(name);
+                w.Write(clean);
+            });
         }
     }
 }

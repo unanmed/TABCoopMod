@@ -61,6 +61,17 @@ namespace TABCoopMod.UI
 
         public static void Toggle() => SetOpen(!IsOpen);
 
+        public static bool TryGetHudButtonRect(out RectangleF rect)
+        {
+            if (_hudButton != null && _lastBtnRect.Width > 0f && _lastBtnRect.Height > 0f)
+            {
+                rect = _lastBtnRect;
+                return true;
+            }
+            rect = RectangleF.Empty;
+            return false;
+        }
+
         public static void SetOpen(bool open)
         {
             bool canShow = ShouldBeAvailable();

@@ -60,6 +60,12 @@ namespace TABCoopMod.Patches
             [HarmonyPrefix]
             public static bool Prefix(DXKeys __0, ref bool __result)
             {
+                if (UI.InGameChatOverlay.TryHandleKeyDown(__0))
+                {
+                    __result = true;
+                    return false;
+                }
+
                 if (__0 == DXKeys.F9
                     && CoopSessionManager.IsSessionActive
                     && CoopSessionManager.IsInSyncedLevel

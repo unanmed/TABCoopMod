@@ -148,6 +148,23 @@ namespace TABCoopMod.Core
             return fallbackKey != DXKeys.None && key == fallbackKey;
         }
 
+        private static MethodInfo _methodGameConfigCurrent;
+        public static string GetActiveKeyboardLayout()
+        {
+            try
+            {
+                if (_methodGameConfigCurrent == null)
+                {
+                    _methodGameConfigCurrent = AccessTools.Method(typeof(ZXGameConfiguration), "#=zuartwoo=", Type.EmptyTypes)
+                        ?? AccessTools.Method(typeof(ZXGameConfiguration), "get_Current", Type.EmptyTypes);
+                }
+                if (_methodGameConfigCurrent?.Invoke(null, null) is ZXGameConfiguration cfg)
+                    return cfg.KeyboardLayout.ToString();
+            }
+            catch { }
+            return "Standard";
+        }
+
         /// <summary>
         /// Captures the local player's 1..8 (9-slot) control groups as deterministic entity IDs
         /// before an in-game snapshot reload replaces ZXLevelState.

@@ -2200,6 +2200,7 @@ namespace TABCoopMod.Sync
             PauseSyncController.CancelCountdown();
             LockstepClock.SetSessionPause(false);
             UI.SwarmInfoPanel.Reset();
+            UI.InGameChatOverlay.Reset();
             UI.ManualSyncButton.Reset();
             UI.ResumeCountdownToggleButton.Reset();
             UI.AllyAlertToggleButton.Reset();
