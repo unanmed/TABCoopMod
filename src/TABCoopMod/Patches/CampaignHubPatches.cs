@@ -39,6 +39,12 @@ namespace TABCoopMod.Patches
                     LockstepClock.LoadingLevel = false;
                     LockstepClock.SetSessionPause(false);
 
+                    if (!IsActiveClient)
+                    {
+                        if (GameBridge.EnsureAllUnlockedCampaignResearchRefundable())
+                            GameBridge.RefreshCampaignHubVisuals();
+                    }
+
                     if (!IsActiveSession) return;
                     if (CoopSessionManager.Transport.IsHost)
                         CampaignHubSyncManager.OnHostCampaignHubLoaded();
@@ -58,10 +64,15 @@ namespace TABCoopMod.Patches
             public static MethodBase TargetMethod() => GameBridge.MethodCampaignSetSection;
 
             [HarmonyPrefix]
-            public static bool Prefix()
+            public static bool Prefix(int __0)
             {
                 if (IsActiveClient && !CampaignHubSyncManager.IsMirroringHostAction)
                     return false;
+                if (__0 == 1 && !IsActiveClient)
+                {
+                    if (GameBridge.EnsureAllUnlockedCampaignResearchRefundable() && IsActiveHost)
+                        CampaignHubSyncManager.MarkHostConfigDirty();
+                }
                 return true;
             }
 

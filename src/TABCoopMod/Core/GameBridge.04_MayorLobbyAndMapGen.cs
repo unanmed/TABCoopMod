@@ -4390,6 +4390,59 @@ namespace TABCoopMod.Core
             catch { return false; }
         }
 
+        /// <summary>
+        /// Ensures every unlocked campaign research with Cost > 0 remains in IDResearchsRecentUnlocked
+        /// so players can refund/re-spec tech points even after completing missions.
+        /// </summary>
+        public static bool EnsureAllUnlockedCampaignResearchRefundable()
+        {
+            try
+            {
+                object cs = CurrentCampaignStateObject;
+                if (cs == null || TypeZXResearch == null) return false;
+
+                var csType = cs.GetType();
+                var unlocked = csType.GetProperty("IDResearchUnlocked", BindingFlags.Public | BindingFlags.Instance)?.GetValue(cs) as IList;
+                var recent = csType.GetProperty("IDResearchsRecentUnlocked", BindingFlags.Public | BindingFlags.Instance)?.GetValue(cs) as IList;
+                if (unlocked == null || recent == null) return false;
+
+                IDictionary researchDict = null;
+                Type dictType = typeof(Dictionary<,>).MakeGenericType(typeof(string), TypeZXResearch);
+                foreach (FieldInfo f in TypeZXResearch.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static))
+                {
+                    if (f.FieldType == dictType)
+                    {
+                        researchDict = f.GetValue(null) as IDictionary;
+                        break;
+                    }
+                }
+                PropertyInfo pCost = TypeZXResearch.GetProperty("Cost", BindingFlags.Public | BindingFlags.Instance);
+
+                bool added = false;
+                foreach (object item in unlocked)
+                {
+                    string id = item as string;
+                    if (string.IsNullOrEmpty(id)) continue;
+                    if (researchDict != null && researchDict.Contains(id))
+                    {
+                        object resObj = researchDict[id];
+                        int cost = resObj != null && pCost != null ? Convert.ToInt32(pCost.GetValue(resObj)) : 1;
+                        if (cost <= 0) continue;
+                    }
+                    if (!recent.Contains(id))
+                    {
+                        recent.Add(id);
+                        added = true;
+                    }
+                }
+                return added;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static bool TrySetCampaignDifficulty(int difficultyValue)
         {
             try
