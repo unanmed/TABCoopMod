@@ -236,6 +236,42 @@ namespace TABCoopMod.Sync
             LobbyStateChanged?.Invoke();
         }
 
+        /// <summary>
+        /// Restores a Host's stale HostSelectingMenu phase back to InLobby when the Host is
+        /// back on the Main Menu with no active level, loading/fade transition, campaign
+        /// hub/cutscene, or blocking singleplayer modal. Prevents permanent lockup if the lobby
+        /// is reopened manually before CoopLobbyWindow's auto-reopen timer fires.
+        /// </summary>
+        public static bool TryRecoverHostSelectingMenuToLobby(
+            bool isInLevelOrLoading,
+            bool isInCampaignHubOrCutscene,
+            bool isAnyNonLobbyModalOpen,
+            bool isOnMainMenu)
+        {
+            if (!IsSessionActive || Transport == null || !Transport.IsHost)
+                return false;
+            if (RoomPhase != LobbyRoomPhase.HostSelectingMenu)
+                return false;
+            if (IsInSyncedLevel || IsInSyncBarrier || isInLevelOrLoading || isInCampaignHubOrCutscene || isAnyNonLobbyModalOpen || !isOnMainMenu)
+                return false;
+
+            ModLogger.Info("[CoopSessionManager] Recovered HostSelectingMenu -> InLobby on lobby return.");
+            SetHostRoomPhase(LobbyRoomPhase.InLobby, string.Empty);
+            return true;
+        }
+
+        public static bool TryRecoverHostSelectingMenuToLobby(bool isLobbyModalTopmost = false)
+        {
+            bool loadingOrLevel = LockstepClock.LoadingLevel
+                || GameBridge.IsGameLoading()
+                || GameBridge.IsStartupFadeActive()
+                || GameBridge.CurrentLevelState != null;
+            bool campaignBusy = GameBridge.IsInCampaignHub || CampaignHubSyncManager.HostInCutscene;
+            bool nonLobbyModalOpen = isLobbyModalTopmost ? false : GameBridge.IsAnyModalOpen();
+            bool onMainMenu = GameBridge.IsOnMainMenu();
+            return TryRecoverHostSelectingMenuToLobby(loadingOrLevel, campaignBusy, nonLobbyModalOpen, onMainMenu);
+        }
+
         public static void SetBalancePreset(CoopBalancePreset preset)
         {
             if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked) return;
@@ -1121,6 +1157,7 @@ namespace TABCoopMod.Sync
             LockstepClock.ResetBehaviourRandom(seed);
 
             LocalTcpLoopbackTransport.HostRoomPhaseProvider = () => (byte)RoomPhase;
+            LocalTcpLoopbackTransport.HostGameModeProvider = () => (byte)GameMode;
             Transport = lanPort > 0
                 ? (INetworkTransport)CreateLanTransport(host: true, port: lanPort, udpPort: lanUdpPort, publicUdpEndpoint: publicUdpEndpoint)
                 : CreateTransport(useLoopback);
@@ -1221,6 +1258,7 @@ namespace TABCoopMod.Sync
             _suppressReturnNotice = false;
             _lobbyRoster.Clear();
             LocalTcpLoopbackTransport.HostRoomPhaseProvider = null;
+            LocalTcpLoopbackTransport.HostGameModeProvider = null;
             ResetSyncTrackingState();
             Patches.CustomMapSyncManager.ResetForLevelBoundary(resetDefaultParams: true);
             LockstepClock.DisableDeterministicSandbox();
@@ -1563,9 +1601,12 @@ namespace TABCoopMod.Sync
 
         private static INetworkTransport CreateLanTransport(bool host, int port, int udpPort = 0, string publicUdpEndpoint = null)
         {
+            string localDisplay = ResolveLanDisplayName();
             INetworkTransport transport = new LocalTcpLoopbackTransport
             {
                 IsLanMode = true,
+                HostDisplayName = host ? localDisplay : string.Empty,
+                LocalDisplayName = localDisplay,
                 BindAddress = host ? "0.0.0.0" : "127.0.0.1",
                 ListenPort = (host && port > 0 && port <= 65535) ? port : LocalTcpLoopbackTransport.DefaultPort,
                 ListenUdpPort = (host && udpPort > 0 && udpPort <= 65535) ? udpPort : 0,
@@ -1583,6 +1624,22 @@ namespace TABCoopMod.Sync
                 ModLogger.Info($"[CoopSessionManager] Chaos injection active on LanTcp: {TestHarnessConfig.ChaosSpec}");
             }
             return transport;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static string ResolveLanDisplayName()
+        {
+            try
+            {
+                if (Steamworks.SteamAPI.IsSteamRunning())
+                {
+                    string persona = Steamworks.SteamFriends.GetPersonaName();
+                    if (!string.IsNullOrWhiteSpace(persona))
+                        return persona.Trim();
+                }
+            }
+            catch { }
+            return !string.IsNullOrWhiteSpace(Environment.UserName) ? Environment.UserName.Trim() : "Player";
         }
 
         private static INetworkTransport CreateTransport(bool useLoopback)
