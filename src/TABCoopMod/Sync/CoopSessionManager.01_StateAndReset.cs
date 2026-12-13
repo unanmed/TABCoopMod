@@ -108,6 +108,8 @@ namespace TABCoopMod.Sync
         public static MultiFactionSpawnMode SpawnMode { get; private set; } = MultiFactionSpawnMode.Separated;
         public static bool ResumeCountdownEnabled { get; private set; } = true;
         public static bool PauseAfterResyncEnabled { get; private set; } = true;
+        public static bool BackupResyncSnapshotEnabled { get; private set; } = true;
+        public static string LastResyncSnapshotBackupPath { get; private set; } = string.Empty;
         public static bool IsMultiFactionActive => IsSessionActive && GameMode == CoopGameMode.MultiFaction;
         public static HostLaunchKind HostLaunchIntent { get; private set; } = HostLaunchKind.None;
         public static string HostActionHint { get; private set; } = string.Empty;

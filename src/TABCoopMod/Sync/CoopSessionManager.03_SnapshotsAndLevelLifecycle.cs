@@ -770,7 +770,7 @@ namespace TABCoopMod.Sync
                 _clientSnapshotAckPeers.Clear();
                 ClearActiveSnapshotCache();
                 ResetSyncTrackingState();
-                EnterSyncedLevel(preservePauseOnResume);
+                EnterSyncedLevel(preservePauseOnResume, wasLateJoin ? "latejoin" : "resync");
                 BroadcastSessionStartPacket(preservePauseOnResume);
             }
         }
@@ -978,7 +978,7 @@ namespace TABCoopMod.Sync
             _lateJoinForcedPause = false;
             _lateJoinWasAlreadyPaused = false;
 
-            EnterSyncedLevel(startPaused);
+            EnterSyncedLevel(startPaused, lateJoinCompleted ? "latejoin" : "resync");
 
             if (lateJoinCompleted)
             {
@@ -1234,7 +1234,7 @@ namespace TABCoopMod.Sync
             ModLogger.Info("[CoopSessionManager] Armed start-paused: simulation frozen before first tick.");
         }
 
-        public static void EnterSyncedLevel(bool startPaused = false)
+        public static void EnterSyncedLevel(bool startPaused = false, string resyncBackupKind = null)
         {
             if (!IsSessionActive) return;
 
@@ -1300,7 +1300,11 @@ namespace TABCoopMod.Sync
             AdaptivePhysicsStepPatch.Reset();
             // Write a clean starting .zxsav+.zxcheck on the first synced entry (before tick 0 advances)
             // whenever recording/test harness is active, using local timestamp naming so campaign maps never collide.
+            // On mid-match resync / late-join reloads, also back up the post-baseline snapshot so replay
+            // debugging can resume directly from the resynced state instead of a diverged tick-0 recording.
             string cleanStartSavePath = null;
+            string resyncBackupPath = null;
+            string resolvedBackupKind = string.IsNullOrWhiteSpace(resyncBackupKind) ? "resync" : resyncBackupKind;
             try
             {
                 bool wantClean = TABCoopMod.Testing.TestHarnessConfig.Enabled
@@ -1321,10 +1325,43 @@ namespace TABCoopMod.Sync
                         ModLogger.Info($"[Snapshot] Wrote clean start save (tick={cur}) -> {dst} (+ .zxcheck)");
                     }
                 }
+                else if (Transport != null && Transport.IsHost && !isFirstEntry && BackupResyncSnapshotEnabled)
+                {
+                    string saves = GameBridge.GetSavesDirectory();
+                    if (!string.IsNullOrEmpty(saves))
+                    {
+                        string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                        int reloadGen = LockstepClock.ReloadGeneration;
+                        string rootDir = Path.Combine(saves, "coop_resync_snapshots");
+                        string dir = Path.Combine(rootDir, $"{stamp}_tick{cur}_g{reloadGen}_{resolvedBackupKind}");
+                        Directory.CreateDirectory(dir);
+                        string dst = Path.Combine(dir, $"coop_resync_{stamp}_tick{cur}_g{reloadGen}.zxsav");
+                        GameBridge.WriteSaveFile(dst);
+                        resyncBackupPath = dst;
+                        LastResyncSnapshotBackupPath = dst;
+                        try
+                        {
+                            string meta =
+                                $"utc={DateTime.UtcNow:O}\r\n" +
+                                $"kind={resolvedBackupKind}\r\n" +
+                                $"tick={cur}\r\n" +
+                                $"reloadGen={reloadGen}\r\n" +
+                                $"seed={CurrentSessionSeed}\r\n" +
+                                $"idCounter={LockstepClock.CurrentSyncedEntityIdCounter}\r\n" +
+                                $"inputDelay={InputDelayTicks}\r\n" +
+                                $"gameMode={GameMode}\r\n" +
+                                $"saveFile={Path.GetFileName(dst)}\r\n";
+                            File.WriteAllText(Path.Combine(dir, "meta.txt"), meta, System.Text.Encoding.UTF8);
+                        }
+                        catch { }
+                        PruneOldResyncSnapshotBackups(rootDir, maxKeep: 30);
+                        ModLogger.InfoImmediate($"[Snapshot] Backed up {resolvedBackupKind} snapshot (tick={cur}, reloadGen={reloadGen}, seed={CurrentSessionSeed}, idCounter={LockstepClock.CurrentSyncedEntityIdCounter}) -> {dst} (+ .zxcheck)");
+                    }
+                }
             }
             catch (Exception ex)
             {
-                ModLogger.Warn($"[Snapshot] clean start save failed: {ex.Message}");
+                ModLogger.Warn($"[Snapshot] {(isFirstEntry ? "clean start save" : "resync snapshot backup")} failed: {ex.Message}");
             }
             try
             {
@@ -1338,7 +1375,7 @@ namespace TABCoopMod.Sync
                         string path = !string.IsNullOrWhiteSpace(explicitPath)
                             ? explicitPath
                             : TABCoopMod.Testing.CommandReplayService.BuildDefaultRecordPath("host");
-                        TABCoopMod.Testing.CommandReplayService.StartRecording(path, cleanStartSavePath);
+                        TABCoopMod.Testing.CommandReplayService.StartRecording(path, cleanStartSavePath ?? resyncBackupPath);
                         string fn = System.IO.Path.GetFileName(path);
                         GameBridge.ShowTopBanner($"● REC 录制已开始 [HOST，含客机操作]：{fn}  (tick {cur})", Color.Lime, 9000);
                         ModLogger.Info($"[Replay] auto-record started at tick {cur} (role=host, path={path}).");
@@ -1346,6 +1383,11 @@ namespace TABCoopMod.Sync
                     else if (want && !string.IsNullOrWhiteSpace(cleanStartSavePath))
                     {
                         TABCoopMod.Testing.CommandReplayService.RecordComment($"# startSave={cleanStartSavePath} tick={cur}");
+                    }
+                    else if (!string.IsNullOrWhiteSpace(resyncBackupPath) && TABCoopMod.Testing.CommandReplayService.IsRecording)
+                    {
+                        TABCoopMod.Testing.CommandReplayService.RecordComment(
+                            $"# resyncSave={resyncBackupPath} tick={cur} reloadGen={LockstepClock.ReloadGeneration} seed={CurrentSessionSeed} idCounter={LockstepClock.CurrentSyncedEntityIdCounter} inputDelay={InputDelayTicks} kind={resolvedBackupKind}");
                     }
                 }
             }
@@ -2206,6 +2248,25 @@ namespace TABCoopMod.Sync
             CommandInterceptor.IsInterceptionEnabled = false;
         }
 
+        private static void PruneOldResyncSnapshotBackups(string rootDir, int maxKeep)
+        {
+            if (maxKeep <= 0 || string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir))
+                return;
+            try
+            {
+                var dirs = Directory.GetDirectories(rootDir);
+                if (dirs.Length <= maxKeep)
+                    return;
+                Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+                int toDelete = dirs.Length - maxKeep;
+                for (int i = 0; i < toDelete; i++)
+                {
+                    try { Directory.Delete(dirs[i], recursive: true); } catch { }
+                }
+            }
+            catch { }
+        }
+
         private static void OnExitedSyncedLevelToNonMainMenu()
         {
             ModLogger.Info("[CoopSessionManager] Left ZXSystemGameLevel without ReturnToMainMenu (e.g. Campaign World Map) -> clearing per-level sync state while preserving session.");
@@ -2240,6 +2301,7 @@ namespace TABCoopMod.Sync
             _peerLastSimTickWallMs.Clear();
             _hasEnteredSyncedLevelInMatch = false;
             _cleanTickZeroSaveWritten = false;
+            LastResyncSnapshotBackupPath = string.Empty;
             _hasSentSessionStartInLevel = false;
             _deferredSessionStartPending = false;
             _clientWaitingSessionStartAfterAck = false;

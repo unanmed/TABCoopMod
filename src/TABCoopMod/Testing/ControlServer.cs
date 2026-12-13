@@ -543,6 +543,8 @@ namespace TABCoopMod.Testing
                 ["countdownSecondsRemaining"] = PauseSyncController.SecondsRemaining,
                 ["resumeCountdownEnabled"] = Sync.CoopSessionManager.ResumeCountdownEnabled,
                 ["pauseAfterResyncEnabled"] = Sync.CoopSessionManager.PauseAfterResyncEnabled,
+                ["backupResyncSnapshotEnabled"] = Sync.CoopSessionManager.BackupResyncSnapshotEnabled,
+                ["lastResyncSnapshotBackupPath"] = Sync.CoopSessionManager.LastResyncSnapshotBackupPath,
                 ["allyAlertsMuted"] = LocalPreferencesStore.MuteAllyAlerts,
                 ["suppressedAllyAttackAlerts"] = LocalPreferencesStore.SuppressedAttackAlerts,
                 ["suppressedAllyInfectedAlerts"] = LocalPreferencesStore.SuppressedInfectedAlerts,

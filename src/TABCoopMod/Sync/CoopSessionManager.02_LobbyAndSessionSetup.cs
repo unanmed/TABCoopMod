@@ -489,6 +489,13 @@ namespace TABCoopMod.Sync
             return PauseAfterResyncEnabled;
         }
 
+        public static bool SetBackupResyncSnapshotEnabled(bool enabled)
+        {
+            BackupResyncSnapshotEnabled = enabled;
+            ModLogger.Info($"[CoopSessionManager] BackupResyncSnapshotEnabled set to {enabled}.");
+            return BackupResyncSnapshotEnabled;
+        }
+
         public static bool ToggleResumeCountdown()
         {
             return SetResumeCountdownEnabled(!ResumeCountdownEnabled);
@@ -1194,6 +1201,8 @@ namespace TABCoopMod.Sync
             SpawnMode = MultiFactionSpawnMode.Separated;
             ResumeCountdownEnabled = true;
             PauseAfterResyncEnabled = TestHarnessConfig.PauseAfterResync;
+            BackupResyncSnapshotEnabled = TestHarnessConfig.BackupResyncSnapshot;
+            LastResyncSnapshotBackupPath = string.Empty;
             FactionOwnershipTracker.Reset();
             HostActionHint = string.Empty;
 
@@ -1228,6 +1237,8 @@ namespace TABCoopMod.Sync
             SpawnMode = MultiFactionSpawnMode.Separated;
             ResumeCountdownEnabled = true;
             PauseAfterResyncEnabled = TestHarnessConfig.PauseAfterResync;
+            BackupResyncSnapshotEnabled = TestHarnessConfig.BackupResyncSnapshot;
+            LastResyncSnapshotBackupPath = string.Empty;
             FactionOwnershipTracker.Reset();
             HostActionHint = string.Empty;
             CommandInterceptor.OnLocalCommandCaptured = OnLocalCommandCaptured;
@@ -1252,6 +1263,8 @@ namespace TABCoopMod.Sync
             SpawnMode = MultiFactionSpawnMode.Separated;
             ResumeCountdownEnabled = true;
             PauseAfterResyncEnabled = TestHarnessConfig.PauseAfterResync;
+            BackupResyncSnapshotEnabled = TestHarnessConfig.BackupResyncSnapshot;
+            LastResyncSnapshotBackupPath = string.Empty;
             FactionOwnershipTracker.Reset();
             HostActionHint = string.Empty;
             HasVersionMismatch = false;

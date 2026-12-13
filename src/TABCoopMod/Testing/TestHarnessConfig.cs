@@ -29,6 +29,7 @@ namespace TABCoopMod.Testing
         public static bool RecordByDefault { get; private set; } // TABCOOP_RECORD=1 or RECORD.flag
         public static bool StartPaused { get; private set; } // TABCOOP_START_PAUSED=1
         public static bool PauseAfterResync { get; private set; } = true; // default ON; TABCOOP_PAUSE_AFTER_RESYNC=0 disables
+        public static bool BackupResyncSnapshot { get; private set; } = true; // default ON; TABCOOP_BACKUP_RESYNC_SNAPSHOT=0 disables
         public static bool WaitForClient { get; private set; } // TABCOOP_WAIT_CLIENT=1
         public static int AutoLoadDelayMs { get; private set; } // TABCOOP_AUTOLOAD_DELAY_MS
         public static string ChaosSpec { get; private set; }
@@ -240,6 +241,7 @@ namespace TABCoopMod.Testing
             catch { RecordByDefault = Env("TABCOOP_RECORD") == "1"; }
             StartPaused = Env("TABCOOP_START_PAUSED") == "1";
             PauseAfterResync = EnvBool("TABCOOP_PAUSE_AFTER_RESYNC", true);
+            BackupResyncSnapshot = EnvBool("TABCOOP_BACKUP_RESYNC_SNAPSHOT", true);
             WaitForClient = Env("TABCOOP_WAIT_CLIENT") == "1";
             AutoLoadDelayMs = Math.Max(0, ParseInt(Env("TABCOOP_AUTOLOAD_DELAY_MS"), 0));
             ChaosSpec = Env("TABCOOP_CHAOS");
