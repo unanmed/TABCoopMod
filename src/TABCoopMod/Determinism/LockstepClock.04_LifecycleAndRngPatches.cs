@@ -1406,6 +1406,108 @@ namespace TABCoopMod.Determinism
     }
 
     /// <summary>
+    /// Prevents ZX.Commands.Build's 200ms real-time DXClip drop-in animation (OnAdvance/OnFinished)
+    /// from repeatedly invoking Gate.#=zjW0eE04hU68t() -> DXPhysicWorld.Invoke(#=z0g2AslxLdgl7dquPS648JS0=)
+    /// on every render frame. Each redundant call disposes and recreates all 3 static Chipmunk2D gate
+    /// shapes, incrementing cpSpace->shapeIDCounter by +3 per render frame (FPS-dependent!). That
+    /// permanently desyncs cpShape->hashid for all subsequently spawned units/zombies across Host and
+    /// Client, altering CP_HASH_PAIR arbiter ordering during dense swarm collisions.
+    /// </summary>
+    [HarmonyPatch]
+    public static class GatePhysicsRebuildIsolationPatch
+    {
+        private sealed class GatePhysStamp
+        {
+            public Rectangle CellArea;
+            public bool IsRotated;
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, GatePhysStamp> _stamps =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<object, GatePhysStamp>();
+        private static FieldInfo _fPillar1;
+        private static FieldInfo _fPillar2;
+        private static PropertyInfo _pIsRotated;
+        private static long _skippedCount;
+
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            var asm = Core.GameBridge.GameAssembly;
+            Type tGate = asm?.GetType("ZX.Entities.Gate");
+            if (tGate == null) yield break;
+
+            const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            _fPillar1 = tGate.GetField(Core.ObfuscatedSymbols.Field_Gate_PillarBody1, F);
+            _fPillar2 = tGate.GetField(Core.ObfuscatedSymbols.Field_Gate_PillarBody2, F);
+            if (_fPillar1 == null || _fPillar2 == null)
+            {
+                var bodyFields = new List<FieldInfo>(3);
+                foreach (var fi in tGate.GetFields(F | BindingFlags.DeclaredOnly))
+                {
+                    if (fi.FieldType == typeof(DXPhysicBody))
+                        bodyFields.Add(fi);
+                }
+                if (bodyFields.Count >= 2)
+                {
+                    _fPillar1 = _fPillar1 ?? bodyFields[0];
+                    _fPillar2 = _fPillar2 ?? bodyFields[1];
+                }
+            }
+            _pIsRotated = tGate.GetProperty("IsRotated", F);
+
+            int matched = 0;
+            var mVis = AccessTools.Method(tGate, Core.ObfuscatedSymbols.Method_Gate_RebuildPhysicsFromVisual, Type.EmptyTypes);
+            if (mVis != null)
+            {
+                matched++;
+                yield return mVis;
+            }
+            var mAdd = AccessTools.Method(tGate, Core.ObfuscatedSymbols.Method_Gate_RebuildPhysicsOnSceneAdded, Type.EmptyTypes);
+            if (mAdd != null && !ReferenceEquals(mAdd, mVis))
+            {
+                matched++;
+                yield return mAdd;
+            }
+
+            ModLogger.Info($"[LockstepClock] GatePhysicsRebuildIsolationPatch armed (methods={matched}, pillarsBound={_fPillar1 != null && _fPillar2 != null && _pIsRotated != null}).");
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXEntity __instance)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || __instance == null)
+                return true;
+            if (_fPillar1 == null || _fPillar2 == null || _pIsRotated == null)
+                return true;
+
+            try
+            {
+                var p1 = _fPillar1.GetValue(__instance) as DXPhysicBody;
+                var p2 = _fPillar2.GetValue(__instance) as DXPhysicBody;
+                bool rot = (bool)_pIsRotated.GetValue(__instance, null);
+                Rectangle area = __instance.CellArea;
+
+                if (p1 != null && p1.Handle != IntPtr.Zero && p2 != null && p2.Handle != IntPtr.Zero
+                    && _stamps.TryGetValue(__instance, out var existing)
+                    && existing.IsRotated == rot && existing.CellArea == area)
+                {
+                    long n = System.Threading.Interlocked.Increment(ref _skippedCount);
+                    if (n == 1 || (n <= 10 && (n % 5 == 0)))
+                    {
+                        ModLogger.Info($"[LockstepClock] GatePhysicsRebuildIsolationPatch skipped redundant Gate physics rebuild #{n} (id={__instance.ID}, area={area}, rot={rot}).");
+                    }
+                    return false;
+                }
+
+                var stamp = _stamps.GetOrCreateValue(__instance);
+                stamp.CellArea = area;
+                stamp.IsRotated = rot;
+            }
+            catch { }
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Ensures ZXGame.#=zFi4bPug=() (ResetWorldState, invoked immediately before ReadSaveFile &amp; InitLevel
     /// on both fresh loads and in-level reloads) releases all mod entity caches BEFORE GC.Collect(waitForFinalizers:true)
     /// and zeroes DXGame's clock + pools/PostMethods right AFTER finalizers complete so SharpSerializer

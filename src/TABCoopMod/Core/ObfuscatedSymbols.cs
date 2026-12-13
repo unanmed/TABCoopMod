@@ -645,6 +645,12 @@ namespace TABCoopMod.Core
         public static string Field_ZXCommandTarget_EntityRef       = "#=zoTI4VMw72das";
         public static string Type_CBehaviour                       = "ZX.Components.CBehaviour";
 
+        // Gate redundant physics rebuild callbacks (ZX.Commands.Build DXClip OnAdvance/OnFinished)
+        public static string Method_Gate_RebuildPhysicsFromVisual  = "#=z0g2AslxLdgl7dquPS648JS0=";
+        public static string Method_Gate_RebuildPhysicsOnSceneAdded = "#=zwIbbDTpF$pio9Vot_kG315Y=";
+        public static string Field_Gate_PillarBody1                = "#=zkOhteCpnTJS2$2Loug==";
+        public static string Field_Gate_PillarBody2                = "#=zpXmy5YFX8RCXQAZ54w==";
+
         // ====================================================================
         // 31. Campaign Hub (Out-of-Match Co-op Sync) Symbols
         // ====================================================================
