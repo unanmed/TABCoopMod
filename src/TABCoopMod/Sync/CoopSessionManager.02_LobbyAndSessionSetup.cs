@@ -482,6 +482,13 @@ namespace TABCoopMod.Sync
             SpawnMode = mode;
         }
 
+        public static bool SetPauseAfterResyncEnabled(bool enabled)
+        {
+            PauseAfterResyncEnabled = enabled;
+            ModLogger.Info($"[CoopSessionManager] PauseAfterResyncEnabled set to {enabled}.");
+            return PauseAfterResyncEnabled;
+        }
+
         public static bool ToggleResumeCountdown()
         {
             return SetResumeCountdownEnabled(!ResumeCountdownEnabled);
@@ -1186,6 +1193,7 @@ namespace TABCoopMod.Sync
             DefeatRule = MultiFactionDefeatRule.AllBasesLost;
             SpawnMode = MultiFactionSpawnMode.Separated;
             ResumeCountdownEnabled = true;
+            PauseAfterResyncEnabled = TestHarnessConfig.PauseAfterResync;
             FactionOwnershipTracker.Reset();
             HostActionHint = string.Empty;
 
@@ -1219,6 +1227,7 @@ namespace TABCoopMod.Sync
             DefeatRule = MultiFactionDefeatRule.AllBasesLost;
             SpawnMode = MultiFactionSpawnMode.Separated;
             ResumeCountdownEnabled = true;
+            PauseAfterResyncEnabled = TestHarnessConfig.PauseAfterResync;
             FactionOwnershipTracker.Reset();
             HostActionHint = string.Empty;
             CommandInterceptor.OnLocalCommandCaptured = OnLocalCommandCaptured;
@@ -1242,6 +1251,7 @@ namespace TABCoopMod.Sync
             DefeatRule = MultiFactionDefeatRule.AllBasesLost;
             SpawnMode = MultiFactionSpawnMode.Separated;
             ResumeCountdownEnabled = true;
+            PauseAfterResyncEnabled = TestHarnessConfig.PauseAfterResync;
             FactionOwnershipTracker.Reset();
             HostActionHint = string.Empty;
             HasVersionMismatch = false;

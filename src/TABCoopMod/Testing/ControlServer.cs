@@ -542,6 +542,7 @@ namespace TABCoopMod.Testing
                 ["countdownActive"] = PauseSyncController.CountdownActive,
                 ["countdownSecondsRemaining"] = PauseSyncController.SecondsRemaining,
                 ["resumeCountdownEnabled"] = Sync.CoopSessionManager.ResumeCountdownEnabled,
+                ["pauseAfterResyncEnabled"] = Sync.CoopSessionManager.PauseAfterResyncEnabled,
                 ["allyAlertsMuted"] = LocalPreferencesStore.MuteAllyAlerts,
                 ["suppressedAllyAttackAlerts"] = LocalPreferencesStore.SuppressedAttackAlerts,
                 ["suppressedAllyInfectedAlerts"] = LocalPreferencesStore.SuppressedInfectedAlerts,
@@ -890,6 +891,7 @@ namespace TABCoopMod.Testing
                 ["countdownActive"] = PauseSyncController.CountdownActive,
                 ["secondsRemaining"] = PauseSyncController.SecondsRemaining,
                 ["resumeCountdownEnabled"] = Sync.CoopSessionManager.ResumeCountdownEnabled,
+                ["pauseAfterResyncEnabled"] = Sync.CoopSessionManager.PauseAfterResyncEnabled,
                 ["paused"] = DXGame.Current?.Paused ?? false
             };
         }
@@ -903,6 +905,7 @@ namespace TABCoopMod.Testing
             return new Dictionary<string, object>
             {
                 ["resumeCountdownEnabled"] = Sync.CoopSessionManager.ResumeCountdownEnabled,
+                ["pauseAfterResyncEnabled"] = Sync.CoopSessionManager.PauseAfterResyncEnabled,
                 ["countdownActive"] = PauseSyncController.CountdownActive
             };
         }

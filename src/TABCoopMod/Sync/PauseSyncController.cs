@@ -273,6 +273,12 @@ namespace TABCoopMod.Sync
             }
         }
 
+        internal static void ResetPauseDebounce()
+        {
+            _resumeDispatchedAtUtc = DateTime.MinValue;
+            _clientResumeRequestedAtUtc = DateTime.MinValue;
+        }
+
         public static void CancelCountdown(bool broadcastToPeers = false)
         {
             bool wasActive = CountdownActive;

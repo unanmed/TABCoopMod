@@ -681,8 +681,11 @@ namespace TABCoopMod.Sync
                     unackedPeers.Add(p);
             }
 
-            bool timedOutLateJoin = _lateJoinInProgress && _lateJoinPeerId != 0 && !_clientSnapshotAckPeers.Contains(_lateJoinPeerId);
-            bool preservePauseOnResume = timedOutLateJoin && _lateJoinWasAlreadyPaused;
+            bool wasLateJoin = _lateJoinInProgress;
+            bool timedOutLateJoin = wasLateJoin && _lateJoinPeerId != 0 && !_clientSnapshotAckPeers.Contains(_lateJoinPeerId);
+            bool isResyncAfterTimeout = _hasEnteredSyncedLevelInMatch && !wasLateJoin;
+            bool preservePauseOnResume = (timedOutLateJoin && _lateJoinWasAlreadyPaused)
+                || (isResyncAfterTimeout && PauseAfterResyncEnabled);
             if (timedOutLateJoin)
             {
                 _lateJoinInProgress = false;
@@ -967,7 +970,9 @@ namespace TABCoopMod.Sync
             bool isSwarmDeploy = GameBridge.IsCampaignSwarmDeploymentMode();
             bool armedStartPaused = _armStartPausedForNewGame;
             _armStartPausedForNewGame = false;
-            bool startPaused = forcedStartPaused ?? (armedStartPaused || (lateJoinCompleted && _lateJoinWasAlreadyPaused) || isSwarmDeploy);
+            bool isResyncReload = _hasEnteredSyncedLevelInMatch && !lateJoinCompleted;
+            bool pauseForResync = isResyncReload && PauseAfterResyncEnabled;
+            bool startPaused = forcedStartPaused ?? (armedStartPaused || pauseForResync || (lateJoinCompleted && _lateJoinWasAlreadyPaused) || isSwarmDeploy);
             _lateJoinInProgress = false;
             _lateJoinPeerId = 0;
             _lateJoinForcedPause = false;
@@ -980,7 +985,12 @@ namespace TABCoopMod.Sync
                 EnsureDisconnectAlertUpdated(broadcastToClients: true);
                 byte joinedSlot = GetFactionSlotForTransportId(lateJoinPeerId);
                 ModLogger.Info($"[LateJoin] P{joinedSlot} (Transport P{lateJoinPeerId}) completed snapshot load; paused={startPaused}.");
-                GameBridge.ShowTopBanner($"P{joinedSlot} 已重连回到战局" + (startPaused ? "（保持暂停中）" : ""), Color.SpringGreen, 3000);
+                GameBridge.ShowTopBanner($"P{joinedSlot} 已重连回到战局" + (startPaused ? "（保持暂停中）" : ""), Color.SpringGreen, startPaused ? 0 : 3000);
+            }
+            else if (pauseForResync && startPaused)
+            {
+                ModLogger.Info("[CoopSessionManager] Resync completed -> holding game paused (PauseAfterResyncEnabled=true).");
+                GameBridge.ShowTopBanner("重同步完成，已自动暂停（按空格继续）", Color.Gold, 0);
             }
 
             BroadcastSessionStartPacket(startPaused);
@@ -1065,9 +1075,14 @@ namespace TABCoopMod.Sync
                 initiatorSlot: 1);
             SyncedPhysicsPosQuantScale = posQuant;
             SyncedPhysicsVelQuantScale = velQuant;
+            bool wasInMatch = _hasEnteredSyncedLevelInMatch;
             bool startPaused = (protoFlags & SessionStartProtoFlag_StartPaused) != 0;
             InputDelayTicks = Math.Max(MinInputDelayTicks, Math.Min(MaxInputDelayTicks, (int)hostDelay));
             EnterSyncedLevel(startPaused);
+            if (startPaused && wasInMatch && !GameBridge.IsCampaignSwarmDeploymentMode())
+            {
+                GameBridge.ShowTopBanner("重同步完成，已自动暂停（按空格继续）", Color.Gold, 0);
+            }
             ModLogger.InfoImmediate($"[CoopSessionManager] Received SessionStart from Host (tick={startTick}, localTick={localTick}, seed={seed}, idCounter={idCounter}, inputDelay={InputDelayTicks}, compact={_useCompactWireProtocol}, physQuant={SyncedPhysicsPosQuantScale}/{SyncedPhysicsVelQuantScale}, swarmOpt=(M5A={SyncedOptWaveMetering}@{SyncedWaveActiveCap},M5B={SyncedOptRoamerStagger},M6={SyncedOptFarKinematic}>={SyncedFarKinematicMinActive}), mode={EffectiveResyncMode}, startPaused={startPaused}, cfg=0x{hostConfigDigest:X16}). {(startPaused ? "Holding paused in lockstep!" : "Unpausing in lockstep!")}");
         }
 
@@ -1233,6 +1248,8 @@ namespace TABCoopMod.Sync
             _pendingTurnCommands.Clear();
             _hostSymmetricQueue.Clear();
             PauseSyncController.CancelCountdown();
+            if (startPaused)
+                PauseSyncController.ResetPauseDebounce();
             CommandInterceptor.ClearPendingLocalBuilds();
             CampaignHubSyncManager.HostSwarmStartWaveDispatchPending = false;
             GameBridge.ClearCustomCommandCategory();
@@ -2198,6 +2215,7 @@ namespace TABCoopMod.Sync
             CommandInterceptor.InQueueAutoAdvance = false;
             CommandExecutor.IsReplayingCommand = false;
             PauseSyncController.CancelCountdown();
+            PauseSyncController.ResetPauseDebounce();
             LockstepClock.SetSessionPause(false);
             UI.SwarmInfoPanel.Reset();
             UI.InGameChatOverlay.Reset();
