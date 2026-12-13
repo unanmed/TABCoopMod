@@ -1443,6 +1443,7 @@ namespace TABCoopMod.Determinism
 
         private static byte ClassifyStandardPhys1TypeSlow(Type t, RuntimeTypeHandle h)
         {
+            if (!_metaInit) EnsureMeta();
             lock (_typeCacheLock)
             {
                 if (_stdPhys1TypeCache.TryGetValue(h, out byte v))
@@ -1696,6 +1697,7 @@ namespace TABCoopMod.Determinism
 
         private static byte ClassifyStandardZombieUpdateTypeSlow(Type t, RuntimeTypeHandle h)
         {
+            if (!_metaInit) EnsureMeta();
             lock (_typeCacheLock)
             {
                 if (_stdZombieUpdateTypeCache.TryGetValue(h, out byte v))
