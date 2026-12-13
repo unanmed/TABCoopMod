@@ -1868,7 +1868,9 @@ namespace TABCoopMod.Core
             return ((int)a.Shape).CompareTo((int)b.Shape);
         }
 
-        public static void SortEntitiesById(bool rebuildDynamicBodies = false)
+        internal static long LastDynamicShapeIdBase = 65536L;
+
+        public static void SortEntitiesById(bool rebuildDynamicBodies = false, bool reuseLastDynamicShapeIdBase = false)
         {
             try
             {
@@ -2014,7 +2016,10 @@ namespace TABCoopMod.Core
                         }
 
                         long curIdCnt = System.Runtime.InteropServices.Marshal.ReadInt64(DXPhysicWorld.Handle, 0x58);
-                        long alignedIdCnt = Math.Max(65536L, (curIdCnt + 65535L) & ~65535L);
+                        long alignedIdCnt = reuseLastDynamicShapeIdBase
+                            ? Math.Max(65536L, LastDynamicShapeIdBase)
+                            : Math.Max(65536L, (curIdCnt + 65535L) & ~65535L);
+                        LastDynamicShapeIdBase = alignedIdCnt;
                         System.Runtime.InteropServices.Marshal.WriteInt64(DXPhysicWorld.Handle, 0x58, alignedIdCnt);
 
                         for (int i = 0; i < list.Count; i++)

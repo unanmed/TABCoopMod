@@ -1377,9 +1377,12 @@ namespace TABCoopMod.Determinism
             NormalizeGarrisonedUnits();
             GameBridge.NormalizeBehaviourAndWatcherTargets(DXGame.Current);
             GameBridge.NormalizeAllStructuresRepairState(DXGame.Current);
+            // Quantize dynamic entity positions BEFORE SortEntitiesById(rebuildDynamicBodies: true)
+            // so CreateBody() builds cpShape->bb and cpSpace->dynamicShapes (cpBBTree) from the
+            // exact quantized positions — matching subsequent reload of coop_start bit-exact.
+            NormalizeMovablesAndPhysicsState();
             GameBridge.SortEntitiesById(rebuildDynamicBodies: true);
             ResetColonistSystem();
-            NormalizeMovablesAndPhysicsState();
             GameBridge.SeedLevelRandom(seed);
             ResetBehaviourRandom(seed);
             _lastReanchoredSimTick = -1;
@@ -1733,6 +1736,7 @@ namespace TABCoopMod.Determinism
 
                 bool multiFactionCtx = Sync.CoopSessionManager.IsMultiFactionActive && Sync.FactionContextManager.IsInitialized;
 
+                int quantizedPosCount = 0;
                 foreach (var e in game.Entities)
                 {
                     if (e == null || e.Disposed) continue;
@@ -1812,7 +1816,10 @@ namespace TABCoopMod.Determinism
                         }
                         normPos = new PointF(qx, qy);
                         if (e.Position != normPos)
+                        {
                             e.Position = normPos;
+                            quantizedPosCount++;
+                        }
                     }
 
                     e.LastPosition = normPos;
@@ -1828,6 +1835,8 @@ namespace TABCoopMod.Determinism
                         body.LastPositionComputed = normPos;
                     }
                 }
+                if (quantizedPosCount > 0)
+                    ModLogger.Info($"[LockstepClock] NormalizeMovablesAndPhysicsState: quantized {quantizedPosCount} dynamic entity pos(es) before cpBBTree rebuild.");
             }
             catch (Exception ex)
             {
@@ -1846,6 +1855,7 @@ namespace TABCoopMod.Determinism
                 double invSc = 1.0 / sc;
                 int nCells = DXWorldGrid.NCells;
                 float maxC = nCells > 1 ? nCells - (float)invSc : float.MaxValue;
+                int movedCount = 0;
                 foreach (var e in game.Entities)
                 {
                     if (e == null || e.Disposed || e.PhysicalType != DXBodyType.Dynamic || (e.ID & 0x8000000000000000UL) != 0UL)
@@ -1862,15 +1872,64 @@ namespace TABCoopMod.Determinism
                         else if (p.Y < nCells && qy >= nCells) qy = maxC;
                     }
                     var qp = new PointF(qx, qy);
-                    if (e.Position != qp) e.Position = qp;
+                    bool posChanged = e.Position != qp;
+                    if (posChanged)
+                    {
+                        e.Position = qp;
+                        movedCount++;
+                    }
                     e.LastPosition = qp;
                     var body = e.Body;
                     if (body != null && body.Handle != IntPtr.Zero)
                     {
+                        if (!posChanged && body.PhysicPosition != qp)
+                            movedCount++;
                         body.PhysicPosition = qp;
                         body.PositionComputed = qp;
                         body.LastPositionComputed = qp;
                     }
+                }
+
+                // Changing body.PhysicPosition does NOT reindex Chipmunk2D's cpSpace->dynamicShapes (cpBBTree)
+                // or cpShape->bb. Leaving pre-quantization AABBs in cpBBTree causes a fresh session (HubFresh)
+                // to traverse overlapping dynamic shapes in a different pair order on the first physics step
+                // than reloading the quantized save (coop_start). Rebuild dynamic bodies with the quantized
+                // positions at the same shapeID base so cpShape->bb and cpBBTree topology match bit-exact.
+                if (movedCount > 0 && DXPhysicWorld.Handle != IntPtr.Zero)
+                {
+                    var savedStates = new List<(DXEntity Entity, PointF Pos, PointF PVel, PointF Vel, PointF PForce, float PMass, uint ColMask, float IdleTime)>(256);
+                    foreach (var e in game.Entities)
+                    {
+                        if (e == null || e.Disposed || e.PhysicalType != DXBodyType.Dynamic) continue;
+                        var b = e.Body;
+                        if (b == null || b.Handle == IntPtr.Zero) continue;
+                        bool hasShape = b.Shape != DXPhysicalShape.None && Marshal.ReadIntPtr(b.Handle, 0x88) != IntPtr.Zero;
+                        uint colMask = hasShape ? b.CollisionMask : uint.MaxValue;
+                        float idle = NativePhysicsDirectAccessor.ReadIdleTimeIfAwake(b.Handle);
+                        savedStates.Add((e, e.Position, b.PhysicVelocity, b.Velocity, b.PhysicForce, b.PhysicMass, colMask, idle));
+                    }
+
+                    GameBridge.SortEntitiesById(rebuildDynamicBodies: true, reuseLastDynamicShapeIdBase: true);
+
+                    for (int i = 0; i < savedStates.Count; i++)
+                    {
+                        var st = savedStates[i];
+                        var b = st.Entity.Body;
+                        if (b == null || b.Handle == IntPtr.Zero) continue;
+                        b.PhysicPosition = st.Pos;
+                        b.PositionComputed = st.Pos;
+                        b.LastPositionComputed = st.Pos;
+                        b.PhysicVelocity = st.PVel;
+                        b.Velocity = st.Vel;
+                        b.PhysicForce = st.PForce;
+                        if (st.PMass > 0f && IsFinite(st.PMass)) b.PhysicMass = st.PMass;
+                        if (st.ColMask != uint.MaxValue && b.Shape != DXPhysicalShape.None && Marshal.ReadIntPtr(b.Handle, 0x88) != IntPtr.Zero)
+                            b.CollisionMask = st.ColMask;
+                        if (st.IdleTime > 0f)
+                            NativePhysicsDirectAccessor.WriteIdleTimeIfAwake(b.Handle, st.IdleTime);
+                    }
+                    long endIdCnt = Marshal.ReadInt64(DXPhysicWorld.Handle, 0x58);
+                    ModLogger.Info($"[LockstepClock] QuantizeAllDynamicBodiesBaseline: quantized {movedCount} dynamic body(s) and rebuilt cpBBTree (shapeBase={GameBridge.LastDynamicShapeIdBase}, end={endIdCnt}).");
                 }
             }
             catch (Exception ex)
