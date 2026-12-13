@@ -427,6 +427,14 @@ namespace TABCoopMod.Determinism
                     TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
                 TABCoopMod.Sync.FactionContextManager.PushContext(1);
             }
+            else if (simTick > 0 && LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel
+                && GameBridge.GetLevelStateNeedsRecalculateRaw())
+            {
+                // Vanilla only updates Food/Workers/Energy/Houses in OnStartFrame() (render cadence);
+                // refresh deterministically before hashing fullSupplyAndReservationChecksum so catchup
+                // bursts or headless BackgroundPump ticks never produce stale-supply HardHash mismatches.
+                GameBridge.CallLevelStateRecalculate();
+            }
 
             long reservationChecksum;
             long fullSupplyAndReservationChecksum;

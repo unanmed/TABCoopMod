@@ -153,12 +153,23 @@ namespace TABCoopMod.Patches
                 // block its CResourceGenerator so 8-hour base gold/tax settlement never runs while infected.
                 return false;
             }
-            if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized)
-                return true;
             if (ent == null || !GameBridge.IsEntityEnabled(ent))
                 return true;
             if (!ShouldPushContextForGenerator(__instance))
                 return true;
+
+            if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized)
+            {
+                // Vanilla only calls ZXLevelState.UpdateResourcesStats() in OnStartFrame() (render-frame
+                // cadence). Refresh resource/gold production deterministically right before CommandCenter's
+                // 8-hour payout so multi-tick catchup bursts and BackgroundPump ticks never settle stale Gold.
+                if (LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel
+                    && GameBridge.IsCommandCenter(ent) && GameBridge.GetLevelStateNeedsRecalculateRaw())
+                {
+                    GameBridge.CallLevelStateRecalculate();
+                }
+                return true;
+            }
 
             byte owner = FactionOwnershipTracker.ResolveOrAssignOwner(ent);
             if (owner != 0)
@@ -2751,10 +2762,16 @@ namespace TABCoopMod.Patches
                     return false;
                 }
 
-                // Single-faction / Archon deterministic tie-break by (EnergyNeeded desc, ID asc)
-                if (!GameBridge.TryGetLevelStateEnergyFree(out int archonFreeEnergy))
+                // Single-faction / Archon deterministic tie-break by (EnergyNeeded desc, ID asc).
+                // Always refresh ZXLevelState first because vanilla only updates EnergyFree in OnStartFrame()
+                // (render-frame cadence), which can be stale across multi-tick catchup bursts.
+                if (LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel
+                    && GameBridge.GetLevelStateNeedsRecalculateRaw())
                 {
                     GameBridge.CallLevelStateRecalculate();
+                }
+                if (!GameBridge.TryGetLevelStateEnergyFree(out int archonFreeEnergy))
+                {
                     if (!GameBridge.ReadRawLevelEconomyState(out var archonEco))
                         return false;
                     archonFreeEnergy = archonEco.EnergySupply - archonEco.EnergyNeeded;

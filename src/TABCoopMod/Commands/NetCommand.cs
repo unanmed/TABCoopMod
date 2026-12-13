@@ -524,6 +524,9 @@ namespace TABCoopMod.Commands
                 switch (netCmd.Type)
                 {
                     case NetCommandType.ExecuteCommand:
+                        if (!swappedContext && LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel
+                            && GameBridge.GetLevelStateNeedsRecalculateRaw())
+                            GameBridge.CallLevelStateRecalculate();
                         ExecuteSingleOrBatchCommand(netCmd);
                         if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
                         break;
@@ -533,6 +536,9 @@ namespace TABCoopMod.Commands
                         break;
 
                     case NetCommandType.PlaceBuilding:
+                        if (!swappedContext && LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel
+                            && GameBridge.GetLevelStateNeedsRecalculateRaw())
+                            GameBridge.CallLevelStateRecalculate();
                         ExecutePlaceBuilding(netCmd);
                         if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
                         break;

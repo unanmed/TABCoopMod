@@ -1468,6 +1468,8 @@ namespace TABCoopMod.Core
             object ls = CurrentLevelState;
             if (ls != null)
             {
+                if (Determinism.LockstepClock.IsDeterministicModeActive && !Determinism.LockstepClock.LoadingLevel)
+                    InvalidateAllBuildingsEnhancerCache();
                 _mLsRecalculate?.Invoke(ls, null);
                 if (!Sync.CoopSessionManager.IsMultiFactionActive)
                     Sync.CoopTechManager.ApplyArchonHalfOilAdjustmentAfterVanillaRecalc();
