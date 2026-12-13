@@ -63,6 +63,7 @@ namespace TABCoopMod.Sync
             UI.ResumeCountdownToggleButton.Tick();
             UI.AllyAlertToggleButton.Tick();
             UI.DisconnectNoticeOverlay.Tick();
+            UI.RecordingPromptOverlay.Tick();
             if (UI.AllyOverlayRenderer.RingMode != UI.UnitRingUpdateMode.Option1)
                 UI.AllyOverlayRenderer.UpdateUnitFactionRings();
             UI.PerfOverlayRenderer.Tick();
@@ -669,7 +670,7 @@ namespace TABCoopMod.Sync
             foreach (var c in mayorCmds) c.TargetSimTick = cur;
             if (mayorCmds.Count > 1)
                 mayorCmds.Sort(CompareSymmetricTurnCommand);
-            if (TABCoopMod.Testing.CommandReplayService.IsRecording)
+            if (TABCoopMod.Testing.CommandReplayService.IsRecordingOrStaging)
             {
                 for (int i = 0; i < mayorCmds.Count; i++)
                     TABCoopMod.Testing.CommandReplayService.Record(mayorCmds[i]);
@@ -855,7 +856,7 @@ namespace TABCoopMod.Sync
                 foreach (var c in turnCmds) c.TargetSimTick = targetTick;
                 if (turnCmds.Count > 1)
                     turnCmds.Sort(CompareSymmetricTurnCommand);
-                if (TABCoopMod.Testing.CommandReplayService.IsRecording)
+                if (TABCoopMod.Testing.CommandReplayService.IsRecordingOrStaging)
                 {
                     for (int i = 0; i < turnCmds.Count; i++)
                         TABCoopMod.Testing.CommandReplayService.Record(turnCmds[i]);

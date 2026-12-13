@@ -7,6 +7,13 @@ using TABCoopMod.Sync;
 
 namespace TABCoopMod.Core
 {
+    public enum ReplayRecordMode
+    {
+        Ask = 0,
+        Always = 1,
+        Off = 2
+    }
+
     /// <summary>
     /// Persistent local-only player preferences stored in My Games\They Are Billions\TABCoopMod_Prefs.txt.
     /// These settings affect strictly local UI/audio presentation and never alter lockstep simulation state.
@@ -16,6 +23,7 @@ namespace TABCoopMod.Core
         private static readonly object _ioLock = new object();
         private static volatile bool _loaded;
         private static volatile bool _muteAllyAlerts = true; // Default: mute teammate under-attack/production alerts
+        private static volatile int _replayRecordMode = (int)ReplayRecordMode.Ask; // Default: ask on each new map / load save
         private static volatile DXKeys _towerGarrisonKey = DXKeys.F;
         private static volatile DXKeys _towerUngarrisonKey = DXKeys.V;
         private static float _towerGarrisonRadius = 40f;
@@ -53,6 +61,49 @@ namespace TABCoopMod.Core
             {
                 if (!_loaded) EnsureLoaded();
                 return _muteAllyAlerts;
+            }
+        }
+
+        public static ReplayRecordMode ReplayRecordMode
+        {
+            get
+            {
+                if (!_loaded) EnsureLoaded();
+                return (ReplayRecordMode)_replayRecordMode;
+            }
+        }
+
+        public static void SetReplayRecordMode(ReplayRecordMode mode)
+        {
+            EnsureLoaded();
+            int next = (int)mode;
+            if (_replayRecordMode == next) return;
+            _replayRecordMode = next;
+            Save();
+            ModLogger.Info($"[LocalPreferencesStore] ReplayRecordMode set to {mode}.");
+        }
+
+        public static ReplayRecordMode CycleReplayRecordMode()
+        {
+            EnsureLoaded();
+            ReplayRecordMode next;
+            switch ((ReplayRecordMode)_replayRecordMode)
+            {
+                case ReplayRecordMode.Ask: next = ReplayRecordMode.Always; break;
+                case ReplayRecordMode.Always: next = ReplayRecordMode.Off; break;
+                default: next = ReplayRecordMode.Ask; break;
+            }
+            SetReplayRecordMode(next);
+            return next;
+        }
+
+        public static string GetReplayRecordModeLabel(ReplayRecordMode mode)
+        {
+            switch (mode)
+            {
+                case ReplayRecordMode.Always: return "始终录制";
+                case ReplayRecordMode.Off: return "已关闭";
+                default: return "每次询问";
             }
         }
 
@@ -142,6 +193,15 @@ namespace TABCoopMod.Core
                         {
                             if (Enum.TryParse<DXKeys>(value, true, out var k) && k != DXKeys.None)
                                 _chatKeyCustom = k;
+                        }
+                        else if (key.Equals("replay_record_mode", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (value.Equals("always", StringComparison.OrdinalIgnoreCase) || value == "1")
+                                _replayRecordMode = (int)ReplayRecordMode.Always;
+                            else if (value.Equals("off", StringComparison.OrdinalIgnoreCase) || value == "0" || value.Equals("never", StringComparison.OrdinalIgnoreCase))
+                                _replayRecordMode = (int)ReplayRecordMode.Off;
+                            else if (value.Equals("ask", StringComparison.OrdinalIgnoreCase))
+                                _replayRecordMode = (int)ReplayRecordMode.Ask;
                         }
                     }
                 }
@@ -293,6 +353,11 @@ namespace TABCoopMod.Core
                     sb.AppendLine("chat_key_standard=" + _chatKeyStandard);
                     sb.AppendLine("chat_key_wasd=" + _chatKeyWasd);
                     sb.AppendLine("chat_key_custom=" + _chatKeyCustom);
+                    sb.AppendLine("# Match replay recording mode (ask / always / off)");
+                    string recModeStr = (ReplayRecordMode)_replayRecordMode == ReplayRecordMode.Always
+                        ? "always"
+                        : ((ReplayRecordMode)_replayRecordMode == ReplayRecordMode.Off ? "off" : "ask");
+                    sb.AppendLine("replay_record_mode=" + recModeStr);
                     File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
                 }
                 catch (Exception ex)

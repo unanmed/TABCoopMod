@@ -133,6 +133,7 @@ namespace TABCoopMod.UI
 
         // Room View widgets
         private static DXTextObject _rosterHeaderText;
+        private static CompactLobbyButton _btnReplayRecordMode;
         private static readonly PlayerSlotRow[] _slots = new PlayerSlotRow[CoopLimits.MaxPlayers];
         private static DXTextObject _roomStatusBanner;
         private static CompactLobbyButton _btnInviteSteam;
@@ -801,9 +802,23 @@ namespace TABCoopMod.UI
 
         private static void BuildRoomView(float leftW, float rightX, float rightW, float bodyH, float u)
         {
-            _rosterHeaderText = CreateTextBox(0f, 0f, leftW, 26f * u, 12.5f * u, FontStyle.Bold, Color.Gold,
+            float recBtnW = 148f * u;
+            _rosterHeaderText = CreateTextBox(0f, 0f, Math.Max(120f * u, leftW - recBtnW - 6f * u), 26f * u, 12.5f * u, FontStyle.Bold, Color.Gold,
                 ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
             _roomView.AddObject(_rosterHeaderText);
+
+            _btnReplayRecordMode = CreateCompactButton(
+                "录像: 每次询问",
+                leftW - recBtnW, 0f, recBtnW, 25f * u, 9.2f * u,
+                Color.FromArgb(225, 24, 48, 52),
+                BorderGoldColor,
+                Color.Khaki,
+                () =>
+                {
+                    LocalPreferencesStore.CycleReplayRecordMode();
+                    RefreshUI();
+                });
+            _roomView.AddObject(_btnReplayRecordMode);
 
             float slotY = 30f * u;
             bool compactSlots = CoopLimits.MaxPlayers > 3;
@@ -1530,6 +1545,30 @@ namespace TABCoopMod.UI
             else
             {
                 SetDynamicText(_rosterHeaderText, $"房间成员 ({peers.Count} / {CoopLimits.MaxPlayers}) — 执政官共控模式");
+            }
+
+            if (_btnReplayRecordMode != null)
+            {
+                var recMode = LocalPreferencesStore.ReplayRecordMode;
+                string recText = "录像: " + LocalPreferencesStore.GetReplayRecordModeLabel(recMode);
+                if (recMode == ReplayRecordMode.Always)
+                {
+                    SetCompactButtonStyle(_btnReplayRecordMode, recText,
+                        Color.FromArgb(230, 22, 68, 48), Color.FromArgb(245, 32, 92, 66),
+                        Color.SpringGreen, Color.Lime, Color.MintCream);
+                }
+                else if (recMode == ReplayRecordMode.Off)
+                {
+                    SetCompactButtonStyle(_btnReplayRecordMode, recText,
+                        Color.FromArgb(220, 38, 36, 42), Color.FromArgb(235, 56, 52, 60),
+                        BorderDimColor, Color.Silver, Color.LightGray);
+                }
+                else
+                {
+                    SetCompactButtonStyle(_btnReplayRecordMode, recText,
+                        Color.FromArgb(230, 26, 48, 56), Color.FromArgb(245, 38, 68, 78),
+                        BorderGoldColor, Color.Gold, Color.Khaki);
+                }
             }
 
             byte localSlot = CoopSessionManager.GetFactionSlotForTransportId(localId);

@@ -57,9 +57,14 @@ namespace TABCoopMod.Testing
         private static readonly object _stateLock = new object();
 
         private static bool _recording;
+        private static bool _staging;
         private static StreamWriter _recWriter;
         private static string _recordPath;
         private static int _recordCount;
+        private static List<string> _stagedLines;
+        private static int _stagedStartTick;
+        private static int _stagedSeed;
+        private static string _stagedUtcStart;
 
         private static bool _replaying;
         [ThreadStatic] private static bool _injecting;
@@ -73,7 +78,9 @@ namespace TABCoopMod.Testing
         private static int _startTick;
         private static int _lastReplayTick;
 
-        public static bool IsRecording { get { lock (_stateLock) return _recording; } }
+        public static bool IsRecording { get { lock (_recLock) return _recording; } }
+        public static bool IsRecordingOrStaging { get { lock (_recLock) return _recording || _staging; } }
+        public static int RecordedCommandCount { get { lock (_recLock) return _recordCount; } }
         public static bool IsReplaying { get { lock (_stateLock) return _replaying; } }
 
         /// <summary>Set on the CLIENT peer during a replay-driven session (it does not run the replay
@@ -91,7 +98,7 @@ namespace TABCoopMod.Testing
         {
             lock (_recLock)
             {
-                if (_recording) StopRecordingLocked();
+                if (_recording || _staging) StopRecordingLocked();
                 string full = ResolvePath(path);
                 if (string.IsNullOrEmpty(full)) throw new ArgumentException("record path is required");
 
@@ -103,6 +110,8 @@ namespace TABCoopMod.Testing
                     AutoFlush = true
                 };
                 _recording = true;
+                _staging = false;
+                _stagedLines = null;
                 _recordPath = full;
                 _recordCount = 0;
                 try
@@ -119,15 +128,104 @@ namespace TABCoopMod.Testing
             }
         }
 
+        /// <summary>
+        /// Begins buffering commands and comments in memory from Tick 0 while the user decides
+        /// whether to record this match. Zero ticks/commands are lost while the prompt is open.
+        /// </summary>
+        internal static void BeginStagedRecording(int startTick, int seed)
+        {
+            lock (_recLock)
+            {
+                if (_recording || _staging) StopRecordingLocked();
+                _staging = true;
+                _recording = false;
+                _recordPath = null;
+                _recordCount = 0;
+                _stagedStartTick = startTick;
+                _stagedSeed = seed;
+                _stagedUtcStart = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+                _stagedLines = new List<string>(256);
+            }
+        }
+
+        /// <summary>
+        /// Commits buffered staged commands to disk and seamlessly transitions to live recording.
+        /// </summary>
+        internal static bool CommitStagedRecording(string finalPath, string startSavePath, Func<string, string> rewriteComment = null)
+        {
+            lock (_recLock)
+            {
+                if (!_staging) return false;
+                string full = ResolvePath(finalPath);
+                if (string.IsNullOrEmpty(full)) return false;
+
+                string dir = Path.GetDirectoryName(full);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+                _recWriter = new StreamWriter(new FileStream(full, FileMode.Create, FileAccess.Write, FileShare.Read), new System.Text.UTF8Encoding(false))
+                {
+                    AutoFlush = true
+                };
+                try
+                {
+                    _recWriter.WriteLine($"# record start tick={_stagedStartTick} seed={_stagedSeed} utc={_stagedUtcStart}");
+                    if (!string.IsNullOrWhiteSpace(startSavePath))
+                        _recWriter.WriteLine($"# startSave={startSavePath}");
+
+                    if (_stagedLines != null)
+                    {
+                        for (int i = 0; i < _stagedLines.Count; i++)
+                        {
+                            string line = _stagedLines[i];
+                            if (rewriteComment != null && line.StartsWith("#", StringComparison.Ordinal))
+                                line = rewriteComment(line);
+                            _recWriter.WriteLine(line);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ModLogger.Warn($"[Replay] CommitStagedRecording flush failed: {ex.Message}");
+                }
+
+                _staging = false;
+                _stagedLines = null;
+                _recording = true;
+                _recordPath = full;
+                ModLogger.Info($"[Replay] staged recording committed ({_recordCount} buffered cmd(s)) -> {full}");
+                return true;
+            }
+        }
+
+        internal static void DiscardStagedRecording()
+        {
+            lock (_recLock)
+            {
+                if (!_staging) return;
+                int dropped = _recordCount;
+                _staging = false;
+                _stagedLines = null;
+                _recordCount = 0;
+                ModLogger.Info($"[Replay] staged recording discarded ({dropped} buffered cmd(s)).");
+            }
+        }
+
         internal static void RecordComment(string commentLine)
         {
             if (string.IsNullOrWhiteSpace(commentLine)) return;
             lock (_recLock)
             {
+                string formatted = commentLine.StartsWith("#", StringComparison.Ordinal) ? commentLine : ("# " + commentLine);
+                if (_staging && _stagedLines != null)
+                {
+                    if (_stagedLines.Count < 250000)
+                        _stagedLines.Add(formatted);
+                    return;
+                }
                 if (!_recording || _recWriter == null) return;
                 try
                 {
-                    _recWriter.WriteLine(commentLine.StartsWith("#", StringComparison.Ordinal) ? commentLine : ("# " + commentLine));
+                    _recWriter.WriteLine(formatted);
                 }
                 catch { }
             }
@@ -142,6 +240,8 @@ namespace TABCoopMod.Testing
         {
             bool was = _recording;
             _recording = false;
+            _staging = false;
+            _stagedLines = null;
             try { _recWriter?.Flush(); } catch { }
             try { _recWriter?.Dispose(); } catch { }
             _recWriter = null;
@@ -156,6 +256,23 @@ namespace TABCoopMod.Testing
             if (_injecting) return; // never re-record replay-injected commands
             lock (_recLock)
             {
+                if (_staging && _stagedLines != null)
+                {
+                    try
+                    {
+                        if (_stagedLines.Count < 250000)
+                        {
+                            var dto = ToDto(cmd, DXGame.Current?.IAIterationInt ?? 0);
+                            _stagedLines.Add(_json.Serialize(dto));
+                            _recordCount++;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        ModLogger.Warn($"[Replay] staged record failed: {ex.Message}");
+                    }
+                    return;
+                }
                 if (!_recording || _recWriter == null) return;
                 try
                 {

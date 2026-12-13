@@ -1338,6 +1338,8 @@ namespace TABCoopMod.Sync
             _deferredSessionStartPending = false;
             _hasEnteredSyncedLevelInMatch = false;
             _cleanTickZeroSaveWritten = false;
+            MatchRecordingManager.OnMatchEndedOrLeft("session_stopped");
+            UI.RecordingPromptOverlay.Reset();
             _pendingResyncSelectionGroups = null;
             _lastAutoResyncTicks = -100000.0;
             _peerLastPosSyncSentTicks.Clear();
@@ -1478,6 +1480,8 @@ namespace TABCoopMod.Sync
             _deferredSessionStartPending = false;
             _hasEnteredSyncedLevelInMatch = false;
             _cleanTickZeroSaveWritten = false;
+            MatchRecordingManager.OnMatchEndedOrLeft("returned_to_menu");
+            UI.RecordingPromptOverlay.Reset();
             _pendingResyncSelectionGroups = null;
             LockstepClock.ClearLoadingFlag();
             FactionOwnershipTracker.Reset();

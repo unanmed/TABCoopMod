@@ -770,8 +770,9 @@ namespace TABCoopMod.Sync
                 _clientSnapshotAckPeers.Clear();
                 ClearActiveSnapshotCache();
                 ResetSyncTrackingState();
-                EnterSyncedLevel(preservePauseOnResume, wasLateJoin ? "latejoin" : "resync");
-                BroadcastSessionStartPacket(preservePauseOnResume);
+                bool isResyncFallback = _hasEnteredSyncedLevelInMatch;
+                EnterSyncedLevel(preservePauseOnResume, wasLateJoin ? "latejoin" : "resync", explicitIsResyncReload: isResyncFallback);
+                BroadcastSessionStartPacket(preservePauseOnResume, isResyncReload: isResyncFallback);
             }
         }
 
@@ -840,7 +841,7 @@ namespace TABCoopMod.Sync
             }
         }
 
-        private static void BroadcastSessionStartPacket(bool startPaused, byte onlyPeerId = 0)
+        private static void BroadcastSessionStartPacket(bool startPaused, byte onlyPeerId = 0, bool isResyncReload = false)
         {
             if (Transport == null || !Transport.IsHost) return;
             PrepareHostSessionStartConfig();
@@ -856,7 +857,8 @@ namespace TABCoopMod.Sync
                 | (SyncedZombieDormancy ? SessionStartProtoFlag_ZombieDormancy : 0)
                 | (SyncedBehaviourLod ? SessionStartProtoFlag_BehaviourLod : 0)
                 | (SyncedPhys1Bypass ? SessionStartProtoFlag_Phys1Bypass : 0)
-                | (!ResumeCountdownEnabled ? SessionStartProtoFlag_DisableResumeCountdown : 0));
+                | (!ResumeCountdownEnabled ? SessionStartProtoFlag_DisableResumeCountdown : 0)
+                | (isResyncReload ? SessionStartProtoFlag_IsResyncReload : 0));
             byte swarmOptFlags = (byte)(
                 (SyncedOptWaveMetering ? 1 : 0)
                 | (SyncedOptFarKinematic ? 2 : 0)
@@ -971,6 +973,7 @@ namespace TABCoopMod.Sync
             bool armedStartPaused = _armStartPausedForNewGame;
             _armStartPausedForNewGame = false;
             bool isResyncReload = _hasEnteredSyncedLevelInMatch && !lateJoinCompleted;
+            bool isReloadOfActiveMatch = _hasEnteredSyncedLevelInMatch;
             bool pauseForResync = isResyncReload && PauseAfterResyncEnabled;
             bool startPaused = forcedStartPaused ?? (armedStartPaused || pauseForResync || (lateJoinCompleted && _lateJoinWasAlreadyPaused) || isSwarmDeploy);
             _lateJoinInProgress = false;
@@ -978,7 +981,7 @@ namespace TABCoopMod.Sync
             _lateJoinForcedPause = false;
             _lateJoinWasAlreadyPaused = false;
 
-            EnterSyncedLevel(startPaused, lateJoinCompleted ? "latejoin" : "resync");
+            EnterSyncedLevel(startPaused, lateJoinCompleted ? "latejoin" : "resync", explicitIsResyncReload: isReloadOfActiveMatch);
 
             if (lateJoinCompleted)
             {
@@ -993,7 +996,7 @@ namespace TABCoopMod.Sync
                 GameBridge.ShowTopBanner("重同步完成，已自动暂停（按空格继续）", Color.Gold, 0);
             }
 
-            BroadcastSessionStartPacket(startPaused);
+            BroadcastSessionStartPacket(startPaused, isResyncReload: isReloadOfActiveMatch);
             int startTick = DXGame.Current?.IAIterationInt ?? 0;
             long idCounter = LockstepClock.CurrentSyncedEntityIdCounter;
             ModLogger.InfoImmediate($"[CoopSessionManager] Host+Client barrier satisfied; entered synced level and sent SessionStart at tick={startTick}, seed={CurrentSessionSeed}, inputDelay={InputDelayTicks}, physQuant={SyncedPhysicsPosQuantScale}/{SyncedPhysicsVelQuantScale}, preset={BalancePreset}, swarmOpt=(M5A={SyncedOptWaveMetering}@{SyncedWaveActiveCap},M5B={SyncedOptRoamerStagger},M6={SyncedOptFarKinematic}>={SyncedFarKinematicMinActive})!");
@@ -1076,10 +1079,11 @@ namespace TABCoopMod.Sync
             SyncedPhysicsPosQuantScale = posQuant;
             SyncedPhysicsVelQuantScale = velQuant;
             bool wasInMatch = _hasEnteredSyncedLevelInMatch;
+            bool hostMarkedResyncReload = (protoFlags & SessionStartProtoFlag_IsResyncReload) != 0;
             bool startPaused = (protoFlags & SessionStartProtoFlag_StartPaused) != 0;
             InputDelayTicks = Math.Max(MinInputDelayTicks, Math.Min(MaxInputDelayTicks, (int)hostDelay));
-            EnterSyncedLevel(startPaused);
-            if (startPaused && wasInMatch && !GameBridge.IsCampaignSwarmDeploymentMode())
+            EnterSyncedLevel(startPaused, hostMarkedResyncReload ? "resync" : null, explicitIsResyncReload: hostMarkedResyncReload);
+            if (startPaused && wasInMatch && hostMarkedResyncReload && !GameBridge.IsCampaignSwarmDeploymentMode())
             {
                 GameBridge.ShowTopBanner("重同步完成，已自动暂停（按空格继续）", Color.Gold, 0);
             }
@@ -1234,7 +1238,7 @@ namespace TABCoopMod.Sync
             ModLogger.Info("[CoopSessionManager] Armed start-paused: simulation frozen before first tick.");
         }
 
-        public static void EnterSyncedLevel(bool startPaused = false, string resyncBackupKind = null)
+        public static void EnterSyncedLevel(bool startPaused = false, string resyncBackupKind = null, bool? explicitIsResyncReload = null)
         {
             if (!IsSessionActive) return;
 
@@ -1298,13 +1302,16 @@ namespace TABCoopMod.Sync
             LockstepClock.SetSessionPause(startPaused);
             LockstepClock.ResetHostTickPacing();
             AdaptivePhysicsStepPatch.Reset();
-            // Write a clean starting .zxsav+.zxcheck on the first synced entry (before tick 0 advances)
-            // whenever recording/test harness is active, using local timestamp naming so campaign maps never collide.
-            // On mid-match resync / late-join reloads, also back up the post-baseline snapshot so replay
-            // debugging can resume directly from the resynced state instead of a diverged tick-0 recording.
+            bool isResyncReload = explicitIsResyncReload ?? !isFirstEntry;
+            bool handledByUserRecording = MatchRecordingManager.OnEnteredSyncedLevel(isResyncReload, resyncBackupKind, cur);
+
+            // Legacy automated test-harness / env-override recording path (kept 100% intact when
+            // TestHarnessConfig.Enabled / TABCOOP_RECORD / TABCOOP_RECORD_PATH is active).
             string cleanStartSavePath = null;
             string resyncBackupPath = null;
             string resolvedBackupKind = string.IsNullOrWhiteSpace(resyncBackupKind) ? "resync" : resyncBackupKind;
+            if (!handledByUserRecording)
+            {
             try
             {
                 bool wantClean = TABCoopMod.Testing.TestHarnessConfig.Enabled
@@ -1394,6 +1401,7 @@ namespace TABCoopMod.Sync
             catch (Exception ex)
             {
                 ModLogger.Warn($"[Replay] auto-record start failed: {ex.Message}");
+            }
             }
             if (DXGame.Current != null)
             {
@@ -1568,6 +1576,11 @@ namespace TABCoopMod.Sync
             else
             {
                 _executedTurnCmdOrdinal++;
+            }
+
+            if (Transport != null && !Transport.IsHost && cmd != null && TABCoopMod.Testing.CommandReplayService.IsRecordingOrStaging)
+            {
+                TABCoopMod.Testing.CommandReplayService.Record(cmd);
             }
 
             RecordDeterministicCommandOwnership(cmd, cmdTick);
@@ -2121,6 +2134,11 @@ namespace TABCoopMod.Sync
                 }
                 if (!IsInSyncedLevel && !_hostSnapshotReloadPending)
                 {
+                    // Fresh level or explicit Load Save (including in-game Load Save / Campaign Retry):
+                    // treat as a brand-new match entry (not a mid-match resync reload) so recording
+                    // cleanly finalizes any previous match and prompts again if mode == Ask.
+                    _hasEnteredSyncedLevelInMatch = false;
+                    _cleanTickZeroSaveWritten = false;
                     SyncLocalFactionSlotFromRoster();
                     string loadedSaveName = GameBridge.CurrentGameStateName;
                     if (!string.IsNullOrWhiteSpace(loadedSaveName)
@@ -2283,6 +2301,8 @@ namespace TABCoopMod.Sync
             UI.ManualSyncButton.Reset();
             UI.ResumeCountdownToggleButton.Reset();
             UI.AllyAlertToggleButton.Reset();
+            UI.RecordingPromptOverlay.Reset();
+            MatchRecordingManager.OnMatchEndedOrLeft("exited_level");
             RenderVisualInterpolationPatch.ExitVisualSceneUpdate(DXGame.Current);
             RenderVisualInterpolationPatch.Reset();
             ResetSyncTrackingState();
