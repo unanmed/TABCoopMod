@@ -333,6 +333,44 @@ namespace TABCoopMod.Determinism
             }
         }
 
+        private static Action<int> _setIdThreadDrawing;
+        private static bool _drawThreadSetterInit;
+        private static int _syncSavedDrawTid;
+
+        private static int EnterNonDrawingLogicContext()
+        {
+            if (!_drawThreadSetterInit)
+            {
+                _drawThreadSetterInit = true;
+                try
+                {
+                    var prop = typeof(DXGame).GetProperty("IDThreadDrawing", BindingFlags.Public | BindingFlags.Static);
+                    var setter = prop?.GetSetMethod(true);
+                    if (setter != null)
+                        _setIdThreadDrawing = (Action<int>)Delegate.CreateDelegate(typeof(Action<int>), setter);
+                    ModLogger.Info($"[LockstepClock] SyncTick IsDrawingThread isolation armed (setterBound={_setIdThreadDrawing != null}).");
+                }
+                catch (Exception ex)
+                {
+                    ModLogger.Warn($"[LockstepClock] SyncTick IsDrawingThread setter bind failed: {ex.Message}");
+                }
+            }
+            int prev = DXGame.IDThreadDrawing;
+            if (_setIdThreadDrawing != null && prev != -1)
+            {
+                _syncSavedDrawTid = prev;
+                _setIdThreadDrawing(-1);
+            }
+            return prev;
+        }
+
+        private static void ExitNonDrawingLogicContext(int savedDrawTid)
+        {
+            if (_setIdThreadDrawing != null && savedDrawTid != -1 && DXGame.IDThreadDrawing == -1)
+                _setIdThreadDrawing(savedDrawTid);
+            _syncSavedDrawTid = 0;
+        }
+
         internal static void ResetAsyncTickState()
         {
             if (_dedicatedAsyncActive)
@@ -1001,12 +1039,14 @@ namespace TABCoopMod.Determinism
                     LockstepClock.InDeterministicContext = true;
                     LockstepClock.AllowPhysicsThisFrame = true;
                     LockstepClock.AdvanceStepDeterministicGameTime(__instance);
+                    int savedDrawTid = EnterNonDrawingLogicContext();
                     try
                     {
                         _fastRunLogicLambda(__instance);
                     }
                     finally
                     {
+                        ExitNonDrawingLogicContext(savedDrawTid);
                         PrecomputedPerceptionManager.EndWatchWindow();
                         LockstepClock.LogicTickActive = false;
                         LockstepClock.LogicThreadId = 0;
@@ -1016,12 +1056,14 @@ namespace TABCoopMod.Determinism
                 else
                 {
                     _inSingleTickStep = true;
+                    int savedDrawTid = EnterNonDrawingLogicContext();
                     try
                     {
                         _mUpdateGameLogic.Invoke(__instance, null);
                     }
                     finally
                     {
+                        ExitNonDrawingLogicContext(savedDrawTid);
                         PrecomputedPerceptionManager.EndWatchWindow();
                         _inSingleTickStep = false;
                     }
@@ -1042,7 +1084,15 @@ namespace TABCoopMod.Determinism
                 {
                     double tPhysStart = System.Diagnostics.Stopwatch.GetTimestamp() * swFreqMs;
                     LockstepClock.AllowPhysicsThisFrame = true;
-                    _mUpdatePhysics.Invoke(__instance, null);
+                    int savedPhysDrawTid = EnterNonDrawingLogicContext();
+                    try
+                    {
+                        _mUpdatePhysics.Invoke(__instance, null);
+                    }
+                    finally
+                    {
+                        ExitNonDrawingLogicContext(savedPhysDrawTid);
+                    }
                     double pMs = System.Diagnostics.Stopwatch.GetTimestamp() * swFreqMs - tPhysStart;
                     if (pMs > 0.2)
                     {
@@ -1466,6 +1516,10 @@ namespace TABCoopMod.Determinism
                     }
                     else
                     {
+                        // Restore IsDrawingThread before RunDeterministicPullUpdates so it runs with the
+                        // exact same main-thread state as WaitForGameLogic_Postfix on the async path.
+                        int restoreTid = _syncSavedDrawTid;
+                        if (restoreTid != 0) ExitNonDrawingLogicContext(restoreTid);
                         RenderVisualInterpolationPatch.OnPhysicsStepCompleted();
                         CSpritePullIsolationPatch.RunDeterministicPullUpdates(DXGame.Current);
                     }
@@ -1765,12 +1819,14 @@ namespace TABCoopMod.Determinism
                     LockstepClock.InDeterministicContext = true;
                     LockstepClock.AllowPhysicsThisFrame = true;
                     LockstepClock.AdvanceStepDeterministicGameTime(game);
+                    int savedDrawTid = EnterNonDrawingLogicContext();
                     try
                     {
                         _fastRunLogicLambda(game);
                     }
                     finally
                     {
+                        ExitNonDrawingLogicContext(savedDrawTid);
                         PrecomputedPerceptionManager.EndWatchWindow();
                         LockstepClock.LogicTickActive = false;
                         LockstepClock.LogicThreadId = 0;
@@ -1780,12 +1836,14 @@ namespace TABCoopMod.Determinism
                 else
                 {
                     _inSingleTickStep = true;
+                    int savedDrawTid = EnterNonDrawingLogicContext();
                     try
                     {
                         _mUpdateGameLogic.Invoke(game, null);
                     }
                     finally
                     {
+                        ExitNonDrawingLogicContext(savedDrawTid);
                         PrecomputedPerceptionManager.EndWatchWindow();
                         _inSingleTickStep = false;
                     }
@@ -1805,8 +1863,16 @@ namespace TABCoopMod.Determinism
                 {
                     double tPhysStart = System.Diagnostics.Stopwatch.GetTimestamp() * swFreqMs;
                     LockstepClock.AllowPhysicsThisFrame = true;
-                    _mUpdatePhysics.Invoke(game, null);
-                    LockstepClock.AllowPhysicsThisFrame = false;
+                    int savedPhysDrawTid = EnterNonDrawingLogicContext();
+                    try
+                    {
+                        _mUpdatePhysics.Invoke(game, null);
+                    }
+                    finally
+                    {
+                        ExitNonDrawingLogicContext(savedPhysDrawTid);
+                        LockstepClock.AllowPhysicsThisFrame = false;
+                    }
                     double pMs = System.Diagnostics.Stopwatch.GetTimestamp() * swFreqMs - tPhysStart;
                     if (pMs > 0.2)
                     {
