@@ -1372,6 +1372,10 @@ namespace TABCoopMod.Determinism
                 _syncedEntityIdCounter = SkipNegativeLow32Id(snapshotCounter);
             RenderVisualInterpolationPatch.Reset();
             InvalidateAllStage4Caches();
+            // Pre-warm NativePhysicsDirectAccessor + merged physics/LOD/SwarmOpt delegates
+            // synchronously BEFORE restoring Stage-C IdleTime or stepping Tick 0 so a cold
+            // freshly-launched process behaves bit-identically to a warm multi-level process.
+            PreWarmDeterminismDelegates();
             LoadingLevel = false;
 
             NormalizeGarrisonedUnits();
@@ -1849,6 +1853,7 @@ namespace TABCoopMod.Determinism
             if (scaleInt <= 0) return;
             try
             {
+                PreWarmDeterminismDelegates();
                 var game = DXGame.Current;
                 if (game?.Entities == null) return;
                 double sc = scaleInt;
@@ -1940,6 +1945,7 @@ namespace TABCoopMod.Determinism
 
         internal static DeterministicSavePayload CaptureCurrentSavePayload(DXGame game = null)
         {
+            PreWarmDeterminismDelegates();
             game = game ?? DXGame.Current;
             var payload = new DeterministicSavePayload();
             if (game != null)
@@ -3166,8 +3172,9 @@ namespace TABCoopMod.Determinism
         }
 
         private const int MaxPhysicsWorkers = 8;
-        private static bool _mergedPhysAccessorsTried;
-        private static bool _mergedPhysAccessorsReady;
+        private static readonly object _mergedPhysAccessorsLock = new object();
+        private static volatile bool _mergedPhysAccessorsTried;
+        private static volatile bool _mergedPhysAccessorsReady;
         private static Func<DXEntity, PointF> _physGetRawPos;
         private static Action<DXEntity, PointF> _physSetRawPos;
         private static Func<DXEntity, PointF> _physGetRawLastPos;
@@ -3689,81 +3696,97 @@ namespace TABCoopMod.Determinism
             }
         }
 
+        internal static void PreWarmDeterminismDelegates()
+        {
+            NativePhysicsDirectAccessor.TryVerifyAndEnable();
+            EnsureMergedPhysicsAccessors();
+            ZombieSimulationLodManager.EnsureInitialized();
+            SwarmAlgorithmicOptManager.EnsureInitialized();
+        }
+
         private static bool EnsureMergedPhysicsAccessors()
         {
             if (_mergedPhysAccessorsTried) return _mergedPhysAccessorsReady;
-            _mergedPhysAccessorsTried = true;
-            try
+            lock (_mergedPhysAccessorsLock)
             {
-                NativePhysicsDirectAccessor.TryVerifyAndEnable();
-                var fPos = typeof(DXEntity).GetField("_Position", BindingFlags.NonPublic | BindingFlags.Instance);
-                var fLastPos = typeof(DXEntity).GetField("_LastPosition", BindingFlags.NonPublic | BindingFlags.Instance);
-                var fCell = typeof(DXEntity).GetField("_Cell", BindingFlags.NonPublic | BindingFlags.Instance);
-                if (fPos == null || fPos.FieldType != typeof(PointF)
-                    || fLastPos == null || fLastPos.FieldType != typeof(PointF)
-                    || fCell == null || fCell.FieldType != typeof(Point))
+                if (_mergedPhysAccessorsTried) return _mergedPhysAccessorsReady;
+                try
                 {
-                    ModLogger.Warn("[Perf] Merged physics accessors missing DXEntity private fields; using sequential fallback.");
-                    return false;
+                    NativePhysicsDirectAccessor.TryVerifyAndEnable();
+                    var fPos = typeof(DXEntity).GetField("_Position", BindingFlags.NonPublic | BindingFlags.Instance);
+                    var fLastPos = typeof(DXEntity).GetField("_LastPosition", BindingFlags.NonPublic | BindingFlags.Instance);
+                    var fCell = typeof(DXEntity).GetField("_Cell", BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (fPos == null || fPos.FieldType != typeof(PointF)
+                        || fLastPos == null || fLastPos.FieldType != typeof(PointF)
+                        || fCell == null || fCell.FieldType != typeof(Point))
+                    {
+                        ModLogger.Warn("[Perf] Merged physics accessors missing DXEntity private fields; using sequential fallback.");
+                        _mergedPhysAccessorsReady = false;
+                        return false;
+                    }
+
+                    var mod = typeof(LockstepClock).Module;
+
+                    var dmGp = new DynamicMethod("TABCoop_PhysGetRawPos", typeof(PointF), new[] { typeof(DXEntity) }, mod, true);
+                    var ilGp = dmGp.GetILGenerator();
+                    ilGp.Emit(OpCodes.Ldarg_0); ilGp.Emit(OpCodes.Ldfld, fPos); ilGp.Emit(OpCodes.Ret);
+                    _physGetRawPos = (Func<DXEntity, PointF>)dmGp.CreateDelegate(typeof(Func<DXEntity, PointF>));
+
+                    var dmSp = new DynamicMethod("TABCoop_PhysSetRawPos", typeof(void), new[] { typeof(DXEntity), typeof(PointF) }, mod, true);
+                    var ilSp = dmSp.GetILGenerator();
+                    ilSp.Emit(OpCodes.Ldarg_0); ilSp.Emit(OpCodes.Ldarg_1); ilSp.Emit(OpCodes.Stfld, fPos); ilSp.Emit(OpCodes.Ret);
+                    _physSetRawPos = (Action<DXEntity, PointF>)dmSp.CreateDelegate(typeof(Action<DXEntity, PointF>));
+
+                    var dmGlp = new DynamicMethod("TABCoop_PhysGetRawLastPos", typeof(PointF), new[] { typeof(DXEntity) }, mod, true);
+                    var ilGlp = dmGlp.GetILGenerator();
+                    ilGlp.Emit(OpCodes.Ldarg_0); ilGlp.Emit(OpCodes.Ldfld, fLastPos); ilGlp.Emit(OpCodes.Ret);
+                    _physGetRawLastPos = (Func<DXEntity, PointF>)dmGlp.CreateDelegate(typeof(Func<DXEntity, PointF>));
+
+                    var dmSlp = new DynamicMethod("TABCoop_PhysSetRawLastPos", typeof(void), new[] { typeof(DXEntity), typeof(PointF) }, mod, true);
+                    var ilSlp = dmSlp.GetILGenerator();
+                    ilSlp.Emit(OpCodes.Ldarg_0); ilSlp.Emit(OpCodes.Ldarg_1); ilSlp.Emit(OpCodes.Stfld, fLastPos); ilSlp.Emit(OpCodes.Ret);
+                    _physSetRawLastPos = (Action<DXEntity, PointF>)dmSlp.CreateDelegate(typeof(Action<DXEntity, PointF>));
+
+                    var dmGc = new DynamicMethod("TABCoop_PhysGetRawCell", typeof(Point), new[] { typeof(DXEntity) }, mod, true);
+                    var ilGc = dmGc.GetILGenerator();
+                    ilGc.Emit(OpCodes.Ldarg_0); ilGc.Emit(OpCodes.Ldfld, fCell); ilGc.Emit(OpCodes.Ret);
+                    _physGetRawCell = (Func<DXEntity, Point>)dmGc.CreateDelegate(typeof(Func<DXEntity, Point>));
+
+                    var fIdx = typeof(DXEntity).GetField("_Index", BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (fIdx != null && fIdx.FieldType == typeof(int))
+                    {
+                        var dmGi = new DynamicMethod("TABCoop_PhysGetRawIdx", typeof(int), new[] { typeof(DXEntity) }, mod, true);
+                        var ilGi = dmGi.GetILGenerator();
+                        ilGi.Emit(OpCodes.Ldarg_0); ilGi.Emit(OpCodes.Ldfld, fIdx); ilGi.Emit(OpCodes.Ret);
+                        _physGetRawIndex = (Func<DXEntity, int>)dmGi.CreateDelegate(typeof(Func<DXEntity, int>));
+                    }
+
+                    _physNativeQueues = new List<NativePhysWrite>[MaxPhysicsWorkers];
+                    _physCrossedQueues = new List<CrossedBodyWrite>[MaxPhysicsWorkers];
+                    _physPullCandidateQueues = new List<PullCandidate>[MaxPhysicsWorkers];
+                    for (int w = 0; w < MaxPhysicsWorkers; w++)
+                    {
+                        _physNativeQueues[w] = new List<NativePhysWrite>(256);
+                        _physCrossedQueues[w] = new List<CrossedBodyWrite>(64);
+                        _physPullCandidateQueues[w] = new List<PullCandidate>(64);
+                    }
+                    _physModCounts = new int[MaxPhysicsWorkers];
+                    _physDynCounts = new int[MaxPhysicsWorkers];
+
+                    _mergedPhysAccessorsReady = true;
+                    ModLogger.Info("[Perf] Compiled DynamicMethods for Two-Phase Merged Physics Readback+Quantize.");
                 }
-
-                var mod = typeof(LockstepClock).Module;
-
-                var dmGp = new DynamicMethod("TABCoop_PhysGetRawPos", typeof(PointF), new[] { typeof(DXEntity) }, mod, true);
-                var ilGp = dmGp.GetILGenerator();
-                ilGp.Emit(OpCodes.Ldarg_0); ilGp.Emit(OpCodes.Ldfld, fPos); ilGp.Emit(OpCodes.Ret);
-                _physGetRawPos = (Func<DXEntity, PointF>)dmGp.CreateDelegate(typeof(Func<DXEntity, PointF>));
-
-                var dmSp = new DynamicMethod("TABCoop_PhysSetRawPos", typeof(void), new[] { typeof(DXEntity), typeof(PointF) }, mod, true);
-                var ilSp = dmSp.GetILGenerator();
-                ilSp.Emit(OpCodes.Ldarg_0); ilSp.Emit(OpCodes.Ldarg_1); ilSp.Emit(OpCodes.Stfld, fPos); ilSp.Emit(OpCodes.Ret);
-                _physSetRawPos = (Action<DXEntity, PointF>)dmSp.CreateDelegate(typeof(Action<DXEntity, PointF>));
-
-                var dmGlp = new DynamicMethod("TABCoop_PhysGetRawLastPos", typeof(PointF), new[] { typeof(DXEntity) }, mod, true);
-                var ilGlp = dmGlp.GetILGenerator();
-                ilGlp.Emit(OpCodes.Ldarg_0); ilGlp.Emit(OpCodes.Ldfld, fLastPos); ilGlp.Emit(OpCodes.Ret);
-                _physGetRawLastPos = (Func<DXEntity, PointF>)dmGlp.CreateDelegate(typeof(Func<DXEntity, PointF>));
-
-                var dmSlp = new DynamicMethod("TABCoop_PhysSetRawLastPos", typeof(void), new[] { typeof(DXEntity), typeof(PointF) }, mod, true);
-                var ilSlp = dmSlp.GetILGenerator();
-                ilSlp.Emit(OpCodes.Ldarg_0); ilSlp.Emit(OpCodes.Ldarg_1); ilSlp.Emit(OpCodes.Stfld, fLastPos); ilSlp.Emit(OpCodes.Ret);
-                _physSetRawLastPos = (Action<DXEntity, PointF>)dmSlp.CreateDelegate(typeof(Action<DXEntity, PointF>));
-
-                var dmGc = new DynamicMethod("TABCoop_PhysGetRawCell", typeof(Point), new[] { typeof(DXEntity) }, mod, true);
-                var ilGc = dmGc.GetILGenerator();
-                ilGc.Emit(OpCodes.Ldarg_0); ilGc.Emit(OpCodes.Ldfld, fCell); ilGc.Emit(OpCodes.Ret);
-                _physGetRawCell = (Func<DXEntity, Point>)dmGc.CreateDelegate(typeof(Func<DXEntity, Point>));
-
-                var fIdx = typeof(DXEntity).GetField("_Index", BindingFlags.NonPublic | BindingFlags.Instance);
-                if (fIdx != null && fIdx.FieldType == typeof(int))
+                catch (Exception ex)
                 {
-                    var dmGi = new DynamicMethod("TABCoop_PhysGetRawIdx", typeof(int), new[] { typeof(DXEntity) }, mod, true);
-                    var ilGi = dmGi.GetILGenerator();
-                    ilGi.Emit(OpCodes.Ldarg_0); ilGi.Emit(OpCodes.Ldfld, fIdx); ilGi.Emit(OpCodes.Ret);
-                    _physGetRawIndex = (Func<DXEntity, int>)dmGi.CreateDelegate(typeof(Func<DXEntity, int>));
+                    _mergedPhysAccessorsReady = false;
+                    ModLogger.Warn($"[Perf] EnsureMergedPhysicsAccessors failed (using sequential fallback): {ex.Message}");
                 }
-
-                _physNativeQueues = new List<NativePhysWrite>[MaxPhysicsWorkers];
-                _physCrossedQueues = new List<CrossedBodyWrite>[MaxPhysicsWorkers];
-                _physPullCandidateQueues = new List<PullCandidate>[MaxPhysicsWorkers];
-                for (int w = 0; w < MaxPhysicsWorkers; w++)
+                finally
                 {
-                    _physNativeQueues[w] = new List<NativePhysWrite>(256);
-                    _physCrossedQueues[w] = new List<CrossedBodyWrite>(64);
-                    _physPullCandidateQueues[w] = new List<PullCandidate>(64);
+                    _mergedPhysAccessorsTried = true;
                 }
-                _physModCounts = new int[MaxPhysicsWorkers];
-                _physDynCounts = new int[MaxPhysicsWorkers];
-
-                _mergedPhysAccessorsReady = true;
-                ModLogger.Info("[Perf] Compiled DynamicMethods for Two-Phase Merged Physics Readback+Quantize.");
+                return _mergedPhysAccessorsReady;
             }
-            catch (Exception ex)
-            {
-                _mergedPhysAccessorsReady = false;
-                ModLogger.Warn($"[Perf] EnsureMergedPhysicsAccessors failed (using sequential fallback): {ex.Message}");
-            }
-            return _mergedPhysAccessorsReady;
         }
 
         private static bool ApplyQuantizeSingleBody(DXPhysicBody body, int scaleInt, double scale, double invScale, int nCells, float maxCoord)

@@ -213,9 +213,54 @@
 
 ### 4. 结论与待办
 - 在本测试环境（`111_Backup.zxsav` `Tick 35,885 → 42,200+`，本地双实例回环）下，**3/3 次连续洁净通过**，所有已复现的 4 类确定性 bug（`cpBBTree` 陈旧 AABB、`IDThreadDrawing` 补帧分支、`Gate` 落下动画 FPS 污染 `cpSpace->shapeIDCounter`、Archon `ZXLevelState` 渲染帧刷新滞后）均已根治并构建安装就绪。
-- **下一步（待今晚双人实战验证）**：
-  1. 双端安装当前最新构建（`c76c840`）进行真人联机实测；
-  2. 如仍有新场景触发不同步，建议顺手增加「自动同步快照归档」开关（保留 `__tabcoop_tmp_lvl` 到 `Saves/coop_resync_snapshots/`），方便后续直接从不同步现场秒级复现。
+
+---
+
+## 三、2026-12-13 晚 2 小时双人战役实测与 R08（风暴角）冷/热进程分叉根因定位（2026-12-13 20:51 ~ 2026-12-14 00:10）
+
+### 1. 实战表现与回放异常现象
+- **实战结果**：2026-12-13 20:51 ~ 22:58 在 `master`（`d4db124`）上进行 2+ 小时 2P 战役联机（共 16 关/重试），**全程 0 漂移、0 不同步、0 自动重同步、0 报错**（完整日志 `TABCoopMod_v0.3.4-6p_20261213_204216_p63336.log`，完整录像 `record_host_20261213_124316_p63336.jsonl`，16 份开局存档位于 `Saves\coop_session_starts\`）。
+- **回放分歧现象**：切出第 16 关 **R08 风暴角**（`coop_start_20261213_223828_tick10963.zxsav`，`seed=69516259`，`inputDelay=2`，`replay_r08_20261213_223828.jsonl`，2,790 条指令，`Tick 10,963 → 46,662`）在冷启动双实例上重放时：
+  - `Tick 10,963 → 16,560`（前 7/7 实战检查点）100% 逐位一致；
+  - 但在 `Tick 16,560 → 17,460`（Day 6 `05:36`，约 +2.3h 后）**实战与冷启动回放分叉**（LIVE `0x23B095F0AEB3DD19` vs REPLAY `0x65AE9DEDACFE9326`），最终回放在 `Tick 43,751` 灭城失败。
+  - 同时冷启动回放内 Host vs Client 自身却 547/547 全程匹配。
+
+### 2. 排除的假设与对照实验
+在 `coop_start_20261213_223828_tick10963.zxsav` 上系统排除以下变量：
+1. **排除倍速/补帧**：`1x`（`r08_1x_verify`）vs `10x`（`r08_live_verify`）0/110 哈希差、0/109 Perf 差，均为 `0x65AE9DEDACFE9326`。
+2. **排除 `coop_start` 存档往返丢失**：重读 Run 2 产出的 `coop_start_20261213_231627_tick10963.zxsav`（`r08_roundtrip_check`），0/110 哈希差。
+3. **排除 `StartPaused` / `TABCOOP_SILENT`**：`r08_nopause_nosilent`（`StartPaused=0, Silent=0`）仍产出完全相同的 `0x65AE9DEDACFE9326`。
+4. **排除录像指令保真度**：比对原录像与回放二次录制的 214/214 条指令（`10,963..17,500`），tick 与所有字段 0 差异。
+5. **排除镜头平移导致的视口 `Colonist` 节流**：`r08_cam_pan_test` 仅将客机镜头移至 `(10, 10)`，客机实体数少 18 个（复现了 `actEnt` 差异），但 Host vs Client 直到 `Tick 18,088` 仍完全一致（`quant=313/3873`）。
+6. **命中根因 — 热进程重载对照实验（`r08_warm_reload_test`）**：
+   - 先跑约 80 tick 热身（`ReloadGeneration=1`），再返回大厅在同一热进程内重新加载同一 `coop_start` 存档（`ReloadGeneration=2`）重放：
+   - `t=11,023` 立刻由冷启动的 `skip=2999/p, p1Par=0/0` 变为实战完全一致的 **`skip=3130/p, p1Par=31/34`**；
+   - `t=16,843` 由 `quant=313/3873` 变为实战的 **`quant=312/3873`**；
+   - **`Tick 17,460` 哈希直接从 `0x65AE9DEDACFE9326` 变为实战逐位一致的 `0x23B095F0AEB3DD19`**！
+
+### 3. Fix #5：冷启动进程延迟初始化 `NativePhysicsDirectAccessor` / LOD / SwarmOpt 委托导致冷热双端首步不同步
+- **精确根因**：
+  - `NativePhysicsDirectAccessor.TryVerifyAndEnable()` 仅在首次执行 `EnsureMergedPhysicsAccessors()`（即首帧物理步 **Phase 2**）时才延迟运行。
+  - 在**冷启动进程（`ReloadGeneration=1`）**进入关卡至首个物理步结束前（`Tick 0..2`），`NativePhysicsDirectAccessor.IsEnabled == false`，而**热进程（`ReloadGeneration >= 2`，已打过任意一局/重载过）**此时已经为 `true`，导致冷热双端在首步即产生 3 处确定性分叉：
+    1. `QuantizeAllDynamicBodiesBaseline`、`TryRestoreDeterministicStateFromLevelScriptVariables` 与 `CaptureCurrentSavePayload` 中的 `ReadIdleTimeIfAwake` / `WriteIdleTimeIfAwake` 在冷进程静默返回 `0f` / 无操作，丢失刚体 `IdleTime`；
+    2. `ZombieSimulationLodManager.PreClassifySlots`（L1845）与 `UpdateEntitySlotInDeterministicLoop`（L2015）在 `directPhys == false` 时跳过速度读取，将移动中的僵尸误判为 `bodyAtRest = true` 提前休眠；
+    3. 首步 `TryRunFilteredStartUpdatePhysics` 与 `TryRunParallelStartUpdatePhysics` 因 `!IsEnabled` 退回原版路径，唤醒/触碰不同数量的刚体。
+  - **实战危害**：只要房主是热进程（连打多局/重开）而客机冷重启加入（或反之），双方读取同一份快照也会在进入关卡前几个 tick 埋下亚 0.001 级误差，数千 tick 后雪崩不同步。
+- **修复**：
+  - `src/TABCoopMod/Determinism/LockstepClock.01_CoreAndWorker.cs`：新增线程安全的 `PreWarmDeterminismDelegates()`（同步预热 `NativePhysicsDirectAccessor.TryVerifyAndEnable()`、`EnsureMergedPhysicsAccessors()`、`ZombieSimulationLodManager.EnsureInitialized()`、`SwarmAlgorithmicOptManager.EnsureInitialized()`），并在 `ApplyDeterministicLevelBaseline`（Stage-C 恢复与基线量化之前）、`QuantizeAllDynamicBodiesBaseline` 及 `CaptureCurrentSavePayload` 入口调用。
+  - `src/TABCoopMod/Determinism/ZombieSimulationLodManager.cs`：`PreClassifySlots` 与 `UpdateEntitySlotInDeterministicLoop` 在 `NativePhysicsDirectAccessor.IsEnabled == false` 时回退读取 `body.PhysicVelocity`，绝不盲目假设 `bodyAtRest = true`。
+
+### 4. Fix #5 统计验证（3/3 连续纯冷启动复测）
+- **统一配置**：纯冷启动（`ReloadGeneration=1`，`-WarmReloadOnce 0`），`coop_start_20261213_223828_tick10963.zxsav`，`replay_r08_20261213_223828.jsonl`，`ExtraEnv = "TABCOOP_SEED=69516259;TABCOOP_VERBOSE_LOG=1"`，`inputDelay=2`，`ReplaySpeed=10.0`。
+
+| 轮次 | Tag | 区间 | Host 日志 | 补丁生效证据 | 对比实战 LIVE 检查点 | Host vs Client 误差 | 关键哈希 / Perf |
+|---|---|---|---|---|---|---|---|
+| **Repeat 1/3（全 20 分钟整局）** | `r08_cold_fix_full` | `10,963 → 46,703`（2,790 条指令） | `TABCoopMod.g3_r08_cold_fix_full_host_20261213_235907.log` | `[T1] NativePhysicsDirectAccessor self-check VERIFIED` 在进入关卡前完成；`t=11023 skip=3130/p p1Par=31/34` | **39 / 39 MATCH（0 DIFF）** | **0** | `T17460=0x23B095F0AEB3DD19`<br>`T46320=0xE8CDD5BADD60D3C8` |
+| **Repeat 2/3** | `r08_cold_fix_r2` | `10,963 → 18,500+` | `TABCoopMod.g3_r08_cold_fix_r2_host_20261214_000527.log` | 同上（`t=11023 skip=3130/p p1Par=31/34`） | **9 / 9 MATCH（0 DIFF）** | **0** | `T17460=0x23B095F0AEB3DD19`<br>`T18420=0xD89B96A0DBC04E7B` |
+| **Repeat 3/3** | `r08_cold_fix_r3` | `10,963 → 18,714` | `TABCoopMod.g3_r08_cold_fix_r3_host_20261214_000756.log` | 同上（`t=11023 skip=3130/p p1Par=31/34`） | **9 / 9 MATCH（0 DIFF）** | **0** | `T17460=0x23B095F0AEB3DD19`<br>`T18420=0xD89B96A0DBC04E7B` |
+
+- **结论**：在本测试环境下，3/3 次纯冷启动回放均 100% 逐位复现了实战热进程（包括全 20 分钟、35,740 tick、2,790 条指令的整局 R08 风暴角全部 39/39 个检查点），彻底消除了冷/热进程首步初始化差异导致的真实联机分叉隐患。
+
 
 
 

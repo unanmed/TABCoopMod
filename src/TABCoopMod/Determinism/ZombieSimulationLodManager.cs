@@ -1842,9 +1842,11 @@ namespace TABCoopMod.Determinism
                 {
                     var body = ent.Body;
                     bool bodyAtRest = true;
-                    if (body != null && body.Handle != IntPtr.Zero && directPhys)
+                    if (body != null && body.Handle != IntPtr.Zero)
                     {
-                        PointF vel = LockstepClock.NativePhysicsDirectAccessor.ReadVel(body.Handle);
+                        PointF vel = directPhys
+                            ? LockstepClock.NativePhysicsDirectAccessor.ReadVel(body.Handle)
+                            : body.PhysicVelocity;
                         if (vel.X * vel.X + vel.Y * vel.Y >= 0.0025f)
                             bodyAtRest = false;
                     }
@@ -2012,9 +2014,11 @@ namespace TABCoopMod.Determinism
             {
                 var body = entity.Body;
                 bool bodyAtRest = true;
-                if (body != null && body.Handle != IntPtr.Zero && LockstepClock.NativePhysicsDirectAccessor.IsEnabled)
+                if (body != null && body.Handle != IntPtr.Zero)
                 {
-                    PointF vel = LockstepClock.NativePhysicsDirectAccessor.ReadVel(body.Handle);
+                    PointF vel = LockstepClock.NativePhysicsDirectAccessor.IsEnabled
+                        ? LockstepClock.NativePhysicsDirectAccessor.ReadVel(body.Handle)
+                        : body.PhysicVelocity;
                     if (vel.X * vel.X + vel.Y * vel.Y >= 0.0025f)
                         bodyAtRest = false;
                 }
