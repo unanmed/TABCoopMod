@@ -198,6 +198,7 @@ namespace TABCoopMod.Determinism
         private static Type _tMutant;
         private static Type _tHuman;
         private static Type _tStructure;
+        private static Type _tRaven;
         private static Type _tCUnitGenerator;
 
         private static MethodInfo _mBaseOnStartPhys;
@@ -285,6 +286,7 @@ namespace TABCoopMod.Determinism
                     _tMutant = asm.GetType(ObfuscatedSymbols.Type_ZombieMutant);
                     _tHuman = asm.GetType("ZX.Entities.Human");
                     _tStructure = GameBridge.TypeStructure ?? asm.GetType("ZX.Entities.Structure");
+                    _tRaven = asm.GetType("ZX.Entities.Raven");
                     _tCUnitGenerator = asm.GetType(ObfuscatedSymbols.Type_CUnitGenerator);
                     _tUnitGenEntity = asm.GetType("ZX.Entities.UnitGenerator");
                     Type tMov = GameBridge.TypeCMovable ?? asm.GetType("ZX.Components.CMovable");
@@ -2622,8 +2624,14 @@ namespace TABCoopMod.Determinism
         private static readonly Dictionary<DXEntity, bool> _stagedKinematicDesired =
             new Dictionary<DXEntity, bool>(4096);
         // Lock-free O(1) state mirror indexed by DXEntity._Index storing Entity.ID (IntPtr on x64)
-        // when staged for parking, or IntPtr.Zero otherwise. Survives pooled _Index reuse cleanly.
+        // when staged for parking, MultiOccupantSentinel when >=2 staged entities share an _Index
+        // (DXGame assigns _Index = _Entities.Count without reindexing on RemoveAt, and local VFX
+        // entities shift _Entities.Count per peer), or IntPtr.Zero otherwise.
         private static IntPtr[] _stagedDesiredIdByRawIdx = new IntPtr[196608];
+        private static readonly Dictionary<DXEntity, int> _stagedTrueRawIdxByEntity =
+            new Dictionary<DXEntity, int>(4096);
+        private static readonly Dictionary<int, int> _stagedDesiredRawIdxOccupants =
+            new Dictionary<int, int>(64);
         private static readonly List<PendingKinematicOp> _pendingKinematicOps =
             new List<PendingKinematicOp>(1024);
         private static readonly List<DXEntity> _deferredParkOps =
@@ -2879,35 +2887,89 @@ namespace TABCoopMod.Determinism
             ulong id = entity.ID;
             if (id == 0UL)
                 return false;
+            IntPtr idPtr = new IntPtr(unchecked((long)id));
+            if (idPtr == MultiOccupantSentinel)
+                return false;
             IntPtr[] arr = Volatile.Read(ref _stagedDesiredIdByRawIdx);
             if ((uint)rawIndex >= (uint)arr.Length)
                 return false;
-            desired = Volatile.Read(ref arr[rawIndex]) == new IntPtr(unchecked((long)id));
+            IntPtr val = Volatile.Read(ref arr[rawIndex]);
+            if (val == MultiOccupantSentinel)
+                return false; // DXEntity._Index collision: fall back to authoritative _stagedKinematicDesired
+            desired = val == idPtr;
             return true;
         }
 
-        private static void WriteStagedDesiredIdLocked(DXEntity entity, int rawIndex, bool desired)
+        private static void RegisterStagedDesiredTrueLocked(DXEntity entity, int rawIndex)
         {
-            if (IntPtr.Size != 8 || entity == null)
+            if (IntPtr.Size != 8 || entity == null || entity.ID == 0UL)
+                return;
+            if (_stagedTrueRawIdxByEntity.ContainsKey(entity))
                 return;
             if (rawIndex < 0 && _fastGetRawIndex != null)
                 rawIndex = _fastGetRawIndex(entity);
             if (rawIndex < 0)
                 return;
 
+            IntPtr idPtr = new IntPtr(unchecked((long)entity.ID));
+            if (idPtr == MultiOccupantSentinel)
+                return;
+
             IntPtr[] arr = _stagedDesiredIdByRawIdx;
             if (rawIndex >= arr.Length)
             {
-                if (!desired)
-                    return;
-                int newLen = Math.Max(rawIndex + 4096, arr.Length * 2);
+                int newLen = Math.Max(rawIndex + 16384, arr.Length * 2);
                 var next = new IntPtr[newLen];
                 Array.Copy(arr, next, arr.Length);
                 Volatile.Write(ref _stagedDesiredIdByRawIdx, next);
                 arr = next;
             }
-            IntPtr val = desired && entity.ID != 0UL ? new IntPtr(unchecked((long)entity.ID)) : IntPtr.Zero;
-            Volatile.Write(ref arr[rawIndex], val);
+
+            _stagedTrueRawIdxByEntity[entity] = rawIndex;
+            IntPtr prev = arr[rawIndex];
+            if (prev == IntPtr.Zero)
+            {
+                Volatile.Write(ref arr[rawIndex], idPtr);
+            }
+            else
+            {
+                if (prev != MultiOccupantSentinel)
+                    _stagedDesiredRawIdxOccupants[rawIndex] = 2;
+                else
+                    _stagedDesiredRawIdxOccupants[rawIndex] = (_stagedDesiredRawIdxOccupants.TryGetValue(rawIndex, out int c) ? c : 1) + 1;
+                Volatile.Write(ref arr[rawIndex], MultiOccupantSentinel);
+            }
+        }
+
+        private static void UnregisterStagedDesiredTrueLocked(DXEntity entity)
+        {
+            if (IntPtr.Size != 8 || entity == null)
+                return;
+            if (!_stagedTrueRawIdxByEntity.TryGetValue(entity, out int rawIdx))
+                return;
+            _stagedTrueRawIdxByEntity.Remove(entity);
+
+            IntPtr[] arr = _stagedDesiredIdByRawIdx;
+            if ((uint)rawIdx >= (uint)arr.Length)
+                return;
+
+            IntPtr prev = arr[rawIdx];
+            if (prev == MultiOccupantSentinel)
+            {
+                if (_stagedDesiredRawIdxOccupants.TryGetValue(rawIdx, out int count) && count > 1)
+                {
+                    _stagedDesiredRawIdxOccupants[rawIdx] = count - 1;
+                }
+                else
+                {
+                    _stagedDesiredRawIdxOccupants.Remove(rawIdx);
+                    Volatile.Write(ref arr[rawIdx], IntPtr.Zero);
+                }
+            }
+            else if (prev != IntPtr.Zero)
+            {
+                Volatile.Write(ref arr[rawIdx], IntPtr.Zero);
+            }
         }
 
         private static readonly Comparer<DXEntity> _kinematicIdComparer =
@@ -3114,17 +3176,14 @@ namespace TABCoopMod.Determinism
             lock (_kinematicStagingLock)
             {
                 if (_stagedKinematicDesired.TryGetValue(entity, out bool curDesired) && curDesired == shouldPark)
-                {
-                    WriteStagedDesiredIdLocked(entity, rawIndex, shouldPark);
                     return;
-                }
                 if (!shouldPark && !_stagedKinematicDesired.ContainsKey(entity))
-                {
-                    WriteStagedDesiredIdLocked(entity, rawIndex, false);
                     return;
-                }
                 _stagedKinematicDesired[entity] = shouldPark;
-                WriteStagedDesiredIdLocked(entity, rawIndex, shouldPark);
+                if (shouldPark)
+                    RegisterStagedDesiredTrueLocked(entity, rawIndex);
+                else
+                    UnregisterStagedDesiredTrueLocked(entity);
                 _pendingKinematicOps.Add(new PendingKinematicOp { Entity = entity, ShouldPark = shouldPark });
                 _pendingKinematicOpCount = _pendingKinematicOps.Count + (_deferredParkOps.Count - _deferredParkHead);
             }
@@ -3141,12 +3200,9 @@ namespace TABCoopMod.Determinism
             lock (_kinematicStagingLock)
             {
                 if (!_stagedKinematicDesired.TryGetValue(entity, out bool curDesired) || !curDesired)
-                {
-                    WriteStagedDesiredIdLocked(entity, rawIdx, false);
                     return;
-                }
                 _stagedKinematicDesired[entity] = false;
-                WriteStagedDesiredIdLocked(entity, rawIdx, false);
+                UnregisterStagedDesiredTrueLocked(entity);
                 _pendingKinematicOps.Add(new PendingKinematicOp { Entity = entity, ShouldPark = false });
                 _pendingKinematicOpCount = _pendingKinematicOps.Count + (_deferredParkOps.Count - _deferredParkHead);
             }
@@ -3180,16 +3236,16 @@ namespace TABCoopMod.Determinism
                             addedParks++;
                         }
                     }
-                    else
+                    else if (ent.Disposed || !_stagedKinematicDesired.TryGetValue(ent, out bool wantStill) || !wantStill)
                     {
                         UnparkKinematicBodyOnPhysicsThread(ent);
                         _stagedKinematicDesired.Remove(ent);
-                        WriteStagedDesiredIdLocked(ent, -1, false);
+                        UnregisterStagedDesiredTrueLocked(ent);
                     }
                 }
                 _pendingKinematicOps.Clear();
 
-                if (addedParks > 0 && (_deferredParkOps.Count - _deferredParkHead) > MaxParksPerPhysicsStep)
+                if (addedParks > 0 && (_deferredParkOps.Count - _deferredParkHead) > 1)
                 {
                     _deferredParkOps.Sort(_deferredParkHead, _deferredParkOps.Count - _deferredParkHead, _kinematicIdComparer);
                 }
@@ -3200,6 +3256,11 @@ namespace TABCoopMod.Determinism
                     DXEntity ent = _deferredParkOps[_deferredParkHead];
                     if (ent == null || ent.Disposed || !_stagedKinematicDesired.TryGetValue(ent, out bool want) || !want)
                     {
+                        if (ent != null && ent.Disposed)
+                        {
+                            _stagedKinematicDesired.Remove(ent);
+                            UnregisterStagedDesiredTrueLocked(ent);
+                        }
                         _deferredParkHead++;
                         continue;
                     }
@@ -3307,6 +3368,8 @@ namespace TABCoopMod.Determinism
                 _deferredParkHead = 0;
                 _pendingKinematicOpCount = 0;
                 _stagedKinematicDesired.Clear();
+                _stagedTrueRawIdxByEntity.Clear();
+                _stagedDesiredRawIdxOccupants.Clear();
                 Array.Clear(_stagedDesiredIdByRawIdx, 0, _stagedDesiredIdByRawIdx.Length);
             }
             _newlyParkedBatch.Clear();
@@ -3324,6 +3387,30 @@ namespace TABCoopMod.Determinism
             _kinematicOrderedCount = 0;
             _kinematicCount = 0;
             _farKinematicEngaged = false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static int CountSyncedCellCrowd(List<DXEntity> cellList)
+        {
+            if (cellList == null) return 0;
+            int n = cellList.Count;
+            int cnt = 0;
+            for (int i = 0; i < n; i++)
+            {
+                DXEntity e = cellList[i];
+                if (e == null || e.Disposed) continue;
+                // Ignore local-only high-bit (0x8000...) VFX/ambient visuals and non-dynamic/cosmetic entities
+                // (e.g. campaign-save pre-placed Ravens whose flight uses RenderGlobalRandom, or street Colonists)
+                // so local visual state can never perturb M6 cellular crowd density checks.
+                if ((e.ID & 0x8000000000000000UL) != 0UL) continue;
+                if (e.PhysicalType != DXBodyType.Dynamic) continue;
+                Type et = e.GetType();
+                if ((_tRaven != null && ReferenceEquals(et, _tRaven)) || GameBridge.IsColonistType(et))
+                    continue;
+                if (++cnt >= MaxCellCrowdDensity)
+                    return cnt;
+            }
+            return cnt;
         }
 
         internal static void AdvanceKinematicCrowdPostPhysicsStep()
@@ -3391,7 +3478,7 @@ namespace TABCoopMod.Determinism
                     if ((uint)nextCellX < (uint)g0 && (uint)nextCellY < (uint)g1)
                     {
                         var dstList = grid[nextCellX, nextCellY];
-                        int dstCnt = dstList != null ? dstList.Count : 0;
+                        int dstCnt = CountSyncedCellCrowd(dstList);
                         if (dstCnt < MaxCellCrowdDensity
                             && DXWorldGrid.IsCellAvailable(new Point(nextCellX, nextCellY), item.PathMask))
                         {
@@ -3410,7 +3497,7 @@ namespace TABCoopMod.Determinism
                                 int fy = doX ? curCell.Y : (curCell.Y + sy);
                                 if ((uint)fx >= (uint)g0 || (uint)fy >= (uint)g1) continue;
                                 var fList = grid[fx, fy];
-                                int fCnt = fList != null ? fList.Count : 0;
+                                int fCnt = CountSyncedCellCrowd(fList);
                                 if (fCnt < MaxCellCrowdDensity
                                     && DXWorldGrid.IsCellAvailable(new Point(fx, fy), item.PathMask))
                                 {
@@ -3486,7 +3573,7 @@ namespace TABCoopMod.Determinism
                             lock (_kinematicStagingLock)
                             {
                                 _stagedKinematicDesired.Remove(remParked.Entity);
-                                WriteStagedDesiredIdLocked(remParked.Entity, remParked.RawIdx, false);
+                                UnregisterStagedDesiredTrueLocked(remParked.Entity);
                             }
                         }
                         readIdx = remIdx + 1;
@@ -3638,6 +3725,8 @@ namespace TABCoopMod.Determinism
                 _deferredParkHead = 0;
                 _pendingKinematicOpCount = 0;
                 _stagedKinematicDesired.Clear();
+                _stagedTrueRawIdxByEntity.Clear();
+                _stagedDesiredRawIdxOccupants.Clear();
                 Array.Clear(_stagedDesiredIdByRawIdx, 0, _stagedDesiredIdByRawIdx.Length);
             }
             _newlyParkedBatch.Clear();

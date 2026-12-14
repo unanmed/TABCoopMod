@@ -3679,7 +3679,7 @@ namespace TABCoopMod.Determinism
                         return false;
                     }
 
-                    ModLogger.Info("[Perf] NativePhysicsDirectAccessor self-check VERIFIED (0xB8 cpBody + 0x1B8 cpSpace bit-exact).");
+                    ModLogger.Info($"[Perf] NativePhysicsDirectAccessor self-check VERIFIED (0xB8 cpBody + 0x1B8 cpSpace bit-exact, liveSpaceExists={DXPhysicWorld.Handle != IntPtr.Zero}).");
                     return true;
                 }
                 catch (Exception ex)

@@ -261,6 +261,85 @@
 
 - **结论**：在本测试环境下，3/3 次纯冷启动回放均 100% 逐位复现了实战热进程（包括全 20 分钟、35,740 tick、2,790 条指令的整局 R08 风暴角全部 39/39 个检查点），彻底消除了冷/热进程首步初始化差异导致的真实联机分叉隐患。
 
+---
+
+## 九、2026-12-14 实战战役 R08（风暴角后半程 + 最终尸潮）两处不同步根因与修复（`Fix #6` & `Fix #7`）
+
+### 1. 实战背景与复现资产
+- **实战版本**：`v0.3.4-6p`（commit `c016c9f`），双人（Host + `DDD`）实网游玩战役；其中 R06（20 分钟）与 R04（25 分钟）全程 **0 漂移**，R08（风暴角后半程 + 12,867 僵尸最终尸潮，`Tick 46,666 → 104,580+`）出现 4 次漂移 / 3 次自动重同步。
+- **关键分段复现资产**（本地回环 `127.0.0.1:27099`，`inputDelay=2`，`ReplaySpeed=10.0`）：
+  - **Seg 1（`Tick 46,666 → 54,966`，Day 16 15:59 → Day 19 15:08）**：开局存档 `coop_start_20261214_213538_tick46666.zxsav` + `replay_20261214_seg1_46666.jsonl`（501 条指令），`TABCOOP_SEED=-2022024609`。
+  - **Seg 2（`Tick 54,788 → 64,083`，Day 19 13:37 → Day 22 21:20）**：重同步快照 `coop_resync_20261214_214015_tick54788_g2.zxsav` + `replay_20261214_seg2_54788.jsonl`（3,755 行，1,570 条有效指令），`TABCOOP_SEED=-2022024609`。
+  - **Seg 4（`Tick 104,047 → 104,605`，Day 37 03:49 → Day 37 08:36，12,870 僵尸最终尸潮，M6 `fKin > 4,500`）**：重同步快照 `coop_resync_20261214_221003_tick104047_g4.zxsav` + `replay_20261214_seg4_104047.jsonl`，`TABCOOP_SEED=-2022024609`。
+
+---
+
+### 2. Fix #6（Seg 1：`DXPhysicsNative.dll` 全局静态 `g_Space` Use-After-Free）
+
+#### 根因（通过 `DXPhysicsNative.dll` 反汇编 + 6/6 100% 复现确证）
+1. `DXPhysicsNative.dll` 在 RVA `0x3AE38` 维护了一个**进程级全局静态指针 `g_Space`**：
+   - `Space_Create()`（`0x1800014ef`）末尾将新建的 `cpSpace*` 写入 `g_Space`；
+   - `Body_SetAngle()`（`0x180002645`）直接读取全局 `g_Space` 并调用 `cpSpaceReindexShape(g_Space, shape)`。
+2. 冷启动 Client 首次加载关卡时，`DXPhysicWorld.Init(10)` 先运行（把 `g_Space` 指向 Client 存活的 `cpSpace`），随后 `ApplyDeterministicLevelBaseline` 首次调用 `NativePhysicsDirectAccessor.RunSandboxVerification()`，后者调用 `Space_Create()` + `Space_Dispose()` —— **将全局 `g_Space` 覆写为了已释放的沙盒 `cpSpace` 指针（Use-After-Free）**！而 Host 进行了第 2 次重读快照，`DXPhysicWorld.Init(10)` 在沙盒验证**之后**运行，把 Host 的 `g_Space` 恢复成了存活 `cpSpace`。
+3. 战役地图 R08 含有火车（`Locomotive` + 3 节 `TrainCarriage`），每物理步 `TrainCarriage.OnStartUpdatePhysics()` 均设置 `Body.PhysicAngle = Angle`：
+   - Host 调用 `cpSpaceReindexShape(liveSpace, ...)` 使存活 `cpBBTree` 的 `dynTree->stamp` 每步 `+4` 并重排树节点；
+   - Client 对已释放的沙盒指针执行 UAF 并跳过存活 `cpBBTree` 重建；
+   - 导致 `T=46668` 起 `cpBBTree` 拓扑分叉、`T=46670 P=PostStep` 士兵仲裁列表（`ARB[109..121]` vs `ARB[163..175]`）在 6/6 复现中 100% 产生相同哈希分叉（Host `F5BFF550EE596B24` vs Client `AD8ECE6A208E431C`），精确复现实战 `Tick 48,420`（Day 17 06:58）首次漂移（`ZombieWorkerA`, `MaxDelta=0.4995`）。
+
+#### 修复（`master`）
+- `src/TABCoopMod/Determinism/LockstepClock.04_LifecycleAndRngPatches.cs`：新增 `DXPhysicWorldInitPreWarmPatch`（`DXPhysicWorld.Init(int)` Prefix），并在 `DXPhysicWorldClearPatch.Postfix` 加双保险，确保 `NativePhysicsDirectAccessor.TryVerifyAndEnable()` 永远在 `DXPhysicWorld.Init(10)` 调用 `Space_Create()` **之前**完成沙盒校验，绝不覆写存活 `g_Space`。
+- `src/TABCoopMod/Determinism/LockstepClock.01_CoreAndWorker.cs`：在 `NativePhysicsDirectAccessor self-check VERIFIED` 日志追加 `liveSpaceExists=...` 便于验真。
+
+#### 统计验证（3/3 连续干净复测 + Seg 2 全段通过）
+- 统一参数：`TABCOOP_SEED=-2022024609;TABCOOP_TRACE_TICK_WINDOW=46666:49000`，双端日志均验证 `liveSpaceExists=False`。
+
+| 轮次 | Tag | 区间 | 日志（Host / Client） | 结果 |
+|---|---|---|---|---|
+| **Repeat 1/3（全段）** | `seg1_fix_r1` | `46,666 → 54,966`（8,300 ticks, 501/501 cmds） | `TABCoopMod.g3_seg1_fix_r1_{host,client}_20261214_235704.log` | **0 漂移**，138/138 `StateChecksum MATCH`，7,502/7,502 trace 行 `simDiffs=0` |
+| **Repeat 2/3** | `seg1_fix_r2` | `46,666 → 48,979` | `TABCoopMod.g3_seg1_fix_r2_{host,client}_20261215_000806.log` | **0 漂移**，7,502/7,502 trace 行 `simDiffs=0` |
+| **Repeat 3/3** | `seg1_fix_r3` | `46,666 → 48,980` | `TABCoopMod.g3_seg1_fix_r3_{host,client}_20261215_001005.log` | **0 漂移**，7,502/7,502 trace 行 `simDiffs=0` |
+| **Seg 2 复测** | `seg2_54788_check` | `54,788 → 64,083`（9,295 ticks, 1,570 cmds） | `TABCoopMod.g3_seg2_54788_check_{host,client}_20261215_000413.log` | **0 漂移**，155/155 `StateChecksum MATCH`（越过实战 `62,820/63,420/63,540`） |
+
+---
+
+### 3. Fix #7（Seg 4：M6 `_stagedDesiredIdByRawIdx` 缺少 `DXEntity._Index` 冲突保护导致僵尸滞留运动学池）
+
+#### 现象与首漂信息（符合 Drift/Onset 规范）
+- **发生时刻**：`T=104473 P=PostStep`（MATCH）→ `T=104473 P=PostPhys`（仅 `zH` 分叉）；对应 **Day 37, 07:28**（`104473 * 30 = 3,134,190 ms`，距 `Tick 104,047` 加载基线 `+426 ticks / +3.65 小时`）。
+- **首漂实体**：`EntityId=9143371641147909269`，`Type=ZombieMediumB`；位置 `(54.595, 61.539)`（基地 `(106,89)` 西北约 59 格，45° 等距 `u≈-6.9, v≈116.1`，处于 M6 远场运动学区）；类别：**最终尸潮地图内行军僵尸（in-map swarm）**。
+- **关键证据**：
+  1. 两次独立复现（修复前 `seg4_104047_trace` 与仅加 `CountSyncedCellCrowd` 后的 `seg4_fix_r3`）在 `T=104473 P=PostPhys` 产生**完全一致的 64 位 XOR 差值 `0xCE3F7F1021084426`**，但 Host/Client 极性相反。
+  2. `seg4_fix_r3` 的 `Perf` 显示：`tick=104467` 双端均为 `fKin=4376(q=3764)`，而 `tick=104527` 变为 **Host `fKin=4519` / `p1Par=8181/8385` vs Client `fKin=4520` / `p1Par=8175/8384`** —— 恰好相差 **1 个停泊在 M6 运动学池的僵尸**！
+
+#### 根因（`DXVision.DXGame` 反编译 + `SwarmAlgorithmicOptManager.cs` 审计确证）
+1. `DXVision.DXGame` 添加实体时赋 `entity._Index = _Entities.Count`，但 `RemoveEntityFromList` 调用 `_Entities.RemoveAt(num)` 时**从不更新后续存活实体的 `_Index`**。因此只要有实体死亡或本地 VFX 过期，新生成实体的 `_Index` 就会与现有存活实体冲突；并且 `_Entities` 包含纯本地高比特 VFX 实体（双端 `actEnt` 随时差 `1..19` 个），导致双端对新僵尸分配的 `_Index` 不同，冲突组合也随机不同。
+2. `_parkedEntityIdByRawIdx` 已有 `MultiOccupantSentinel` 冲突回退，但 **`_stagedDesiredIdByRawIdx` 遗漏了冲突保护**：
+   - 当共享同一 `_Index` 的实体 B 写入 `WriteStagedDesiredIdLocked(B, rawIdx, true/false)`（包括 B 从未停泊却被无条件写 `IntPtr.Zero`）时，会直接覆盖已停泊僵尸 A 的 `Entity.ID`；
+   - 随后 `TryReadFastDesiredPark(A, rawIdx, out desired)` 读到 `arr[rawIdx] != ID_A` 却仍返回 `true`（权威声明 `desired = false`）；
+   - 导致 `NeedsKinematicEligibilityUpdate`、`UpdateZombieKinematicEligibility` 与 `UnparkKinematicBody` 全部误判僵尸 A 未停泊而提前返回，**僵尸 A 永久滞留 M6 运动学池无法解泊**！
+
+#### 修复（`master`：`src/TABCoopMod/Determinism/SwarmAlgorithmicOptManager.cs`）
+1. 为 `_stagedDesiredIdByRawIdx` 引入完整的 `MultiOccupantSentinel` + `_stagedTrueRawIdxByEntity` + `_stagedDesiredRawIdxOccupants` 冲突追踪（`RegisterStagedDesiredTrueLocked` / `UnregisterStagedDesiredTrueLocked`）：
+   - `TryReadFastDesiredPark` 遇到 `MultiOccupantSentinel` 时返回 `false`，回退读取权威 `_stagedKinematicDesired`；
+   - 未处于 `desired=true` 的实体绝不写入/清空 `_stagedDesiredIdByRawIdx`；
+   - 使用实体入表时缓存的 `rawIdx` 注销，确保实体 `Disposed`（`_Index = -1`）后也能精准清理占位计数；
+   - `ApplyPendingKinematicTransitions` 的 `else` 分支先校验当前 `_stagedKinematicDesired` 已非 `true`（或已 `Disposed`）再解泊，避免跨逻辑帧 `false → true` 抖动误删；同时在 `_deferredParkOps` 跳过已 `Disposed` 实体时同步清理 staged 字典。
+2. 保留同批 M6 确定性加固：`CountSyncedCellCrowd` 过滤 `0x8000...` 本地 VFX / 非 Dynamic / `Raven` / `Colonist`，且 `ApplyPendingKinematicTransitions` 只要 `addedParks > 0 && count > 1` 均按 `Entity.ID` 排序。
+
+#### 统计验证（3/3 连续同参干净复测 + 1/1 异视角 VFX 压力测试）
+- 统一参数：存档 `coop_resync_20261214_221003_tick104047_g4.zxsav`，`replay_20261214_seg4_104047.jsonl`，`-LoadTimeoutSec 240`，`ExtraEnv="TABCOOP_SEED=-2022024609;TABCOOP_TRACE_TICK_WINDOW=104047:104600"`（压测为 `:104900`）。双端均验证 `liveSpaceExists=False` 与 `[SwarmOpt-M6] ENGAGED at tick=104048`。
+- 修复生效实证：`tick=104527` 的 `fKin` 从修复前的 `4519`（Host）/ `4520`（Client）统一收敛为双端一致的 **`fKin=4518`**（证实修复前双端分别有 1 个和 2 个僵尸因 `_Index` 冲突卡在 M6 池中）。
+
+| 轮次 | Tag | 配置 / 区间 | 日志（Host / Client） | 结果 |
+|---|---|---|---|---|
+| **Repeat 1/3** | `seg4_idxfix_r1` | 默认视角，`104,047 → 104,605` | `TABCoopMod.g3_seg4_idxfix_r1_{host,client}_20261215_002656.log` | **0 漂移**，2,107/2,107 trace `simDiffs=0`，`fKin=4518 / 4661` 双端一致 |
+| **Repeat 2/3** | `seg4_idxfix_r2` | 默认视角，`104,047 → 104,605` | `TABCoopMod.g3_seg4_idxfix_r2_{host,client}_20261215_003110.log` | **0 漂移**，2,107/2,107 trace `simDiffs=0`，`fKin=4518 / 4661` 双端一致 |
+| **Repeat 3/3** | `seg4_idxfix_r3` | 默认视角，`104,047 → 104,605` | `TABCoopMod.g3_seg4_idxfix_r3_{host,client}_20261215_003459.log` | **0 漂移**，2,107/2,107 trace `simDiffs=0`，`fKin=4518 / 4661` 双端一致 |
+| **异视角 VFX 压测** | `seg4_idxfix_camstress` | Client 视角 `(55, 62)`（强迫双端 `actEnt` 相差 15–19 个本地 VFX），直跑到 `T=104605` 战役结束 | `TABCoopMod.g3_seg4_idxfix_camstress_{host,client}_20261215_003919.log` | **0 漂移**，2,126/2,126 阶段实体/物理哈希 `stateDiffs=0`，`fKin=4518 / 4661` 双端一致 |
+
+- **结论**：在本测试环境下，2026-12-14 R08 实战中可复现的两处核心不同步（`DXPhysicsNative` 全局 `g_Space` UAF 与 M6 `_stagedDesiredIdByRawIdx` `_Index` 冲突滞留）均已根治并通过 ≥3 次连续干净复测与异视角 VFX 压力验证。
+
+
 
 
 

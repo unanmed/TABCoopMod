@@ -1363,6 +1363,25 @@ namespace TABCoopMod.Determinism
     }
 
     /// <summary>
+    /// Ensures NativePhysicsDirectAccessor's sandbox self-check runs BEFORE DXPhysicWorld.Init calls
+    /// DXPhysicsNative.Space_Create(). DXPhysicsNative.dll stores a process-global static pointer
+    /// (g_Space at RVA 0x3AE38) written by every Space_Create() and read by Body_SetAngle() to call
+    /// cpSpaceReindexShape(g_Space, shape). If the sandbox check ran AFTER DXPhysicWorld.Init (e.g.
+    /// on a cold Client's first level load), Space_Create()+Space_Dispose() overwrote g_Space with a
+    /// freed sandbox cpSpace*, causing TrainCarriage.OnStartUpdatePhysics -> Body_SetAngle to UAF and
+    /// skip live cpBBTree reindexing on Client while Host reindexed its live cpBBTree (+4 stamp/step).
+    /// </summary>
+    [HarmonyPatch(typeof(DXPhysicWorld), nameof(DXPhysicWorld.Init), new[] { typeof(int) })]
+    public static class DXPhysicWorldInitPreWarmPatch
+    {
+        [HarmonyPrefix]
+        public static void Prefix()
+        {
+            LockstepClock.NativePhysicsDirectAccessor.TryVerifyAndEnable();
+        }
+    }
+
+    /// <summary>
     /// Recreates the native Chipmunk2D cpSpace inside DXPhysicWorld.Clear() when deterministic mode
     /// is active. DXPhysicWorld.Init() normally runs only once per process, so cpSpace->shapeIDCounter,
     /// cpBBTree leaf/node pools, and cached arbiters carry across reloads/Auto-resync and alter
@@ -1384,6 +1403,7 @@ namespace TABCoopMod.Determinism
                 long prevIdCnt = DXPhysicWorld.Handle != IntPtr.Zero
                     ? System.Runtime.InteropServices.Marshal.ReadInt64(DXPhysicWorld.Handle, 0x58)
                     : -1;
+                LockstepClock.NativePhysicsDirectAccessor.TryVerifyAndEnable();
                 DXPhysicWorld.Init(10);
                 DXPhysicWorld.Iteration = 0u;
                 DXPhysicWorld.NUpdates = 0u;
