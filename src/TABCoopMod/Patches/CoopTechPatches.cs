@@ -561,6 +561,84 @@ namespace TABCoopMod.Patches
     }
 
     /// <summary>
+    /// Isolates Building.DetectIfHasEnergy (#=zDGe0WvyHfDUGJ1AUiA==) from the local UI build-cursor
+    /// Tesla Tower energy preview (InBuildingModeExtraEnergyEnabled / CurrentEntityInBuildModeValid /
+    /// render-thread preview +1/-1 mutations on ZXSystemMapLayers.EnergyGrid).
+    /// Without this patch, moving a Tesla Tower ghost near a single-covered building on one peer can
+    /// momentarily flip HasEnergy -> false -> Enabled -> false -> reset CResourceGenerator.Counter to 0
+    /// (causing permanent 8-hour resource phase desyncs, or combat/training pauses on towers/barracks).
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_Building_DetectIfHasEnergy_Deterministic
+    {
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.TypeBuilding != null
+                ? AccessTools.Method(GameBridge.TypeBuilding, ObfuscatedSymbols.Method_Building_RefreshEnergy, new[] { typeof(bool) })
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXEntity __instance, bool __0)
+        {
+            if (ModLoaderCompat.IsModLoaderRuntime
+                || __instance == null
+                || !LockstepClock.IsDeterministicModeActive
+                || LockstepClock.LoadingLevel
+                || !CoopTechManager.HasDeterministicEnergyGrid
+                || !GameBridge.HasBuildingEnergyRefreshBindings)
+            {
+                return true;
+            }
+
+            bool prevHasEnergy = GameBridge.GetBuildingHasEnergyConnection(__instance);
+            int transferRadius = GameBridge.GetEntityEnergyTransferRadius(__instance);
+            bool nextHasEnergy;
+
+            if (!__instance.InScene)
+            {
+                nextHasEnergy = false;
+            }
+            else if (GameBridge.IsCommandCenter(__instance))
+            {
+                nextHasEnergy = true;
+            }
+            else
+            {
+                int required = 1;
+                if (prevHasEnergy && transferRadius > 0 && !GameBridge.IsBuildingBeingBuilt(__instance))
+                    required++;
+
+                Point cell = __instance.Cell;
+                uint energyCount = CoopTechManager.GetDeterministicEnergyCellCount(cell.X, cell.Y);
+                nextHasEnergy = energyCount >= (uint)required;
+
+                if (nextHasEnergy && (__0 || __instance.IsIAFrameModule(180)))
+                {
+                    object mapLayers = GameBridge.GetMapLayersInstance();
+                    if (mapLayers != null)
+                    {
+                        uint curChanges = GameBridge.GetMapLayersNEnergyChanges(mapLayers);
+                        uint lastChanges = GameBridge.GetBuildingLastEnergyMapChanges(__instance);
+                        if (curChanges > lastChanges)
+                        {
+                            GameBridge.SetBuildingLastEnergyMapChanges(__instance, curChanges);
+                            nextHasEnergy = CoopTechManager.HasDeterministicEnergyPathToAnyCC(cell);
+                        }
+                    }
+                }
+            }
+
+            GameBridge.SetBuildingHasEnergyConnection(__instance, nextHasEnergy);
+            if (prevHasEnergy != nextHasEnergy && transferRadius > 0)
+            {
+                GameBridge.InvokeEntityEnergyTransfererUpdateGrid(__instance);
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Applies Grid Mobility (+15% base, +30% after TheAcademy is permanently completed) to all
     /// player units inside the allied deterministic energy grid, strictly ADDITIVE with Mayor speed bonuses
     /// (such as John C. Cogsworth's +50% Sniper speed).

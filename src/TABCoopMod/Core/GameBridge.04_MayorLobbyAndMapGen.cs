@@ -192,6 +192,7 @@ namespace TABCoopMod.Core
         private static FieldInfo _fieldEnergyTransfererLastCell;
         private static FieldInfo _fieldEnergyTransfererIsActive;
         private static FieldInfo _fieldBuildingHasEnergyConn;
+        private static FieldInfo _fieldBuildingLastEnergyChanges;
         private static MethodInfo _methodBuildingRefreshEnergy;
         private static MethodInfo _methodLevelSysIsCellPlayableForEnergy;
         private static PropertyInfo _windowContentProp;

@@ -1182,6 +1182,9 @@ namespace TABCoopMod.Core
                 _fieldBuildingHasEnergyConn = TypeBuilding != null
                     ? AccessTools.Field(TypeBuilding, ObfuscatedSymbols.Field_Building_HasEnergyConnection)
                     : null;
+                _fieldBuildingLastEnergyChanges = TypeBuilding != null
+                    ? AccessTools.Field(TypeBuilding, ObfuscatedSymbols.Field_Building_LastEnergyMapChanges)
+                    : null;
                 _methodBuildingRefreshEnergy = TypeBuilding != null
                     ? AccessTools.Method(TypeBuilding, ObfuscatedSymbols.Method_Building_RefreshEnergy, new[] { typeof(bool) })
                     : null;
@@ -1698,6 +1701,8 @@ namespace TABCoopMod.Core
                 Check(_fieldEnergyTransfererLastCell, "CEnergyTransferer.LastCell");
                 Check(_fieldEnergyTransfererIsActive, "CEnergyTransferer.IsActive");
                 Check(_fieldBuildingHasEnergyConn, "Building.HasEnergyConnection");
+                if (!ModLoaderCompat.IsModLoaderRuntime)
+                    Check(_fieldBuildingLastEnergyChanges, "Building.LastEnergyMapChanges");
                 Check(_methodBuildingRefreshEnergy, "Building.RefreshEnergy");
                 Check(_methodLevelSysIsCellPlayableForEnergy, "ZXSystemGameLevel.IsCellPlayableForEnergy");
                 Check(_typeZXComboBox, "Type ZX.GUI.ZXComboBox");

@@ -339,6 +339,31 @@
 
 - **结论**：在本测试环境下，2026-12-14 R08 实战中可复现的两处核心不同步（`DXPhysicsNative` 全局 `g_Space` UAF 与 M6 `_stagedDesiredIdByRawIdx` `_Index` 冲突滞留）均已根治并通过 ≥3 次连续干净复测与异视角 VFX 压力验证。
 
+---
+
+## 十、2026-12-15 实战验证与 R04 石料周期性 `±7` 瞬时经济相位差根因及修复（`Fix #8`）
+
+### 1. 2026-12-15 实网测试结果（`TABCoopMod_v0.3.4-6p_20261215_212240_p73388.log`）
+- 约 1.5 小时实网双人战役测试（R04 鸦鸣矿井续打通关 + R09 巨人寒原重开 + R09 整局 `Tick 0 → 101,141` 通关）：
+  - 全程 **0 次 `SOFT POS DRIFT`、0 次 `HARD DESYNC`、0 次自动重同步、0 条 `ERROR`**；
+  - `liveSpaceExists=False` 验证生效（Fix #6）；R09 56 分钟整局全程 0 条 WARN。
+- 唯一异常警告：R04 后半程 `Tick 73,140 ~ 82,380` 出现 23 次 `TRANSIENT STATE DRIFT (Econ=True)`，实体/位置/血量/仇恨全部一致，仅**石料**按严格 `+600 / +240` tick（每 `840` tick = `28,000 ms` = 8 游戏小时）交替相差 `±7`，并在下一个检查点由 `AsyncEconAlign` 拉平。
+
+### 2. 根因（反编译 `ZX.Entities.Building` + `ZX.Components.CResourceGenerator` + `ZXSystemMapLayers` 确证）
+1. `CResourceGenerator` 每 8 游戏小时（`28,000 ms = 840 ticks`）结算一次产矿；一旦建筑 `Enabled` 切换，`CResourceGenerator.OnEnabledChanged`（`#=zIk2EaEJTf3c6`）会**立即把 `Counter` 清零归 `0.0`**。
+2. 录像 `record_host_20261215_132844_p73388.jsonl` 显示 Host（P1）在 `Tick 72,811` 与 `Tick 72,889` 连续建造了两座 `EnergyWoodTower`（正好对应 `73,740 - 840 = 72,900`）。
+3. 原版建造模式中，本地玩家悬停特斯拉塔虚影时，UI/渲染线程直接向共享模拟数组 `ZXSystemMapLayers.EnergyGrid`（`#=zVXTH1ahoIxQNg$omKQ==`）加减 `+1/-1` 预览值（`isPreview=true`）；同时逻辑线程每 30 tick 调用 `Building.DetectIfHasEnergy`（`#=zDGe0WvyHfDUGJ1AUiA==`）：
+   - 该方法既**无锁**读取被 UI 线程并发改写的 `EnergyGrid[cell]`，又读取纯本地 UI 状态 `InBuildingModeExtraEnergyEnabled` / `CurrentEntityInBuildModeValid.Cell` 并在 `InRange(ghost.Cell, this.Cell, EnergyTransferRadius + 1)` 时将门槛 `num++` 提到 `2`；
+   - 鼠标移动期间 `CurrentEntityInBuildModeValid.Cell` 与 `LastCellWithEnergyTransfer`（或正在执行 `-1` 移除旧预览的瞬态窗口）错位时，单座特斯拉塔覆盖的建筑会读到 `EnergyGrid[cell] == 1 < num(2)`，仅在操作建造的本机瞬时触发 `HasEnergy = false → Enabled = false → CResourceGenerator.Counter = 0.0`！
+   - 若落到采石场/锯木厂上，会产生永久性的 8 小时资源结算相位差（本局中恰好 `+600 / +240` 周期、石料 `±7`）；若落到防御塔/兵营/特斯拉塔上，甚至可能造成单端停火或训练暂停引发真正不同步。
+
+### 3. 修复（`master`）
+- **`src/TABCoopMod/Sync/CoopTechManager.cs`**：将已有的预览隔离能量网格镜像 `_realEnergyGrid` 由 `ushort[,]` 升级为 `uint[,]`，并配套独立 `Algorithms.PathFinderFast(_realEnergyGrid)`（与原版完全一致的参数配置），使增量更新（`ApplyRealEnergyCellsDelta`）与路径连通查询（`HasDeterministicEnergyPathToAnyCC`）均完全不碰被 UI 预览污染的 `ZXSystemMapLayers.EnergyGrid`。
+- **`src/TABCoopMod/Patches/CoopTechPatches.cs`**：新增 `Patch_Building_DetectIfHasEnergy_Deterministic`（Harmony Prefix on `Building.#=zDGe0WvyHfDUGJ1AUiA==(bool)`），在确定性联机模式（非加载期、非 TABModLoader 运行时）下改用 `CoopTechManager` 的预览隔离网格与独立寻路器判定 `HasEnergy`，彻底剥离 `InBuildingModeExtraEnergyEnabled` / `CurrentEntityInBuildModeValid` 对逻辑模拟的干扰，同时完整保留本地绿框能量预览 UI。
+- **`src/TABCoopMod/Core/ObfuscatedSymbols.cs`**、`GameBridge.01_BindingsAndInit.cs`、`GameBridge.04_MayorLobbyAndMapGen.cs`、`GameBridge.05_MultiFactionCoreAndEconomy.cs`：新增 `Field_Building_LastEnergyMapChanges`（`#=zDjMSafkpOxu$qE6IsiYr3soLEnLxLpcF_A==`）绑定与桥接访问器。
+- **状态**：Release 构建通过（0 警告 / 0 错误）并已安装至本机游戏目录（未启动游戏；实机验证待下轮联机/回放测试）。
+
+
 
 
 

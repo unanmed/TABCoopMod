@@ -500,6 +500,37 @@ namespace TABCoopMod.Core
             try { _fieldBuildingHasEnergyConn.SetValue(building, value); } catch { }
         }
 
+        public static bool HasBuildingEnergyRefreshBindings =>
+            _fieldBuildingHasEnergyConn != null && _fieldBuildingLastEnergyChanges != null && _propMapLayersNEnergyChanges != null;
+
+        public static uint GetBuildingLastEnergyMapChanges(object building)
+        {
+            if (building == null || _fieldBuildingLastEnergyChanges == null) return 0u;
+            try { return Convert.ToUInt32(_fieldBuildingLastEnergyChanges.GetValue(building)); }
+            catch { return 0u; }
+        }
+
+        public static void SetBuildingLastEnergyMapChanges(object building, uint value)
+        {
+            if (building == null || _fieldBuildingLastEnergyChanges == null) return;
+            try { _fieldBuildingLastEnergyChanges.SetValue(building, value); } catch { }
+        }
+
+        public static uint GetMapLayersNEnergyChanges(object mapLayers)
+        {
+            if (mapLayers == null || _propMapLayersNEnergyChanges == null) return 0u;
+            try { return Convert.ToUInt32(_propMapLayersNEnergyChanges.GetValue(mapLayers)); }
+            catch { return 0u; }
+        }
+
+        public static void InvokeEntityEnergyTransfererUpdateGrid(DXEntity entity)
+        {
+            if (entity == null || TypeCEnergyTransferer == null || _methodEnergyTransfererUpdateGrid == null) return;
+            object comp = FindComponent(entity, TypeCEnergyTransferer);
+            if (comp != null)
+                InvokeCEnergyTransfererUpdateGrid(comp);
+        }
+
         public static void InvokeBuildingRefreshEnergy(object building, bool force)
         {
             if (building == null || _methodBuildingRefreshEnergy == null) return;

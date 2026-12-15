@@ -200,7 +200,8 @@ namespace TABCoopMod.Sync
         private static int _lastShockPruneTick;
 
         // Pure deterministic energy grid mirror (immune to local OCellAreaCursor hover preview mutations)
-        private static ushort[,] _realEnergyGrid;
+        private static uint[,] _realEnergyGrid;
+        private static Algorithms.PathFinderFast _realEnergyPathFinder;
         private static int _realEnergyGridNCells;
         private static readonly object _energyGridLock = new object();
 
@@ -665,11 +666,49 @@ namespace TABCoopMod.Sync
         // Deterministic Preview-Free Allied Energy Grid Mirror
         // ====================================================================
 
+        private static void EnsureRealEnergyGridAllocatedLocked(int w, int h)
+        {
+            if (_realEnergyGrid != null && _realEnergyGrid.GetLength(0) == w && _realEnergyGrid.GetLength(1) == h && _realEnergyPathFinder != null)
+                return;
+            _realEnergyGrid = new uint[w, h];
+            _realEnergyGridNCells = Math.Min(w, h);
+            var pf = new Algorithms.PathFinderFast(_realEnergyGrid);
+            pf.Formula = (Algorithms.HeuristicFormula)7;
+            pf.Diagonals = false;
+            pf.TieBreaker = false;
+            pf.HeavyDiagonals = false;
+            pf.PunishChangeDirection = false;
+            _realEnergyPathFinder = pf;
+        }
+
+        private static bool HasRealEnergyPathBetweenLocked(Point from, Point to)
+        {
+            var pf = _realEnergyPathFinder;
+            if (pf == null) return false;
+            return pf.FindPath(from, to, uint.MaxValue, false) != null;
+        }
+
+        private static bool HasRealEnergyPathToAnyCCLocked(Point cell)
+        {
+            var pf = _realEnergyPathFinder;
+            var game = DXGame.Current;
+            if (pf == null || game == null || GameBridge.TypeCommandCenter == null)
+                return false;
+            foreach (DXEntity cc in game.EntitiesOfType(GameBridge.TypeCommandCenter))
+            {
+                if (cc == null || cc.Disposed) continue;
+                if (pf.FindPath(cell, cc.Cell, uint.MaxValue, false) != null)
+                    return true;
+            }
+            return false;
+        }
+
         public static void ClearDeterministicEnergyGrid()
         {
             lock (_energyGridLock)
             {
                 _realEnergyGrid = null;
+                _realEnergyPathFinder = null;
                 _realEnergyGridNCells = 0;
             }
         }
@@ -687,18 +726,8 @@ namespace TABCoopMod.Sync
 
             lock (_energyGridLock)
             {
-                if (_realEnergyGrid == null || _realEnergyGrid.GetLength(0) != w || _realEnergyGrid.GetLength(1) != h)
-                    _realEnergyGrid = new ushort[w, h];
-                _realEnergyGridNCells = Math.Min(w, h);
-
-                for (int x = 0; x < w; x++)
-                {
-                    for (int y = 0; y < h; y++)
-                    {
-                        uint v = sourceEnergyGrid[x, y];
-                        _realEnergyGrid[x, y] = v >= ushort.MaxValue ? ushort.MaxValue : (ushort)v;
-                    }
-                }
+                EnsureRealEnergyGridAllocatedLocked(w, h);
+                Array.Copy(sourceEnergyGrid, _realEnergyGrid, sourceEnergyGrid.Length);
             }
         }
 
@@ -727,11 +756,7 @@ namespace TABCoopMod.Sync
 
             lock (_energyGridLock)
             {
-                if (_realEnergyGrid == null || _realEnergyGrid.GetLength(0) != nCells || _realEnergyGrid.GetLength(1) != nCells)
-                {
-                    _realEnergyGrid = new ushort[nCells, nCells];
-                    _realEnergyGridNCells = nCells;
-                }
+                EnsureRealEnergyGridAllocatedLocked(nCells, nCells);
 
                 DXHelper_Circle.ProcessCells(center, effRadius, nCells, (int x, int y) =>
                 {
@@ -739,14 +764,13 @@ namespace TABCoopMod.Sync
                     if (terr == ZXTerrainResourceType.Sea || terr == ZXTerrainResourceType.Mountain || terr == ZXTerrainResourceType.Wood
                         || (!GameBridge.InvokeLevelSysIsCellPlayableForEnergy(x, y) && !isCc))
                     {
-                        _realEnergyGrid[x, y] = 0;
+                        _realEnergyGrid[x, y] = 0u;
                     }
                     else
                     {
-                        int next = _realEnergyGrid[x, y] + delta;
-                        if (next <= 0) _realEnergyGrid[x, y] = 0;
-                        else if (next >= ushort.MaxValue) _realEnergyGrid[x, y] = ushort.MaxValue;
-                        else _realEnergyGrid[x, y] = (ushort)next;
+                        long next = (long)_realEnergyGrid[x, y] + delta;
+                        if (next >= 0L)
+                            _realEnergyGrid[x, y] = (uint)next;
                     }
                 });
 
@@ -755,7 +779,7 @@ namespace TABCoopMod.Sync
                     Point lastValid = new Point(-10, -10);
                     DXHelper_Circle.ProcessCells(center, effRadius, nCells, (int x, int y) =>
                     {
-                        if (_realEnergyGrid[x, y] != 1)
+                        if (_realEnergyGrid[x, y] != 1u)
                             return;
 
                         Point pt = new Point(x, y);
@@ -765,21 +789,41 @@ namespace TABCoopMod.Sync
                             return;
                         }
 
-                        if (lastValid.X >= 0 && GameBridge.InvokeMapLayersHasPathBetween(mapLayersInstance, pt, lastValid))
+                        if (lastValid.X >= 0 && HasRealEnergyPathBetweenLocked(pt, lastValid))
                         {
                             lastValid = pt;
                             return;
                         }
 
-                        if (GameBridge.InvokeMapLayersHasPathToAnyCC(mapLayersInstance, pt))
+                        if (HasRealEnergyPathToAnyCCLocked(pt))
                         {
                             lastValid = pt;
                             return;
                         }
 
-                        _realEnergyGrid[x, y] = 0;
+                        _realEnergyGrid[x, y] = 0u;
                     });
                 }
+            }
+        }
+
+        public static bool HasDeterministicEnergyGrid => _realEnergyGrid != null && _realEnergyGridNCells > 0;
+
+        public static uint GetDeterministicEnergyCellCount(int cellX, int cellY)
+        {
+            var grid = _realEnergyGrid;
+            if (grid == null) return 0u;
+            int n = _realEnergyGridNCells;
+            if ((uint)cellX >= (uint)n || (uint)cellY >= (uint)n)
+                return 0u;
+            return grid[cellX, cellY];
+        }
+
+        public static bool HasDeterministicEnergyPathToAnyCC(Point cell)
+        {
+            lock (_energyGridLock)
+            {
+                return HasRealEnergyPathToAnyCCLocked(cell);
             }
         }
 
@@ -793,7 +837,7 @@ namespace TABCoopMod.Sync
             int n = _realEnergyGridNCells;
             if ((uint)cellX >= (uint)n || (uint)cellY >= (uint)n)
                 return false;
-            return grid[cellX, cellY] > 0;
+            return grid[cellX, cellY] > 0u;
         }
 
         /// <summary>

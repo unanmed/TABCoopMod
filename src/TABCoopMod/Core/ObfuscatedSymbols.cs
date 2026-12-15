@@ -388,6 +388,7 @@ namespace TABCoopMod.Core
         public static string Field_CEnergyTransferer_LastCell       = "#=z95s71LzNbcbs";
         public static string Field_CEnergyTransferer_IsActive       = "#=zT0D_49hLOLfZ2wrX2w==";
         public static string Field_Building_HasEnergyConnection     = "#=zPWtiBZDTAwpyLcsK2w==";
+        public static string Field_Building_LastEnergyMapChanges    = "#=zDjMSafkpOxu$qE6IsiYr3soLEnLxLpcF_A==";
         public static string Method_Building_RefreshEnergy          = "#=zDGe0WvyHfDUGJ1AUiA==";
         public static string Method_LevelSys_IsCellPlayableForEnergy = "#=z9OggxN$iWkcVshXOAQ==";
         public static string Field_ZXLevelState_CachedCC            = "#=zWcIPez8Xawjo";
